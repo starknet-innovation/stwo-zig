@@ -517,7 +517,7 @@
       "kind": "golden_fixture"
     },
     "vectors/reports": {
-      "files": 3,
+      "files": 4,
       "consumers": [
         ".github/workflows/ci.yml",
         "build_support/benchmarks/native.zig",
@@ -2039,7 +2039,7 @@
       "bytes": 2505,
       "group": "vectors/opstack",
       "path": "vectors/opstack/kona-guest-identity.json",
-    "sha256": "3ac8ef5fd5c2a3e21f4eaa8d86c0b79f426b46c674e00c9f466415d78a60882c"
+      "sha256": "3ac8ef5fd5c2a3e21f4eaa8d86c0b79f426b46c674e00c9f466415d78a60882c"
     },
     {
       "bytes": 1908,
@@ -2057,6 +2057,12 @@
       "path": "vectors/reports/rv64-productionisation/current.json",
       "sha256": "8311d1c7be11349cdfe2d8ce59f1ebd8007ec09119b638c71bedec3385a1f2e1",
       "bytes": 177585,
+      "group": "vectors/reports"
+    },
+    {
+      "path": "vectors/reports/rv64-productionisation/ethereum-guest-execution-20261123.json",
+      "sha256": "2fa213eb9e6b98dd4634d9f5ba65c59bdc7839aceb84accdbd255d223815b885",
+      "bytes": 11616,
       "group": "vectors/reports"
     },
     {
