@@ -1,8 +1,4 @@
-"""CPU execution-root production and strict fresh admission for the CPU harness.
-
-The native and recursive producers are timed together, before any independent
-receiver or corruption trials. A native-only result cannot satisfy this path.
-"""
+"""CPU execution-root production and strict fresh admission for the CPU harness."""
 
 import json
 import time
@@ -10,9 +6,11 @@ from pathlib import Path
 
 from opstack.recursive_transition import OUTER_DOMAINS, admit_receipt
 
-DEFAULT_OUTER = "m6_outer_diet_k3_r1_b2_q108_p20_fold4_v1"
+DEFAULT_OUTER = "cpu_direct_products_k4_cap3_b2_q108_p20_fold4_v1"
 FOLD_ARITIES = {
-    DEFAULT_OUTER: 3,
+    "m6_outer_diet_k3_r1_b2_q108_p20_fold4_v1": 3,
+    DEFAULT_OUTER: 4,
+    "cpu_mixed_k4_cap3_b2_q108_p20_fold4_v1": 4,
     "m6_outer_diet_k4_cap3_r1_b2_q108_p20_fold4_v1": 4,
     "m7_outer_gkr_k4_cap3_r1_b2_q108_p20_fold4_v1": 4,
 }
@@ -100,6 +98,7 @@ def run(args, config, root, fixed_bytes, env, measure, record_stage):
         "receiver": report,
         "admitted": admitted,
         "root_ready_monotonic_ns": root_ready_ns,
+        "root_received_monotonic_ns": time.monotonic_ns(),
         "workers": recursive_config["workers"],
         "producer_requested_live_bytes": args.recursive_live_bytes,
         "receiver_requested_live_bytes": args.recursive_receiver_bytes,

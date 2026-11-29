@@ -16,12 +16,10 @@ const KeccakLeaf = @import("keccak_leaf.zig");
 const Graph = @import("leaf_graph.zig");
 const Outer = @import("outer_wrap.zig");
 const Bridge = @import("../om31_outer.zig");
-const FoldTape = @import("fold_tape.zig");
 const Prove = @import("stwo_circuit_cpu_integration").om31.prove;
 const Wire = @import("stwo_circuit_cpu_integration").om31.wire;
 const SharedBudget = @import("stwo_prover_engine").host_budget_allocator.SharedHostBudget;
 const Dag = @import("ready_dag.zig");
-const Pools = @import("stwo_prover_engine").work_pool;
 const ownership_owner = @import("execution_wrap_ownership.zig");
 pub const FoldClasses = ownership_owner.FoldClasses;
 const Pending = ownership_owner.Pending;
@@ -93,6 +91,8 @@ pub const ParallelOptions = struct {
 /// Selected native leaf capture plus assignment census only. This neither
 /// verifies the other PCS proofs nor proves/accepts a recursive execution root.
 pub fn inspectLeafSchedule(a: std.mem.Allocator, setups: []const *const R.CpuSetup, truths: []const R.Truth, bundle: *const Coordinator.Bundle, expected: P.Expected, config: W.PcsConfig, fixed: ?*const FixedSet, ordinal: usize) !ScheduleInspection {
+    if (mixedArithmetic())
+        return error.MixedArithmeticScheduleInspectionUnsupported;
     var timer = try std.time.Timer.start();
     var inventory = try Execution.Inventory.initWithAuthority(a, setups, truths, bundle.requests, expected, config, fixed);
     defer inventory.deinit();
@@ -235,7 +235,12 @@ pub fn verifyExisting(a: std.mem.Allocator, setups: []const *const R.CpuSetup, t
     try @import("publication.zig").requireExisting(dir, try Dag.Plan.initArity(setups.len + truths.len, try foldArity()));
     return runImpl(a, setups, truths, bundle, expected, config, fixed, dir, true, null, null, true);
 }
+fn mixedArithmetic() bool {
+    return @import("stwo_circuit_cpu_integration").om31.protocol.active() == .cpu_mixed_k4_cap3_b2_q108_p20_fold4_v1;
+}
+
 pub fn validateLanes(options: ParallelOptions) !void {
+    if (mixedArithmetic()) return error.CpuRecursionProfileRequiresCpu;
     if (options.lanes.len == 0 or options.lanes.len > 4) return error.InvalidRecursionAdmission;
     var identities: [4]Dag.LaneIdentity = undefined;
     for (options.lanes, 0..) |lane, i| {
@@ -245,6 +250,7 @@ pub fn validateLanes(options: ParallelOptions) !void {
     try Dag.validateLanes(identities[0..options.lanes.len], options.pool_worker_budget, options.max_pending_authorities);
 }
 fn runImpl(a: std.mem.Allocator, setups: []const *const R.CpuSetup, truths: []const R.Truth, bundle: *const Coordinator.Bundle, expected: P.Expected, config: W.PcsConfig, fixed: ?*const FixedSet, dir: std.fs.Dir, allow_resume: bool, factory: ?Outer.Device.Factory, parallel: ?ParallelOptions, existing_only: bool) !Report {
+    if (mixedArithmetic() and (factory != null or parallel != null)) return error.CpuRecursionProfileRequiresCpu;
     var timer = try std.time.Timer.start();
     var inventory = try Execution.Inventory.initWithAuthority(a, setups, truths, bundle.requests, expected, config, fixed);
     defer inventory.deinit();
@@ -292,9 +298,9 @@ fn runImpl(a: std.mem.Allocator, setups: []const *const R.CpuSetup, truths: []co
     // concurrently with the DAG and must succeed before root publication.
     const arity = try foldArity();
     if (parallel) |options| if (try Pipe.Options.fromEnv(a, options)) |pipe| return runPreparedParallel(.{ .allocator = a, .setups = setups, .truths = truths, .bundle = bundle, .expected = expected, .config = config, .fixed = fixed, .dir = dir, .allow_resume = allow_resume, .inventory = &inventory, .stages = &stages, .manifest = &manifest, .words = words, .frames = frames, .timer = &timer }, options, pipe, arity);
-    // Early rejection only. Acceptance still requires every freshly verified
-    // leaf, every parent, the root and this exact metadata check again below.
-    const metadata = try Root.check(a, setups, truths, bundle.requests, expected, config, fixed, bundle.stage_one_bytes, frames, .{});
+    // Reuse the admitted inventory and stage decode. Check frame closure here
+    // for early refusal and again after freshly verifying the recursive tree.
+    const metadata = try Root.checkPrepared(a, setups, truths, bundle.requests, &inventory, stages.stages, frames, .{}, 1);
     const prepared = PreparedExecution{ .allocator = a, .setups = setups, .truths = truths, .bundle = bundle, .expected = expected, .config = config, .fixed = fixed, .dir = dir, .allow_resume = allow_resume, .inventory = &inventory, .stages = &stages, .manifest = &manifest, .words = words, .frames = frames, .timer = &timer, .existing_only = existing_only, .factory = factory };
     if (parallel) |options| return runPreparedParallel(prepared, options, null, arity);
     // m3 k-ary trees use the plan-driven path; binary r1 keeps the original
@@ -404,7 +410,7 @@ fn runImpl(a: std.mem.Allocator, setups: []const *const R.CpuSetup, truths: []co
     try Outer.requireDigest(final.proof.produced.outputs, info.digest);
     var fresh = try final.proof.verifyFresh(a);
     defer fresh.deinit(a);
-    _ = try Root.check(a, setups, truths, bundle.requests, expected, config, fixed, bundle.stage_one_bytes, frames, .{});
+    _ = try Root.checkPrepared(a, setups, truths, bundle.requests, &inventory, stages.stages, frames, .{}, 1);
     const verify_ns = timer.read() - verify_start;
     const bytes = try final.proof.serialize(a);
     defer a.free(bytes);

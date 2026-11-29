@@ -1407,7 +1407,7 @@ For the RISC-V lane, `scripts/riscv/riscv_formal_tools.py`,
 `scripts/riscv/riscv_trace_vectors.py`, and `scripts/riscv/riscv_arch_tests.py` own formal
 correctness evidence. They fail closed on the exact Sail compiler/model, Spike,
 and architectural-test revisions.
-The retired [`riscv_stark_v_benchmark.py`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/riscv_stark_v_benchmark.py) (archived)
+The retired [`riscv_stark_v_benchmark.py`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/riscv_stark_v_benchmark.py) (archived)
 was only a legacy performance/layout comparison; it is not an ISA correctness
 authority or release substitute.
 
@@ -1419,11 +1419,11 @@ reference historical comparison harnesses measured against; see that directory's
 README for the anchor-freeze linkage. The native board's tracked history is
 `vectors/reports/benchmark_history/`.
 
-The archived [`build_crypto_guests.py`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/build_crypto_guests.py) vendored the compiled cryptographic guests
+The archived [`build_crypto_guests.py`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/build_crypto_guests.py) vendored the compiled cryptographic guests
 (SHA-256, Keccak, ECDSA from Stark-V's guest-lib as source provenance, plus the repo-owned
 `vectors/riscv_guests/poseidon2_m31` guest) into `vectors/riscv_elfs/crypto/`
 with a provenance record, and
-the archived [`riscv_crypto_benchmark.py`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/riscv_crypto_benchmark.py) benched them
+the archived [`riscv_crypto_benchmark.py`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/benchmarks/riscv_crypto_benchmark.py) benched them
 on both lanes. Rows are either `proof` (SHA-256 all sizes, single-block Keccak)
 or `execution` (ECDSA, Poseidon2-M31, multi-block Keccak — neither lane proves
 these at the pinned config, so both only execute them). The legacy matched
@@ -1442,10 +1442,15 @@ conformance. The pre-push hook uses the generated product catalog and
 `conformance/ci-touchpoints-v1.json` to run only gates owned by the exact commits being pushed.
 It reuses product-scoped caches and writes timing receipts under `zig-out/ci/pre-push/`. A host
 that cannot execute a selected Metal or Full-Xcode lane reports it as deferred to authoritative
-hosted CI. Pull requests and pushes to `main` use the same fail-closed affected-product closure;
-unknown paths still select every lane. The complete Python script-contract suite runs when scripts,
-their workflows, or soundness contracts change. A nightly full hosted matrix catches selector drift
-without putting unrelated products on every merge's critical path.
+hosted CI. Automatic CI runs when a PR opens or reopens ready for review, or moves from
+draft to ready. For a new commit on an already-ready PR, return it to draft and mark it ready again
+to qualify the new head. Required checks apply to that head. Ready PRs use the affected-product closure;
+unknown paths still select every lane. README changes run the static checks, including package README
+contracts and local links, plus any rules that explicitly opt in to documentation validation. Source
+paths in a mixed change still contribute their full affected-product closure.
+The complete Python script-contract suite runs when scripts,
+their workflows, or soundness contracts change. For the full hosted matrix, dispatch the CI workflow with the `full-matrix` gate.
+For release evidence, dispatch the appropriate gate at the desired ref. Pushing a `v*` tag publishes a package.
 Neither hook runs hardware benchmarks, profiles, or large SN PIE workloads.
 The RISC-V focused lane is a correctness workload exception: whenever selected,
 it runs the bounded four-program production proof gate and retains independent

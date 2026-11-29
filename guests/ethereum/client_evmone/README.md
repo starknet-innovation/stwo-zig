@@ -16,7 +16,7 @@ evmone to a plain RV64IM machine without ZisK's DMA and bit-manipulation
 instructions: aligned-word memory paths, a lazily walked SSZ witness, and the
 admitted Keccak-f and secp256k1 services. Changes to upstream source are
 carried as patches in `patches/` and summarised below. The work started as track A of the archived
-[guest-efficiency program](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/PROGRAM.md).
+[guest-efficiency program](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/PROGRAM.md).
 
 ## Licences and third-party sources
 
@@ -32,7 +32,7 @@ into a cache directory and applies the patches in `patches/`:
 
 ziskethone's own evmone patch stack (02-16, from the fetched tree) is applied
 first; its `ZEG_ZISK`-gated hunks are inactive here. Licence review by legal is
-still required before any of this code is vendored ([PROGRAM.md](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/PROGRAM.md)).
+still required before any of this code is vendored ([PROGRAM.md](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/PROGRAM.md)).
 
 Everything under `glue/`, `tests/`, `adapter.py`, `build.py`, `patches/` and
 `linker-wide-cxx.ld` is ours.
@@ -53,10 +53,15 @@ Toolchain: `zig c++` 0.15.2 only (bundled libc++ headers and compiler-rt,
 `linker-wide-cxx.ld`). `--jobs` defaults to 4. Writes `build-manifest-*.json`
 (commits, applied patches, defines, ELF sha256).
 
+The RV64IM v3 guest uses ThinLTO across translation units and RISC-V linker
+relaxation to shorten calls. The manifest records these flags in
+`guest_link_optimization`. Use the ELF digest, terminal PC and linker symbols
+from the same build when preparing a proving request.
+
 ## Score
 
 The scoring harness behind this README's numbers is archived as
-[`bench.py`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/bench.py); run it from a checkout of that tag:
+[`bench.py`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/bench.py); run it from a checkout of that tag:
 
 ```sh
 python3 -I autoresearch/guest_efficiency/bench.py run --elf OUT/client-evmone-admitted.elf \
@@ -75,9 +80,9 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
 | Output | 43 bytes at `__output_data` (request root, 1, chain id LE, schema id LE), `__output_len = 43`, `__halt_flag = 1`, then spin |
 | Failure | illegal instruction (`.word 0`), no output (the Rust guest panics the same way) |
 | Linker | `linker-wide-cxx.ld` = `rv64/linker-wide.ld` plus `.init_array` inside `.data`; memory map and symbols unchanged |
-| Patches | 0001 ziskethone (SSZ witness state, lazy rows, RV64 word paths), 0002 blst 64-bit limbs, 0003 intx byte-wise big-endian, 0004 candidate arith256_mod, 0005 evmc word compares and copy-free host trampolines; 0006-0017 interpreter; 0020/0021 candidate curves; 0023 v3 modexp; 0025 code digest in the ZEG0 contract record; 0026 blst constant-limb Montgomery product; 0027 ziskethone word copies; 0028/0029 JUMPDEST analysis on the jumpdest_bitmap service (admitted v3 default `jumpdest` group; `--candidate-jumpdest` for the execution-only candidate); 0030 deferred gas test for pure stack opcodes in `dispatch_cgoto` (the switch dispatch keeps per-opcode checks and is the fuzzer's reference) and PUSH1..7 with one store of limb 0; `wip/0024` translated segments (parked, not applied: measured slower) |
+| Patches | 0001 ziskethone (SSZ witness state, lazy rows, RV64 word paths), 0002 blst 64-bit limbs, 0003 intx byte-wise big-endian, 0004 candidate arith256_mod, 0005 evmc word compares and copy-free host trampolines; 0006-0017 interpreter; 0020/0021 candidate curves; 0023 v3 modexp; 0025 code digest in the ZEG0 contract record; 0026 blst constant-limb Montgomery product; 0027 ziskethone word copies; 0028/0029 JUMPDEST analysis on the jumpdest_bitmap service (admitted v3 default `jumpdest` group; `--candidate-jumpdest` for the execution-only candidate); 0030 deferred gas test for pure stack opcodes in `dispatch_cgoto` (the switch dispatch keeps per-opcode checks and is the fuzzer's reference) and PUSH1..7 with one store of limb 0; 0031 aligned EVM memory words; 0032 guarded stack and word-copy fusions; 0033/0034 shared prepared Miller loop for KZG; `wip/0024` translated segments (parked, not applied: measured slower) |
 | Keccak-f | `0x0001_0001` in `glue/keccak_stwo.cpp` (replaces evmone's `keccak.c`) |
-| secp256k1 | `0x0002_0011/0012` word packets, complete RCB formulas, in `glue/secp256k1_stwo.cpp` |
+| secp256k1 | Complete RCB ADD word packets (`0x0002_0011`) cover additions and doublings in `glue/secp256k1_stwo.cpp`. |
 | Candidate | `0x0003_0001-0003` bulk memory (runtime), `0x0003_0010` SHA-256 compress, `0x0003_0021` arith256_mod (MULMOD, ADDMOD, 256-bit `ModArith` in plain form), optional `0x0003_0020` arith256 for MUL |
 | Candidate curves | groups `bn` (needs `arith`): `0x0003_0100/0101` BN254 affine add/double for ecAdd/ecMul, `0x0003_0102` Fq2 product in ecPairing; `bls`: `0x0003_0121` arith384_mont for blst's 384-bit Montgomery products and `0x0003_0112` BLS12-381 Fp2 product (KZG, EIP-2537); `keccak`: `0x0003_0130` Keccak-256 sponge for inputs over 64 bytes. Glue `glue/curves_stwo.cpp`, `glue/candidate_curves.hpp`, patches 0020/0021; ABI [`../abi/candidate-curves-abi.md`](../abi/candidate-curves-abi.md) |
 
@@ -106,7 +111,11 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
   allocation), owned nodes are modified in place, only dirty paths are
   re-hashed. A branch owned from the witness records the positions assigned
   since and re-encodes by copying the runs of unchanged items from its
-  original encoding.
+  original encoding. A full branch has sixteen digest references and a
+  532-byte canonical encoding. The v3 sponge guest retains the Keccak state
+  after its first two rate blocks (272 bytes). Re-encoding can resume there
+  when the length is unchanged and all nine child items touching the prefix
+  are unmodified. Other shapes and earlier edits hash the complete encoding.
 - **State tables.** ziskethone's account and storage row indexes are
   open-addressing tables of key words (`zeg/stwo_flat_index.hpp`, patch 0001)
   with the same seeded hash; the seeded hash, fixed-size compares/copies and
@@ -114,7 +123,7 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
   accesses instead of the byte loops RV64IM gets for alignment-1 arrays.
 - **Senders.** The SSZ public key of each transaction gives the sender at
   once; all signatures are checked in one batch (batched inversions, GLV
-  endomorphism, 4-bit Straus over the secp services). Verification with the
+  endomorphism, a fixed generator comb and signed width-five digits). Verification with the
   y-parity check pins the unique recovered key, so it equals recovery.
 - **Adapter (`adapter.py`).** Untrusted: runs the native host build and appends
   hints for every full recovery (key, `R.y`, `s^-1`). The guest checks
@@ -134,7 +143,7 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
   tested on the decremented value and a constant on failed requirements (no
   per-opcode moves); host storage/log calls pass `msg->recipient` in place;
   sentinel JUMPDEST scan over the padded copy, unrolled by four; LT/GT/SLT/SGT
-  join the fused `PUSH2 JUMPI` set. Measurements: [`notes/client-interpreter.md`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/notes/client-interpreter.md) (archived).
+  join the fused `PUSH2 JUMPI` set. Measurements: [`notes/client-interpreter.md`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/notes/client-interpreter.md) (archived).
 - **Client pass 2 (glue, patches 0025-0027).** Memory functions: 32-byte
   funnel copy for misaligned sources, word heads/tails (one aligned RMW each)
   for memset and around the admitted service calls, service only from 64
@@ -144,7 +153,7 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
   0026). Hot evmc bytes32/address copies in ziskethone use `zisk_xmemcpy` (patch 0027); the secp glue's 96-byte
   point copies, the SHA-256 block copy and the Keccak first-block absorb are
   forced inline instead of memcpy calls. Measurements:
-  [`notes/client-pass2-20261102.md`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/notes/client-pass2-20261102.md) (archived).
+  [`notes/client-pass2-20261102.md`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/notes/client-pass2-20261102.md) (archived).
 - **JUMPDEST service (patches 0028, 0029).** With `ADMITTED_JUMPDEST` (default
   in `--profile v3`; `--v3-set sha,arith,mem` builds the previous v3 client)
   or `CANDIDATE_JUMPDEST` evmone's analysis is one `jumpdest_bitmap` ECALL
@@ -153,7 +162,15 @@ The adapter is optional (the guest also accepts the plain canonical SSZ).
   per slot), sentinel scan as the fallback for a misaligned copy. Without the
   defines both patches are inert (v3 per-block instruction counts identical).
   Proposal and measurements:
-  [`proposals/jumpdest-bitmap.md`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/proposals/jumpdest-bitmap.md) (archived).
+  [`proposals/jumpdest-bitmap.md`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/proposals/jumpdest-bitmap.md) (archived).
+
+## Ethereum guest execution qualification
+
+Across 15 Ethereum blocks, patches 0032–0034 reduced the previous qualified guest from 1,285,147,794 to 1,267,505,327 retired instructions and from 315 to 310 CPU shards. Block 26,235,168 fell from 101,193,870 to 99,260,098 instructions and from 25 to 24 shards. All 15 host executions and all 15 physical RV64IM executions reproduced the expected 43-byte outputs. The receipt includes the input and ELF hashes, per-block steps, shard counts and service RAM traffic. [Execution qualification](../../../vectors/reports/rv64-productionisation/ethereum-guest-execution-20261123.json)
+
+The interpreter fuses Solidity selector tests, width masks, negated comparisons and a bounded forward word-copy loop. Before consuming the loop it validates both jump destinations, stack limits, memory extent, aliasing and the full gas charge. Unmatched cases return to ordinary opcode dispatch. The KZG verifier combines the two prepared Miller loops in one field accumulator and shares their 62 doubling squares. Its regression compares the full Fp12 product before final exponentiation with two separate Miller loops.
+
+Rebuild the RV64IM guest with `build.py --profile v3 --isa im` and a fresh output directory. Read its ELF digest from `build-manifest-v3.json` and its `__input_*`, `__output_*`, `__heap_*`, `__stack_*` and `__halt_flag` symbols from that exact ELF. Run the Ethereum execution driver with `engine=fast`, `execution_profile=ethereum_services_v3`, the input digest and expected output in the receipt. Run `build.py --host --tests` for the independent switch interpreter and cryptographic regression tests. The live GPU service binds its own ELF, ROM and derived proof classes. Promotion of a rebuilt guest requires a freshly verified recursive root for that identity.
 
 ## Tests
 
@@ -186,11 +203,11 @@ exact output.
 
 ## Known gaps
 
-- **EEST.** The archived [`eest/`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/eest/README.md) harness runs the `tests@v21.0.2`
+- **EEST.** The archived [`eest/`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/eest/README.md) harness runs the `tests@v21.0.2`
   blockchain tests (Prague, Osaka, BPO1, BPO2 and transitions) on the host and
   RV64 builds of this client's EEST variant (`build.py --eest`: fork and blob
   schedule from the schema id; never deployed). Receipt:
-  [`eest-guests-v1.json`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/vectors/reports/rv64-ethereum-20261101/eest-guests-v1.json) (archived). The run found
+  [`eest-guests-v1.json`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/vectors/reports/rv64-ethereum-20261101/eest-guests-v1.json) (archived). The run found
   and fixed two witness-dependence bugs (patch 0005: EIP-7702 delegation code
   registered at authorization; `glue/stwo_client.cpp`: trie inserts before
   deletions). Still open: table pre-sizing from the gas limit fails on synthetic
@@ -207,6 +224,6 @@ exact output.
 - **Heap.** 212 MiB window; ziskethone's JUMPDEST analysis cache reserves
   85 MiB of it (1152 slots, sized for full call depth).
 - **Candidate costs** are the sibling track's nominal estimates
-  (`codex/rv64-guest-candidate-services`, [`proposals/candidate-service-costs.json`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/proposals/candidate-service-costs.json));
-  the archived [`calibration.json`](https://github.com/teddyjfpender/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/calibration.json) has none, so candidate runs used a
+  (`codex/rv64-guest-candidate-services`, [`proposals/candidate-service-costs.json`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/proposals/candidate-service-costs.json));
+  the archived [`calibration.json`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/calibration.json) has none, so candidate runs used a
   scratch copy of the harness with those entries.

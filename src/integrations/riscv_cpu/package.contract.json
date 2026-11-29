@@ -1,7 +1,7 @@
 {
   "schema": "stwo-zig-package-contract-v2",
   "package": "stwo_riscv_cpu_integration",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "layer": "integration",
   "owner": "riscv-cpu-integration",
   "public_modules": {
@@ -166,14 +166,14 @@
     ]
   },
   "budget": {
-    "code_files": 952,
-    "code_lines": 137921,
+    "code_files": 955,
+    "code_lines": 140191,
     "generated_code_files": 0,
     "generated_code_lines": 0,
     "script_files": 1,
     "api_entries": 93,
     "dependencies": 9,
     "rv64_registry_flags": 19,
-    "versioned_files": 964
+    "versioned_files": 967
   }
 }

@@ -2,9 +2,52 @@ const std = @import("std");
 const core = @import("stwo_core");
 const lane = @import("om31_circuit_lane.zig");
 const F = lane.Lane;
+const Protocol = @import("stwo_circuit_cpu_integration").om31.protocol;
+const Common = @import("om31_native/common.zig");
 const O = lane.O;
 const M = core.fields.m31.M31;
 const a = std.testing.allocator;
+fn multiplicationGraph(wrong_output: bool) !struct { rows: usize, valid: bool } {
+    const products = Common.productScope();
+    defer products.deinit();
+    var ctx = try lane.Context.init(a, 0);
+    defer ctx.deinit();
+    lane.begin(&ctx);
+    var bound = true;
+    defer if (bound) lane.finish() catch {};
+    var rng = core.channel.raw_mod_m31.Om31Channel.init();
+    const x = rng.drawSecureFelt();
+    const y = rng.drawSecureFelt();
+    const lhs = try F.guess(&ctx, x);
+    const rhs = try F.guess(&ctx, y);
+    const before = ctx.gate_counts.qm31_ops;
+    const result = lhs.mul(rhs);
+    const rows = ctx.gate_counts.qm31_ops - before;
+    const expected = x.mul(y);
+    try std.testing.expect(result.value().eql(expected));
+    const declared = F.fromOm31(if (wrong_output) expected.add(O.basis()) else expected);
+    try ctx.eq(result.c0.v, declared.c0.v);
+    try ctx.eq(result.c1.v, declared.c1.v);
+    bound = false;
+    try lane.finish();
+    try ctx.finalize(false);
+    return .{ .rows = rows, .valid = try ctx.isCircuitValid() };
+}
+
+test "OM31 recursion profile uses seven product rows and constrains the complete result" {
+    const previous = Protocol.active();
+    defer Protocol.selectForTesting(previous);
+    Protocol.selectForTesting(.m6_outer_diet_k4_cap3_r1_b2_q108_p20_fold4_v1);
+    const reference = try multiplicationGraph(false);
+    Protocol.selectForTesting(.cpu_direct_products_k4_cap3_b2_q108_p20_fold4_v1);
+    const direct = try multiplicationGraph(false);
+    const mutant = try multiplicationGraph(true);
+    try std.testing.expect(reference.valid and direct.valid and !mutant.valid);
+    try std.testing.expectEqual(@as(usize, 9), reference.rows);
+    try std.testing.expectEqual(@as(usize, 7), direct.rows);
+    try std.testing.expectEqual(direct.rows, mutant.rows);
+}
+
 test "OM31 wire tower arithmetic matches native with all eight guessed coordinates" {
     var ctx = try lane.Context.init(a, 0);
     defer ctx.deinit();

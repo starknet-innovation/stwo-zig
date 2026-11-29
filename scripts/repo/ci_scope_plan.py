@@ -250,9 +250,11 @@ def select_lanes(
     reasons: dict[str, list[str]] = {lane: ["always"] for lane in selected}
     all_lanes = set(policy["lanes"])
     for path in paths:
-        path_lanes = catalog_lanes(path, catalog, policy)
-        path_lanes.update(graph_lanes(path, packages, bindings))
-        path_lanes.update(rule_lanes(path, policy))
+        readme = PurePosixPath(path).name == "README.md"
+        path_lanes = rule_lanes(path, policy, documentation_only=readme)
+        if not readme:
+            path_lanes.update(catalog_lanes(path, catalog, policy))
+            path_lanes.update(graph_lanes(path, packages, bindings))
         if (
             not path_lanes
             and not is_documentation(path, policy)
@@ -361,7 +363,7 @@ def emit_github_summary(path: Path, plan: dict[str, Any], policy: dict[str, Any]
         stream.write("\n")
         if WITNESS_BENCHMARK_LANE in selected:
             stream.write(f"Witness timing failures are advisory before {WITNESS_BENCHMARK_ADVISORY_EXPIRES} "
-                         "00:00 UTC. [Issue #436](https://github.com/teddyjfpender/stwo-zig/issues/436)\n")
+                         "00:00 UTC. [Issue #436](https://github.com/starknet-innovation/stwo-zig/issues/436)\n")
 
 
 # Explicit diagnostics use the same maintained lane commands; they prove only

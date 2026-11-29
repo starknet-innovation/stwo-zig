@@ -36,7 +36,7 @@
       "date": "2026-11-13",
       "references": [
         "tests/cuda/cumetal/parametric_air_execution.cu",
-        "tests/cuda/native_cairo_field_smoke.cu"
+        "tests/cuda/native/native_cairo_field_smoke.cu"
       ]
     },
     "STWO_ARCHITECTURE_AUTHORITY_COMMIT": {
@@ -183,13 +183,13 @@
       ]
     },
     "STWO_BLAKE2S_TEST_PLAIN": {
-      "owner": "tests/cuda/blake2s_reference.h",
+      "owner": "tests/cuda/native/blake2s_reference.h",
       "default": "not applicable: compile-time constant, macro, ABI/domain tag or generated source marker; not an environment reader",
       "status": "constant",
       "date": "2026-11-13",
       "references": [
-        "tests/cuda/blake2s_reference.h",
-        "tests/cuda/native_blake2s_commitment_smoke.cpp"
+        "tests/cuda/native/blake2s_reference.h",
+        "tests/cuda/native/native_blake2s_commitment_smoke.cpp"
       ]
     },
     "STWO_BLAKE3_CSP_RUNTIME": {
@@ -1894,12 +1894,12 @@
       ]
     },
     "STWO_CUDA_RV64_M9_CLASS_UNPACK_H": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.h",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.h",
       "default": "not applicable: compile-time constant, macro, ABI/domain tag or generated source marker; not an environment reader",
       "status": "constant",
       "date": "2026-11-13",
       "references": [
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_CUDA_RV64_MEMORY_WITNESS_H": {
@@ -2544,15 +2544,15 @@
       "references": [
         "src/backends/cuda/native/aot_loader.cpp",
         "src/backends/cuda/native/aot_loader.h",
-        "tests/cuda/native_aot_constraint_smoke.cpp",
-        "tests/cuda/native_cairo_eval_sn2_parity_smoke.cpp",
-        "tests/cuda/native_circle_affine_state_trace_smoke.cpp",
-        "tests/cuda/native_constant_qm31_constraint_smoke.cpp",
-        "tests/cuda/native_indexed_recurrence_trace_smoke.cpp",
-        "tests/cuda/native_m31_permutation_trace_smoke.cpp",
-        "tests/cuda/native_plonk_logup_constraint_smoke.cpp",
-        "tests/cuda/native_recorded_witness_matrix_smoke.cpp",
-        "tests/cuda/native_seeded_xorshift_trace_smoke.cpp"
+        "tests/cuda/native/native_aot_constraint_smoke.cpp",
+        "tests/cuda/native/native_cairo_eval_sn2_parity_smoke.cpp",
+        "tests/cuda/native/native_circle_affine_state_trace_smoke.cpp",
+        "tests/cuda/native/native_constant_qm31_constraint_smoke.cpp",
+        "tests/cuda/native/native_indexed_recurrence_trace_smoke.cpp",
+        "tests/cuda/native/native_m31_permutation_trace_smoke.cpp",
+        "tests/cuda/native/native_plonk_logup_constraint_smoke.cpp",
+        "tests/cuda/native/native_recorded_witness_matrix_smoke.cpp",
+        "tests/cuda/native/native_seeded_xorshift_trace_smoke.cpp"
       ]
     },
     "STWO_NATIVE_AOT_MODULE_GLOBALS_NONE": {
@@ -2565,8 +2565,8 @@
         "scripts/tests/test_cuda_cairo_eval_aot.py",
         "src/backends/cuda/native/aot_loader.cpp",
         "src/backends/cuda/native/aot_loader.h",
-        "tests/cuda/native_cairo_eval_sn2_parity_smoke.cpp",
-        "tests/cuda/native_recorded_witness_matrix_smoke.cpp"
+        "tests/cuda/native/native_cairo_eval_sn2_parity_smoke.cpp",
+        "tests/cuda/native/native_recorded_witness_matrix_smoke.cpp"
       ]
     },
     "STWO_NATIVE_AOT_MODULE_GLOBALS_PEDERSEN_W18_COLUMNS_ROWS_V1": {
@@ -2578,8 +2578,8 @@
         "scripts/tests/test_cuda_aot_authentication.py",
         "src/backends/cuda/native/aot_loader.cpp",
         "src/backends/cuda/native/aot_loader.h",
-        "tests/cuda/native_pedersen_module_globals_smoke.cpp",
-        "tests/cuda/native_recorded_witness_matrix_smoke.cpp"
+        "tests/cuda/native/native_pedersen_module_globals_smoke.cpp",
+        "tests/cuda/native/native_recorded_witness_matrix_smoke.cpp"
       ]
     },
     "STWO_NATIVE_AOT_MODULE_GLOBALS_PEDERSEN_W9_COLUMNS_ROWS_V1": {
@@ -2629,8 +2629,8 @@
         "scripts/tests/test_cuda_aot_authentication.py",
         "src/backends/cuda/native/aot_loader.cpp",
         "src/backends/cuda/native/aot_loader.h",
-        "tests/cuda/native_pedersen_module_globals_smoke.cpp",
-        "tests/cuda/native_recorded_witness_matrix_smoke.cpp"
+        "tests/cuda/native/native_pedersen_module_globals_smoke.cpp",
+        "tests/cuda/native/native_recorded_witness_matrix_smoke.cpp"
       ]
     },
     "STWO_NATIVE_PEDERSEN_W18_ROW_COUNT": {
@@ -2642,8 +2642,8 @@
         "scripts/tests/test_cuda_aot_authentication.py",
         "src/backends/cuda/native/aot_loader.cpp",
         "src/backends/cuda/native/aot_loader.h",
-        "tests/cuda/native_pedersen_module_globals_smoke.cpp",
-        "tests/cuda/native_recorded_witness_matrix_smoke.cpp"
+        "tests/cuda/native/native_pedersen_module_globals_smoke.cpp",
+        "tests/cuda/native/native_recorded_witness_matrix_smoke.cpp"
       ]
     },
     "STWO_NATIVE_PEDERSEN_W9_ROW_COUNT": {
@@ -3504,13 +3504,14 @@
       "date": "2026-11-08",
       "references": [
         "scripts/rv64/rv64_m3_pod.py",
-        "scripts/rv64/rv64_m4_resident.py",
         "scripts/rv64/rv64_m5_canon_vk_tamper.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
         "scripts/rv64/rv64_m5_receiver_class_ab.py",
         "scripts/rv64/rv64_m7_coalesced_tamper.py",
         "scripts/rv64/rv64_negative_mutations.py",
+        "scripts/rv64/rv64_resident_receiver.py",
         "scripts/rv64/rv64_validation.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "scripts/tests/test_rv64_validation.py",
         "src/integrations/riscv_cpu/rv64_recursion/om31_native/execution_wrap_ownership.zig"
       ],
@@ -3722,6 +3723,7 @@
         "scripts/rv64/rv64_m3_pod.py",
         "scripts/rv64/rv64_m4_resident.py",
         "scripts/rv64/rv64_resident_basket.py",
+        "scripts/rv64_m8_bench15.py",
         "scripts/tests/test_rv64_ethereum_basket.py",
         "src/products/ethereum/statement/cuda/rv64/resident_batch.zig",
         "src/products/ethereum/statement/cuda/rv64_combined_ethereum_main.zig",
@@ -3748,11 +3750,11 @@
         "src/integrations/riscv_cuda/rv64_jobs_parity_main.zig",
         "src/products/ethereum/statement/cuda/rv64_combined_ethereum_main.zig",
         "src/products/ethereum/statement/cuda/rv64_hybrid_ethereum_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_truth_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_outer_recursion_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_outer_recursion_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_truth_provider_parity_main.zig"
       ],
       "default_evidence": {
         "path": "src/products/ethereum/statement/cuda/rv64_combined_ethereum_main.zig",
@@ -3767,12 +3769,13 @@
       "date": "2026-11-08",
       "references": [
         "scripts/rv64/rv64_m3_pod.py",
-        "scripts/rv64/rv64_m4_resident.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
         "scripts/rv64/rv64_m5_rootverify_corpus.py",
         "scripts/rv64/rv64_m7_coalesced_tamper.py",
         "scripts/rv64/rv64_resident_basket.py",
+        "scripts/rv64/rv64_resident_receiver.py",
         "scripts/rv64/rv64_validation.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "scripts/tests/test_rv64_resident_basket.py",
         "scripts/tests/test_rv64_validation.py",
         "src/products/ethereum/statement/cuda/rv64_hybrid_ethereum_main.zig"
@@ -3965,29 +3968,29 @@
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_GN_SHAPE_MISS_BLOCK": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
       "default": "0",
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
         "text": "        const miss_block = std.fmt.parseUnsigned(u64, env(\"STWO_RV64_M8_GN_SHAPE_MISS_BLOCK\") orelse \"0\", 10) catch return error.InvalidParityEnvironment;\n        builder.miss_cache = &cache;\n        builder.miss_devices = 1;\n        const warm2 = try Warm.init(a, miss_request, manifest.resources);\n        defer warm2.deinit();\n        var mt = try std.time.Timer.start();\n        const before = builder.classes.count();\n        const mrows = try nf.vtable.shape.?(nf.ctx, a, .{ .block = miss_block, .capture = warm2.end() });"
       },
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_GN_SHAPE_MISS_REQUEST": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
       "default": "disabled (no additional request)",
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
         "text": "    if (env(\"STWO_RV64_M8_GN_SHAPE_MISS_REQUEST\")) |miss_request| {\n        const miss_block = std.fmt.parseUnsigned(u64, env(\"STWO_RV64_M8_GN_SHAPE_MISS_BLOCK\") orelse \"0\", 10) catch return error.InvalidParityEnvironment;\n        builder.miss_cache = &cache;\n        builder.miss_devices = 1;\n        const warm2 = try Warm.init(a, miss_request, manifest.resources);\n        defer warm2.deinit();\n        var mt = try std.time.Timer.start();\n        const before = builder.classes.count();"
       },
       "expires": "2026-12-09"
@@ -4000,10 +4003,13 @@
       "references": [
         "conformance/rv64/presets/integration-stack-preset.json",
         "scripts/rv64/rv64_gate.py",
+        "scripts/rv64/rv64_live_service.py",
+        "scripts/rv64/rv64_m4_resident.py",
         "scripts/rv64/rv64_m7_integration_stack.py",
         "scripts/rv64/rv64_validation.py",
         "scripts/rv64_m8_bench15.py",
         "scripts/tests/test_rv64_gate.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "scripts/tests/test_rv64_validation.py",
         "src/integrations/riscv_cuda/rv64/jobs/driver.zig"
       ],
@@ -4048,14 +4054,14 @@
         "src/integrations/riscv_cuda/rv64/jobs/mod.zig",
         "src/integrations/riscv_cuda/rv64/jobs/worker.zig",
         "src/integrations/riscv_cuda/rv64/outer_hybrid_owner.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_truth_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_truth_provider_parity_main.zig"
       ],
       "default_evidence": {
         "path": "src/integrations/riscv_cuda/rv64/jobs/mod.zig",
-        "text": "//!   STWO_RV64_M8_JOBS_ARENA_BYTES    static arena per GPU (default 8 GiB; §3.7 hook)\n//!   STWO_RV64_M8_JOBS_PINNED_BYTES   pinned bytes per pipeline slot (default 256 MiB)\n//!   STWO_RV64_M8_JOBS_PLAN_OUT       write measured per-class plans (JSON) at stop (§3.7 sweep input)\n//!   STWO_RV64_M8_JOBS_PINNED_LAZY    \"1\": pinned slots allocated on first need, grow-only, capped at\n//!                                    STWO_RV64_M8_JOBS_PINNED_BYTES (default \"0\" = eager; persistent sets default 1)\nconst std = @import(\"std\");\npub const api = @import(\"api.zig\");\npub const worker = @import(\"worker.zig\");"
+        "text": "//!   STWO_RV64_M8_JOBS_ARENA_BYTES    static arena per GPU (default 8 GiB; \u00a73.7 hook)\n//!   STWO_RV64_M8_JOBS_PINNED_BYTES   pinned bytes per pipeline slot (default 256 MiB)\n//!   STWO_RV64_M8_JOBS_PLAN_OUT       write measured per-class plans (JSON) at stop (\u00a73.7 sweep input)\n//!   STWO_RV64_M8_JOBS_PINNED_LAZY    \"1\": pinned slots allocated on first need, grow-only, capped at\n//!                                    STWO_RV64_M8_JOBS_PINNED_BYTES (default \"0\" = eager; persistent sets default 1)\nconst std = @import(\"std\");\npub const api = @import(\"api.zig\");\npub const worker = @import(\"worker.zig\");"
       },
       "expires": "2026-12-09"
     },
@@ -4076,10 +4082,10 @@
         "src/integrations/riscv_cuda/rv64/outer_hybrid_owner.zig",
         "src/integrations/riscv_cuda/rv64_jobs_parity_main.zig",
         "src/products/ethereum/statement/cuda/rv64/jobs/driver_ge.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_truth_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_truth_provider_parity_main.zig"
       ],
       "default_evidence": {
         "path": "src/products/ethereum/statement/cuda/rv64/jobs/driver_ge.zig",
@@ -4098,14 +4104,14 @@
         "scripts/tests/test_rv64_gate.py",
         "src/integrations/riscv_cuda/rv64/jobs/mod.zig",
         "src/integrations/riscv_cuda/rv64/jobs/worker.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_truth_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_truth_provider_parity_main.zig"
       ],
       "default_evidence": {
         "path": "src/integrations/riscv_cuda/rv64/jobs/mod.zig",
-        "text": "//!   STWO_RV64_M8_JOBS_PINNED_BYTES   pinned bytes per pipeline slot (default 256 MiB)\n//!   STWO_RV64_M8_JOBS_PLAN_OUT       write measured per-class plans (JSON) at stop (§3.7 sweep input)\n//!   STWO_RV64_M8_JOBS_PINNED_LAZY    \"1\": pinned slots allocated on first need, grow-only, capped at\n//!                                    STWO_RV64_M8_JOBS_PINNED_BYTES (default \"0\" = eager; persistent sets default 1)\nconst std = @import(\"std\");\npub const api = @import(\"api.zig\");\npub const worker = @import(\"worker.zig\");\npub const ops = @import(\"ops.zig\");"
+        "text": "//!   STWO_RV64_M8_JOBS_PINNED_BYTES   pinned bytes per pipeline slot (default 256 MiB)\n//!   STWO_RV64_M8_JOBS_PLAN_OUT       write measured per-class plans (JSON) at stop (\u00a73.7 sweep input)\n//!   STWO_RV64_M8_JOBS_PINNED_LAZY    \"1\": pinned slots allocated on first need, grow-only, capped at\n//!                                    STWO_RV64_M8_JOBS_PINNED_BYTES (default \"0\" = eager; persistent sets default 1)\nconst std = @import(\"std\");\npub const api = @import(\"api.zig\");\npub const worker = @import(\"worker.zig\");\npub const ops = @import(\"ops.zig\");"
       },
       "expires": "2026-12-09"
     },
@@ -4142,6 +4148,7 @@
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
+        "scripts/rv64_m8_bench15.py",
         "src/integrations/riscv_cuda/rv64/jobs/outer_class_plan.zig",
         "src/products/ethereum/statement/cuda/rv64/native_recursion_install.zig"
       ],
@@ -4244,61 +4251,61 @@
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_PARITY_DEVICE": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
       "default": "1",
       "status": "retire-after-native-default",
       "date": "2026-11-16",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_truth_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_truth_provider_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_class_build_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_resident_class_setup_parity_main.zig",
         "text": "    const device = std.fmt.parseUnsigned(u32, env(\"STWO_RV64_M8_PARITY_DEVICE\") orelse \"1\", 10) catch return error.InvalidParityEnvironment;\n    const arena_bytes = try envBytes(\"STWO_RV64_M8_JOBS_ARENA_BYTES\", 8 << 30);\n    const worker = try W.Worker.create(a, &libs.ops, .{ .device = device, .arena_words = std.mem.alignBackward(usize, arena_bytes / 4, W.Arena.granule), .pinned_slot_words = try envBytes(\"STWO_RV64_M8_JOBS_PINNED_BYTES\", 1 << 30) / 4 });\n    defer {\n        worker.destroyWithPlan(out_dir) catch |err|\n            std.log.err(\"M8 worker class plan output failed: {s}\", .{@errorName(err)});\n    }\n    const gsym = try NG.Symbols.load(&libs.base);"
       },
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_PARITY_DEVICE_CLAIMS": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
       "default": "false",
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
         "text": "    const device_claims = std.mem.eql(u8, env(\"STWO_RV64_M8_PARITY_DEVICE_CLAIMS\") orelse \"0\", \"1\");"
       },
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_PARITY_ONLY": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
       "default": "\"\"",
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
         "text": "    const only_mode = env(\"STWO_RV64_M8_PARITY_ONLY\") orelse \"\";\n    const only: Only = if (only_mode.len == 0) .all else std.meta.stringToEnum(Only, only_mode) orelse return error.InvalidParityEnvironment;\n    const only_composition = only == .composition;\n    const device_claims = std.mem.eql(u8, env(\"STWO_RV64_M8_PARITY_DEVICE_CLAIMS\") orelse \"0\", \"1\");\n    var stages = pool.stages();\n    var decorator = Decorator{ .a = a, .inner = pool.stages().numerical.?.*, .worker = worker, .symbols = try NG.Symbols.load(&libs.base), .catalogue = try Sources.Catalogue.init(a), .arena_bytes = arena_bytes, .peer = peer, .csym = try NC.Symbols.load(&libs.base) };\n    defer decorator.catalogue.deinit();\n    defer decorator.rows.deinit(a);"
       },
       "expires": "2026-12-09"
     },
     "STWO_RV64_M8_PARITY_SOURCE_DEVICE": {
-      "owner": "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
+      "owner": "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
       "default": "0",
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_native_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_native_producer_parity_main.zig",
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig"
       ],
       "default_evidence": {
-        "path": "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig",
+        "path": "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig",
         "text": "    const peer = Peer{ .copy = libs.addon.lookup(PeerCopy, \"stwo_rv64_jobs_native_peer_copy_v1\") orelse return error.ParityRequiresPeerCopy, .source_device = std.fmt.parseUnsigned(c_int, env(\"STWO_RV64_M8_PARITY_SOURCE_DEVICE\") orelse \"0\", 10) catch return error.InvalidParityEnvironment };\n    const Version = *const fn () callconv(.c) u32;\n    const wide = if (libs.base.lookup(Version, \"stwo_rv64_pcs_request_version\")) |v| v() >= 3 else false;\n    std.debug.print(\"GPU_M8_GN_S2 phase=worker_ready device={} wide={}\\n\", .{ device, wide });\n\n    var config = try Router.Config.fromEnv(a);\n    defer config.deinit(a);\n    var recycler = Main.Recycler.init(std.heap.smp_allocator, 1 << 30);"
       },
       "expires": "2026-12-09"
@@ -4334,13 +4341,13 @@
       "expires": "2026-12-09"
     },
     "STWO_RV64_M9_BLOCK_WORDS": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.cu",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.cu",
       "default": "constexpr uint32_t kBlockWords = STWO_RV64_M9_BLOCK_WORDS;",
       "status": "constant",
       "date": "2026-11-08",
       "references": [
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu",
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_RV64_M9_CLASS_PACKED_INGRESS": {
@@ -4368,48 +4375,48 @@
       "date": "2026-11-08",
       "references": [
         "src/backends/cuda/native/rv64/jobs/outer_packed_class.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu"
       ]
     },
     "STWO_RV64_M9_UNPACK_LENGTH": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.h",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.h",
       "default": "#define STWO_RV64_M9_UNPACK_LENGTH 2u",
       "status": "constant",
       "date": "2026-11-08",
       "references": [
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu",
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_RV64_M9_UNPACK_LZ4": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.h",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.h",
       "default": "#define STWO_RV64_M9_UNPACK_LZ4 4u",
       "status": "constant",
       "date": "2026-11-08",
       "references": [
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu",
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_RV64_M9_UNPACK_OFFSET": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.h",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.h",
       "default": "#define STWO_RV64_M9_UNPACK_OFFSET 8u",
       "status": "constant",
       "date": "2026-11-08",
       "references": [
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu",
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_RV64_M9_UNPACK_SHAPE": {
-      "owner": "src/backends/cuda/native/rv64/m9_class_unpack.h",
+      "owner": "src/backends/cuda/native/rv64/packed_class_unpack.h",
       "default": "#define STWO_RV64_M9_UNPACK_SHAPE 1u",
       "status": "constant",
       "date": "2026-11-08",
       "references": [
         "src/backends/cuda/native/rv64/jobs/outer_packed_class.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.cu",
-        "src/backends/cuda/native/rv64/m9_class_unpack.h"
+        "src/backends/cuda/native/rv64/packed_class_unpack.cu",
+        "src/backends/cuda/native/rv64/packed_class_unpack.h"
       ]
     },
     "STWO_RV64_NATIVE_ROLE_DISPATCH": {
@@ -4432,7 +4439,7 @@
         "scripts/rv64/rv64_m3_pod.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
         "src/integrations/riscv_cpu/word16_execution/native_policy.zig",
-        "src/products/ethereum/statement/cuda/rv64_m8_gn_s2_parity_main.zig"
+        "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig"
       ],
       "default_evidence": {
         "path": "src/integrations/riscv_cpu/word16_execution/native_policy.zig",
@@ -4472,7 +4479,7 @@
       "expires": "2026-12-09"
     },
     "STWO_RV64_OUTER_ASSIGNMENT_NARROW_RUNS": {
-      "owner": "src/integrations/riscv_cuda/rv64/outer_assignment.zig",
+      "owner": "src/integrations/riscv_cuda/rv64/assignment_runs.zig",
       "default": "false",
       "status": "runtime",
       "date": "2026-11-08",
@@ -4480,11 +4487,11 @@
         "conformance/rv64/presets/integration-stack-preset.json",
         "scripts/rv64/rv64_m3_pod.py",
         "scripts/rv64/rv64_m4_arena_job.sh",
-        "src/integrations/riscv_cuda/rv64/outer_assignment.zig"
+        "src/integrations/riscv_cuda/rv64/assignment_runs.zig"
       ],
       "default_evidence": {
-        "path": "src/integrations/riscv_cuda/rv64/outer_assignment.zig",
-        "text": "        const option = std.process.getEnvVarOwned(a, \"STWO_RV64_OUTER_ASSIGNMENT_NARROW_RUNS\") catch |err| switch (err) {\n            error.EnvironmentVariableNotFound => null,\n            else => return err,\n        };\n        defer if (option) |value| a.free(value);\n        const narrow_enabled = try Runs.parseOptIn(option);\n        const narrow = library.lookup(LaunchRun, \"stwo_circuit_assignment_narrow_run_on\");\n        if (narrow_enabled and narrow == null) return error.MissingCircuitAssignmentNarrowRunKernel;"
+        "path": "src/integrations/riscv_cuda/rv64/assignment_runs.zig",
+        "text": "        const option = std.process.getEnvVarOwned(a, \"STWO_RV64_OUTER_ASSIGNMENT_NARROW_RUNS\") catch |err| switch (err) {\n            error.EnvironmentVariableNotFound => null,\n            else => return err,\n        };\n        defer if (option) |value| a.free(value);\n        const narrow_enabled = try parseOptIn(option);\n        const narrow = library.lookup(LaunchRun, \"stwo_circuit_assignment_narrow_run_on\");\n        if (narrow_enabled and narrow == null) return error.MissingCircuitAssignmentNarrowRunKernel;"
       },
       "expires": "2026-12-09"
     },
@@ -4512,7 +4519,9 @@
         "scripts/rv64/rv64_m4_resident.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
         "scripts/rv64/rv64_m7_coalesced_tamper.py",
+        "scripts/rv64/rv64_resident_receiver.py",
         "scripts/rv64/rv64_validation.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "scripts/tests/test_rv64_validation.py",
         "src/integrations/riscv_cuda/rv64/outer_assignment.zig"
       ],
@@ -4537,7 +4546,7 @@
       ],
       "default_evidence": {
         "path": "src/integrations/circuit_cpu/om31/protocol.zig",
-        "text": "pub const PROFILE_ENV = \"STWO_RV64_OUTER_PROFILE\";\n/// Historical r1 domain string. This is NOT the active outer profile: every\n/// identity, wire header, transcript, class key and report must use\n/// `domainName()` (adversarial review, canon-vk: a `pub const domain` kept the\n/// old name and silently meant r1 under every other profile, so a consumer\n/// built against it, e.g. a VK-table header, would label a canonical/m3 table\n/// as r1). Renamed so such callers fail to compile instead.\npub const r1_domain = Profile.r1_b2_q108_p20_fold4.domainName();\nconst unset: u8 = 0xff;\nvar selected = std.atomic.Value(u8).init(unset);"
+        "text": "pub const DEFAULT_PROFILE: Profile = .r1_b2_q108_p20_fold4;\npub const PROFILE_ENV = \"STWO_RV64_OUTER_PROFILE\";"
       },
       "expires": "2026-12-09"
     },
@@ -6603,7 +6612,9 @@
         "scripts/rv64/rv64_m5_rootverify_corpus.py",
         "scripts/rv64/rv64_m7_coalesced_tamper.py",
         "scripts/rv64/rv64_negative_mutations.py",
+        "scripts/rv64/rv64_resident_receiver.py",
         "scripts/rv64/rv64_validation.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "scripts/tests/test_rv64_validation.py",
         "src/products/ethereum/statement/cpu/rv64_recursion/root_verify_main.zig",
         "src/products/ethereum/statement/cpu/word16_global_execution/ethereum/gkr_resources.zig",
@@ -7028,12 +7039,12 @@
       "expires": "2026-12-13"
     },
     "STWO_ZIG_TEST_BLAKE2S_REFERENCE_H": {
-      "owner": "tests/cuda/blake2s_reference.h",
+      "owner": "tests/cuda/native/blake2s_reference.h",
       "default": "not applicable: compile-time constant, macro, ABI/domain tag or generated source marker; not an environment reader",
       "status": "constant",
       "date": "2026-11-13",
       "references": [
-        "tests/cuda/blake2s_reference.h"
+        "tests/cuda/native/blake2s_reference.h"
       ]
     },
     "STWO_ZIG_TEST_SN2_ADAPTED_INPUT": {
@@ -7084,12 +7095,12 @@
       "expires": "2026-12-13"
     },
     "STWO_ZIG_TEST_TRANSCRIPT_REFERENCE_H": {
-      "owner": "tests/cuda/transcript_reference.h",
+      "owner": "tests/cuda/native/transcript_reference.h",
       "default": "not applicable: compile-time constant, macro, ABI/domain tag or generated source marker; not an environment reader",
       "status": "constant",
       "date": "2026-11-13",
       "references": [
-        "tests/cuda/transcript_reference.h"
+        "tests/cuda/native/transcript_reference.h"
       ]
     },
     "STWO_ZIG_WITNESS_ABI_METAL": {

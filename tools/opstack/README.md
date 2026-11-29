@@ -1,11 +1,8 @@
 # Kona on the RV64 proving stack
 
-This is a runnable OP execution guest, not a completed OP validity prover. It
-executes historical OP Mainnet and OP Sepolia blocks with pinned Kona, checks every resulting block
-hash against an independent upstream fixture, and emits requests for the existing
-native/recursive GPU pipeline. It uses no SP1 SDK or SNARK wrapper.
+For the current native proof and fresh receiver commands, start with the [OP Stack statement product](../../src/products/opstack/statement/README.md). This runbook covers pinned Kona execution, fixture acquisition and historical CPU and GPU measurements. Historical OP Mainnet and OP Sepolia replays check block hashes against independent upstream fixtures.
 
-The current CPU-first [delivery gates](../../design/opstack/COMPLETION.md) distinguish execution,
+The archived CPU-first [delivery plan](https://github.com/starknet-innovation/stwo-zig/blob/archive/pre-public-cleanup-20261119/design/opstack/COMPLETION.md) distinguishes execution,
 anchored transition proofs, recursive closure and complete settlement. Historical
 replay measurements do not close those later gates.
 
@@ -14,9 +11,9 @@ five complete native execution proofs and one recursive execution root on the
 M5 Max. It retains separate dependencies and ME43 framing. These measurements
 do not close OP/Mantle L1 derivation, accumulation or settlement gates.
 
-The [CPU tuning record](../../design/opstack/CPU_TUNING.md) links current actual guest-to-root
+The archived [CPU tuning record](https://github.com/starknet-innovation/stwo-zig/blob/archive/pre-public-cleanup-20261119/design/opstack/CPU_TUNING.md) links recorded guest-to-root
 measurements, bounded heavy-fragment profiles and their exact qualification
-limits. The experimental [terminal development loop](https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/src/integrations/riscv_cpu/poseidon2_outer/native_group/terminal_blake/DEV_LOOP.md)
+limits. The experimental [terminal development loop](https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/src/integrations/riscv_cpu/poseidon2_outer/native_group/terminal_blake/DEV_LOOP.md)
 provides narrower build/check commands without changing the standard drivers.
 
 ## Layout on main
@@ -30,16 +27,16 @@ This runbook moved with PR #372 into its own product line
 | `tools/opstack/` | these harnesses (Python package `opstack`, imported with `tools/` on `sys.path`) |
 | `tests/fixtures/opstack/` | fixtures and golden copies of receipts the code reads (`MANIFEST.json`) |
 | `vectors/opstack/` | ABI-probe ELF, guest identity pins, expected transition outputs |
-| `design/opstack/` | design notes ported from PR #372 |
+| `design/opstack/` | integration design and map, with links to archived research |
 
 The prover is the OP product CLI `stwo-opstack-native`. `cpu.py` and
 `cpu_batch.py` pass every operational choice as a flag
 (`--setup-build-threads`, `--gkr-storage`, `--setup-cache ephemeral`,
 `--receiver-setup`, `--receiver-setup-workers`) and refuse ambient `STWO_*`
-variables. Recursion (`cpu_recursion.py`, `recursive_transition.py`), the GPU
+variables. The S1 CLI admits only the options documented in the product guide. The historical commands below include experimental options from the PR head. Recursion (`cpu_recursion.py`, `recursive_transition.py`), the GPU
 harness and the BN254 sparse-tower tools wait on RFC-2 to RFC-9 (S2/S3);
 measurements below were taken on the PR head layout
-(`https://github.com/teddyjfpender/stwo-zig/tree/089bc2437`).
+(`https://github.com/starknet-innovation/stwo-zig/tree/089bc2437`).
 
 ## Build and measure
 
@@ -50,13 +47,13 @@ used only to import the upstream host fixtures, never in the guest.
 ```sh
 rustup toolchain install nightly-2026-08-08 --profile minimal --component rust-src
 python3 -m pip install -r tools/opstack/requirements-host.txt
-python3 tools/opstack/build.py --variant sha --artifacts /workspace/kona-sha
+python3 tools/opstack/build.py --artifacts /workspace/kona \
+  --runner-reference /workspace/runners/rv64-execution
 python3 tools/opstack/mainnet.py --output /workspace/kona-mainnet \
-  --cache /workspace/kona-archive-cache --host /workspace/kona-sha/host
+  --cache /workspace/kona-archive-cache --host /workspace/kona/host
 python3 tools/opstack/benchmark.py --fixtures /workspace/kona-mainnet \
-  --artifacts /workspace/kona-mainnet-bench --host /workspace/kona-sha/host \
-  --guest /workspace/kona-sha/guest.elf --runner /workspace/kona-sha/rv64-execution \
-  --profile ethereum_services_v3 --oracle
+  --artifacts /workspace/kona-mainnet-bench --host /workspace/kona/host \
+  --guest /workspace/kona/guest.elf --runner /workspace/kona/rv64-execution --oracle
 zig build --build-file src/products/opstack/statement/build.zig opstack-native -Doptimize=ReleaseFast -j1
 python3 tools/opstack/cpu.py \
   --request /workspace/kona-mainnet-bench/120794432-proof-config.json \
@@ -64,6 +61,15 @@ python3 tools/opstack/cpu.py \
   --runner src/products/opstack/statement/zig-out/bin/stwo-opstack-native \
   --artifacts /workspace/kona-mainnet-cpu
 ```
+
+The default Kona build uses `canonical-glv` with SHA service enabled, and
+the benchmark defaults to the matching v3 execution profile. An explicit
+software replay uses `build.py --variant software` and
+`benchmark.py --profile software`.
+
+For benchmark execution, supply a qualified RV64 execution runner that
+accepts the OP guest ABI. The S1 product CLI owns native proving and
+verification. Its `execute` command remains gated.
 
 The tested user-transaction block uses a larger batch, four proof workers and a
 separately bounded single setup worker:
@@ -84,7 +90,24 @@ The verified two-lane preset uses `tools/opstack/presets/cpu-8workers-2lanes.jso
 with `--workers 8 --setup-workers 2`. The larger 2,097,151-step geometry on
 block 121057303 uses `tools/opstack/presets/cpu-8workers-single-lane.json` with
 `--batch-steps 2097151 --workers 8 --setup-workers 2`. See the
-[mainnet checkpoint](https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-cpu-20261107/README.md).
+[mainnet checkpoint](https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-cpu-20261107/README.md).
+
+For a CPU host with 64 GiB, the bounded execution-root study used
+`tools/opstack/presets/cpu-16workers-2lanes.json` with
+`--batch-steps 4194303 --workers 16`. It used an external RSS and free-disk
+watchdog alongside the component budgets, which include a 21 GiB schedule
+estimate cap. The measured recursion route and
+separate producer and receiver times are in the
+[CPU proof latency study](../../design/opstack/cpu-end-to-end.md). Use
+`verified_timing.native_start_to_verified_root_seconds` from the CPU
+recursion harness when selecting configurations. It includes cold setup,
+proof production and independent root admission. Artifact hashing and
+corruption diagnostics run afterward.
+
+The larger `cpu-18workers-3lanes.json` preset pairs with `--workers 18`.
+It admits three six-worker lanes under a 29 GiB schedule estimate and
+was faster on OP 121,003,241 in a bounded comparison. Use the smaller
+two-lane preset when its memory envelope fits the host better.
 
 Batch geometry comes from the request unless `--batch-steps` overrides it. The
 benchmark-generated request uses 4,194,303; use the measured 1,048,575-step setting
@@ -173,9 +196,9 @@ admitted JUMPDEST scanner and aligned immutable bytecode storage. `canonical`
 uses the optional guest-only canonical Fq/Fp2 adapter. `canonical-glv` additionally
 uses joint-window GLV for G1 multiplication. `canonical-glv-hinted` adds the
 optional checked pairing residue path. All are explicit experimental choices;
-see [precompile boundaries](../../design/opstack/PRECOMPILES.md) for validation and software fallbacks.
+see [precompile boundaries](https://github.com/starknet-innovation/stwo-zig/blob/archive/pre-public-cleanup-20261119/design/opstack/PRECOMPILES.md) for validation and software fallbacks.
 
-The optional [Arkworks Montgomery client](../../design/opstack/MONTGOMERY.md) uses existing v3 field
+The optional [Arkworks Montgomery client](https://github.com/starknet-innovation/stwo-zig/blob/archive/pre-public-cleanup-20261119/design/opstack/MONTGOMERY.md) uses existing v3 field
 services for blob interpolation and KZG arithmetic. Its instruction reductions
 are execution measurements; complete prover savings remain to be measured.
 `blob-eval-services`, `transition-montgomery` and `transition-sha-montgomery`
@@ -245,7 +268,7 @@ there is no OP-specific implementation of the VM or crypto executor.
 
 Run the build, fixture import and execution benchmark above with
 `--profile ethereum_services_v3 --oracle`. On a Linux CUDA host with a matching
-[resident native CUDA runtime](https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/design/riscv/rv64-gpu-handoff-20261104.md),
+[resident native CUDA runtime](https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/design/riscv/rv64-gpu-handoff-20261104.md),
 build the producer and independent CPU receiver from the same checkout:
 
 ```sh
@@ -263,7 +286,7 @@ python3 tools/opstack/gpu.py --block 121057303 \
 ```
 
 Set the runtime path and SHA-256 from the matching native image's build
-receipt. The [image builder](https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/scripts/rv64_cuda_resident_image_build.py)
+receipt. The [image builder](https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/scripts/rv64_cuda_resident_image_build.py)
 links the generated CUDA kernels; the driver loads that image at runtime. The run keeps the exact
 input, program and tool hashes, source-derived CPU scope count, measured CUDA
 launch and event evidence, producer wall and RSS, sampled whole-device memory,
@@ -316,7 +339,7 @@ cache, then copies the exact binary to the fresh artifact directory. Ambient
 selects a common value of 8..1048576 or `off`; defaults remain 16/16/16/8. Values
 below 8 are rejected before the existing wrapper can peel an unaligned head.
 
-The [maintained mainnet report](https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-mainnet-20261106/README.md) separates guest execution, exact source-cell cost,
+The [maintained mainnet report](https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-mainnet-20261106/README.md) separates guest execution, exact source-cell cost,
 CPU proof production, fresh reception and negative controls. A diagnostic
 execution receipt's `proof_supported: false` describes that execution command;
 only the separate CPU receipt establishes physical STARK proof verification.
@@ -465,4 +488,4 @@ A production replacement also needs modern OP Mainnet/Base fixtures and broad
 op-reth differential coverage, physical OP GPU measurements, bounded resident
 job scheduling, final STARK compression and a direct on-chain STARK verifier.
 There is deliberately no success flag or dummy verifier standing in for these
-missing pieces. See the dated report under `https://github.com/teddyjfpender/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-20261106`.
+missing pieces. See the dated report under `https://github.com/starknet-innovation/stwo-zig/blob/089bc2437/vectors/reports/rv64-opstack-20261106`.

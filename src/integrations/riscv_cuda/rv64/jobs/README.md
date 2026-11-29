@@ -1,6 +1,6 @@
 # rv64/jobs — M8 job runtime (as built)
 
-Work in the single canonical checkout, `/Users/theodorepender/Coding/stwo-zig`.
+Work in the single canonical checkout, `.`.
 These are the three developer entrypoints:
 
 | Purpose | Command |
@@ -8,6 +8,36 @@ These are the three developer entrypoints:
 | Inner loop | `python3 scripts/dev_test.py <changed-paths>` |
 | Before every push | `bash scripts/rv64_gate.sh --stream m8-gn-bind --out <new-receipt-dir> --source-commit <sha> --runtime <pinned-runtime.json>` |
 | GPU-native regression set | `python3 scripts/rv64_m8_bench15.py run --assets <pinned-assets.json> --out <regression-dir> --arms gpu-native` |
+
+## Single-GPU live service
+
+For a live basket run, point `RV64_M3_ROOT` at the pod installation containing
+the original basket inputs and the shared GPU lock. Its `src/<stream>` entry
+must resolve to the running checkout. Supply a complete proving request from
+the maintained guest build, including its terminal PC and symbols, and its
+independently measured per-block census. Use the hardware preset and capacity
+of the comparison.
+
+```sh
+python3 scripts/rv64_m8_bench15.py live --assets "$ASSETS" --preset "$PRESET" \
+  --workload "$GUEST_CENSUS" --guest-request "$GUEST_REQUEST" --guest-elf "$GUEST_ELF" \
+  --guest-execution cuda --device-cap-bytes "$DEVICE_CAP_BYTES" --out "$RESULTS"
+```
+
+The harness creates a private plan and request directory under `$RESULTS/service`.
+It uses the ABI from the qualified guest request and checks the original input
+bytes, output pins, guest ELF digest and measured shard counts before launch.
+The existing lock, binaries and catalogues stay shared. The census maps decimal block numbers to `instructions`, `cpu_segments`,
+`elf_sha256`, `input_sha256` and `output` (hex). Add `--prepare-only` to
+validate the same pins without acquiring a GPU. For a subsequent run, set
+`RV64_M3_ROOT` to that prepared `service` directory and supply a new results
+directory. With prepared inputs, omit `--guest-request` and `--guest-elf`.
+
+The default live route keeps a single CUDA proof worker for native and recursive
+jobs. The installed witness executor can run on the host or on CUDA. Receipts
+report its execution domain separately from the GPU proof span. Each retained
+root goes through a fresh CPU receiver. The archived comparison arms use their
+own pinned configurations.
 
 Use `dev_test.py --optimize ReleaseFast <changed-paths>` to reproduce optimized
 CI failures. Without an override, focused tests use Debug and package fallbacks
@@ -32,7 +62,19 @@ Large compiles and proof gates run in the corresponding frozen pod source
 snapshot. Transport must preserve the canonical source identity; do not select
 another laptop worktree to build a different component. The gate owns its GPU
 lock. The regression command covers the complete basket unless a diagnostic
-subset is explicitly selected; subset evidence is not a basket pass.
+subset is explicitly selected. Start a lease with the same subset at preflight
+and execution so missing files fail before any service starts.
+
+```sh
+python3 scripts/rv64_m8_bench15.py check --assets "$ASSETS" --blocks 24628607
+python3 scripts/rv64_m8_bench15.py run --assets "$ASSETS" --out "$RESULTS" \
+  --arms gpu-native --gpus 1 --blocks 24628607 --rounds 1 --profile none
+```
+
+Choose the hardware, pinned preset and capacity explicitly for a capacity
+study. Omit `--blocks` and keep the full comparison rounds for the basket
+gate. A one-round subset produces a fresh receiver result and keeps the
+existing proof comparison to the frozen default on the development blocks.
 
 Spec: `design/riscv/rv64-m8-job-architecture.md`. The current
 [resource and development contract](../../../../../design/riscv/rv64-gpu-hygiene.md)

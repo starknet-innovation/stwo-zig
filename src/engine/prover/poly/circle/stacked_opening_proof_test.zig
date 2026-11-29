@@ -3,31 +3,32 @@
 const std = @import("std");
 const core = @import("stwo_core");
 const stack = @import("stacked_opening.zig");
+const Source = @import("stacked_commitment.zig");
 const Poly = @import("poly.zig").CircleCoefficients;
 const Base = core.fields.m31.M31;
 const Secure = core.fields.om31.OM31;
 const Point = core.circle.CirclePoint(Secure);
 const Channel = core.channel.raw_mod_m31.Om31Channel;
-const Hash = core.vcs_lifted.blake2_merkle.Blake2sPlainMerkleHasher;
+const Hash = core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleHasher;
 const Host = @import("../../pcs/commitment_tree.zig").HostMerkleBackend;
 const Tree = Host.MerkleTree(Hash);
 const TreeVerifier = core.vcs_lifted.verifier.MerkleVerifierLifted(Hash);
 const FRI = core.fri.ForField(Secure);
 const Mix = struct {
     pub fn mixRoot(channel: *Channel, root: Hash.Hash) void {
-        core.vcs_lifted.blake2_merkle.Blake2sPlainMerkleChannel.mixRoot(&channel.inner, root);
+        core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleChannel.mixRoot(&channel.inner, root);
     }
 };
 const Prover = @import("../../fri_family.zig").ForField(Secure).FriProver(Host, Hash, Mix);
 const Verifier = FRI.FriVerifier(Hash, Mix);
 const Column = @import("../../secure_column.zig").SecureColumnByCoordsFor(Secure);
 const alloc = std.testing.allocator;
-const width = 4;
+const width = 8;
 const rows = 16;
-const degree_log = 6;
-const domain_log = 8;
+const degree_log = std.math.log2_int(usize, rows * width);
+const domain_log = degree_log + 2;
 const domain = core.poly.circle.canonic.CanonicCoset.new(domain_log).circleDomain();
-const groups = 3;
+const groups = 5;
 const direct_log = domain_log - 2;
 const direct_domain = core.poly.circle.canonic.CanonicCoset.new(direct_log).circleDomain();
 const Samples = [2][groups * width]Secure;
@@ -40,8 +41,22 @@ fn config() core.fri.FriConfig {
     return c;
 }
 
-fn start(channel: *Channel, roots: [2]Hash.Hash) ![2]Point {
+fn sourceLayout(tree_ordinal: u32) !Source.Layout {
+    const logs: [groups * width]u32 = @splat(std.math.log2_int(usize, rows));
+    const masks: [logs.len][]const i32 = @splat(&.{ 0, 1 });
+    return (try Source.Layout.init(alloc, &logs, &masks, .{
+        .air_log = std.math.log2_int(usize, rows),
+        .quotient_log = degree_log,
+        .blowup_log = domain_log - degree_log,
+        .max_width = width,
+        .worker_ordinal = 0,
+        .tree_ordinal = tree_ordinal,
+    })) orelse error.TestLayoutDidNotPack;
+}
+
+fn start(channel: *Channel, roots: [2]Hash.Hash, layout: *const Source.Layout) ![2]Point {
     channel.mixU32s(&.{ 0x53544b50, groups, width, rows, domain_log, direct_log, 0, 1 });
+    layout.mixInto(channel);
     for (roots) |root| Mix.mixRoot(channel, root);
     const z = try core.circle.randomSecureFieldPointFor(Secure, channel);
     const step = core.poly.circle.canonic.CanonicCoset.new(4).step();
@@ -64,17 +79,6 @@ fn rawAnswer(opened: Row, alpha: [groups]Secure) Secure {
     return sum;
 }
 
-fn pairs(queries: []const usize, out: *[2 * 15]usize) []const usize {
-    var n: usize = 0;
-    for (queries) |i| {
-        const first = i & ~@as(usize, 1);
-        if (n != 0 and out[n - 2] == first) continue;
-        out[n..][0..2].* = .{ first, first + 1 };
-        n += 2;
-    }
-    return out[0..n];
-}
-
 const Opening = Tree.DecommitmentResult;
 const Proof = FRI.FriProof(Hash);
 fn directPositions(queries: []const usize) ![]usize {
@@ -83,9 +87,9 @@ fn directPositions(queries: []const usize) ![]usize {
     return core.queries.sortedUniquePositions(alloc, projected);
 }
 
-fn receive(roots: [2]Hash.Hash, samples: *const Samples, direct_sample: Secure, opening: *const Opening, direct_opening: *const Opening, proof: Proof) !void {
+fn receive(roots: [2]Hash.Hash, samples: *const Samples, direct_sample: Secure, opening: *const Opening, direct_opening: *const Opening, proof: Proof, layout: *const Source.Layout) !void {
     var channel = Channel.init();
-    const z = try start(&channel, roots);
+    const z = try start(&channel, roots, layout);
     const alpha = weights(&channel, samples, direct_sample);
     const direct_raw = channel.drawSecureFelt();
     const direct_deep = channel.drawSecureFelt();
@@ -93,11 +97,11 @@ fn receive(roots: [2]Hash.Hash, samples: *const Samples, direct_sample: Secure, 
     defer verifier.deinit(alloc);
     const queries = try verifier.sampleQueryPositions(alloc, &channel);
     defer alloc.free(queries);
-    var positions: [30]usize = undefined;
-    const both = pairs(queries, &positions);
-    var auth = try TreeVerifier.init(alloc, roots[0], &([_]u32{domain_log} ** groups));
+    var projection = try layout.projectQueries(alloc, queries);
+    defer projection.deinit(alloc);
+    var auth = try TreeVerifier.init(alloc, roots[0], layout.column_logs);
     defer auth.deinit(alloc);
-    try auth.verify(alloc, both, opening.queried_values, opening.decommitment.decommitment);
+    try auth.verify(alloc, projection.positions, opening.queried_values, opening.decommitment.decommitment);
 
     const direct_indices = try directPositions(queries);
     defer alloc.free(direct_indices);
@@ -112,9 +116,8 @@ fn receive(roots: [2]Hash.Hash, samples: *const Samples, direct_sample: Secure, 
     var second = try stack.Batch.init(alloc, width, &alpha[2], z[1], &samples[1]);
     defer second.deinit(alloc);
     var answers: [15]Secure = undefined;
-    var at: usize = 0;
-    for (queries, 0..) |i, j| {
-        while (both[at] != i) at += 1;
+    for (queries, projection.selections, 0..) |i, selected, j| {
+        const at = 2 * selected.pair + @intFromBool(selected.odd);
         var opened: Row = undefined;
         var sibling: Row = undefined;
         for (opening.queried_values, &opened, &sibling) |payload, *v, *s| {
@@ -131,16 +134,21 @@ fn receive(roots: [2]Hash.Hash, samples: *const Samples, direct_sample: Secure, 
     try verifier.decommit(alloc, answers[0..queries.len]);
 }
 
-test "stacked Circle opening authenticates both siblings and verifies a two-mask OM31 FRI proof" {
+test "stacked Circle width eight authenticates both siblings and verifies a two-mask OM31 FRI proof" {
+    var layout = try sourceLayout(1);
+    defer layout.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, &([_]u32{domain_log} ** groups), layout.column_logs);
     var columns: [groups * width][rows]Base = undefined;
     for (&columns, 0..) |*c, j| for (c, 0..) |*v, i| {
         v.* = Base.fromU64((j + 13) * (i + 5) * (i + 101) + 311 * j * j);
     };
+    var logical: [groups * width]Poly = undefined;
+    for (&columns, &logical) |*column, *polynomial| polynomial.* = try Poly.initBorrowed(column);
     var traces: [groups][1 << domain_log]Base = undefined;
     var trace_columns: [groups][]const Base = undefined;
     for (&traces, &trace_columns, 0..) |*trace, *column, g| {
         var coefficients: [width * rows]Base = undefined;
-        try stack.pack(std.mem.bytesAsSlice(Base, std.mem.sliceAsBytes(columns[g * width ..][0..width])), width, &coefficients);
+        try layout.packColumn(g, &logical, &coefficients);
         const packed_poly = try Poly.initBorrowed(&coefficients);
         for (trace, 0..) |*v, i| {
             const p = domain.at(core.utils.bitReverseIndex(i, domain_log));
@@ -150,6 +158,15 @@ test "stacked Circle opening authenticates both siblings and verifies a two-mask
     }
     var tree = try Tree.commit(alloc, &trace_columns);
     defer tree.deinit(alloc);
+    const column_bytes = @sizeOf(Base) * domain.size();
+    try std.testing.expectError(error.InvalidPackedSourceGeometry, Source.commit(alloc, &layout, &logical, column_bytes - 1));
+    var compact = try Source.commit(alloc, &layout, &logical, column_bytes);
+    defer compact.deinit(alloc);
+    var wide_wave = try Source.commit(alloc, &layout, &logical, groups * column_bytes);
+    defer wide_wave.deinit(alloc);
+    try std.testing.expectEqual(tree.root(), compact.root());
+    try std.testing.expectEqual(tree.root(), wide_wave.root());
+    compact.pruneBottomLayers(2);
     // A separate direct tree uses the shorter source domain and one OODS mask.
     var coefficients: [rows]Base = undefined;
     for (&coefficients, 0..) |*v, i| v.* = Base.fromU64(23 * i * i + 101);
@@ -163,7 +180,7 @@ test "stacked Circle opening authenticates both siblings and verifies a two-mask
     defer small_tree.deinit(alloc);
     const roots = [2]Hash.Hash{ tree.root(), small_tree.root() };
     var channel = Channel.init();
-    const z = try start(&channel, roots);
+    const z = try start(&channel, roots, &layout);
     var samples: Samples = undefined;
     for (z, &samples) |p, *mask| for (columns, mask) |col, *sample| {
         sample.* = (try Poly.initBorrowed(&col)).evalAtPointFor(Secure, p);
@@ -176,55 +193,86 @@ test "stacked Circle opening authenticates both siblings and verifies a two-mask
     var values = try Column.uninitialized(alloc, traces[0].len);
     var owns_values = true;
     defer if (owns_values) values.deinit(alloc);
-    // Use separate group equations on the prover and the shared projection on the receiver.
-    for (0..traces[0].len) |i| {
-        const w = domain.at(core.utils.bitReverseIndex(i, domain_log));
-        var answer = Secure.zero();
-        for (trace_columns, 0..) |trace, g| {
-            answer = answer.add(alpha[0][g].mulM31(trace[i]));
-            for (z, samples, alpha[1..]) |point, mask, coefficient| {
-                answer = answer.add(coefficient[g].mul(try stack.quotient(w, trace[i], trace[i ^ 1], point, mask[g * width ..][0..width])));
-            }
+    var first = try stack.Batch.init(alloc, width, &alpha[1], z[0], &samples[0]);
+    defer first.deinit(alloc);
+    var second = try stack.Batch.init(alloc, width, &alpha[2], z[1], &samples[1]);
+    defer second.deinit(alloc);
+    for (0..traces[0].len / 2) |pair| {
+        const i = pair * 2;
+        const point = domain.at(core.utils.bitReverseIndex(i, domain_log));
+        var even: Row = undefined;
+        var odd: Row = undefined;
+        for (trace_columns, &even, &odd) |trace, *lhs, *rhs| {
+            lhs.* = trace[i];
+            rhs.* = trace[i + 1];
         }
-        const index = (i >> (domain_log - direct_log + 1) << 1) | (i & 1);
-        const p = direct_domain.at(core.utils.bitReverseIndex(index, direct_log));
-        try std.testing.expectEqual(p, w.repeatedDouble(domain_log - direct_log));
-        const v = small_trace[index];
-        const d = core.constraints.quadraticLineDenominator(Secure, z[0], p);
-        const q = line.c.mulM31(v).sub(line.a.mulM31(p.y)).sub(line.b).mulInner(try d.inv());
-        values.set(i, answer.add(q).add(direct_raw.mulM31(v)));
+        const current = try first.answerPair(point, &even, &odd);
+        const shifted = try second.answerPair(point, &even, &odd);
+        const paired = [2]Secure{ current.value.add(shifted.value), current.conjugate.add(shifted.conjugate) };
+        for (paired, 0..) |answer, sign| {
+            const position = i + sign;
+            const w = if (sign == 0) point else point.conjugate();
+            var expected = rawAnswer(if (sign == 0) even else odd, alpha[0]);
+            for (trace_columns, 0..) |trace, g| {
+                for (z, samples, alpha[1..]) |mask_point, mask, coefficient| {
+                    expected = expected.add(coefficient[g].mul(try stack.quotient(w, trace[position], trace[position ^ 1], mask_point, mask[g * width ..][0..width])));
+                }
+            }
+            const raw = rawAnswer(if (sign == 0) even else odd, alpha[0]);
+            try std.testing.expectEqual(expected, answer.add(raw));
+            const index = (position >> (domain_log - direct_log + 1) << 1) | sign;
+            const p = direct_domain.at(core.utils.bitReverseIndex(index, direct_log));
+            try std.testing.expectEqual(p, w.repeatedDouble(domain_log - direct_log));
+            const v = small_trace[index];
+            const d = core.constraints.quadraticLineDenominator(Secure, z[0], p);
+            const q = line.c.mulM31(v).sub(line.a.mulM31(p.y)).sub(line.b).mulInner(try d.inv());
+            values.set(position, answer.add(raw).add(q).add(direct_raw.mulM31(v)));
+        }
     }
     owns_values = false; // commit takes ownership, including on errors.
     const prover = try Prover.commit(alloc, &channel, config(), domain, values);
     var result = try prover.decommit(alloc, &channel);
     defer result.deinit(alloc);
-    var positions: [30]usize = undefined;
-    var opening = try tree.decommit(alloc, pairs(result.query_positions, &positions), &trace_columns);
+    var projection = try layout.projectQueries(alloc, result.query_positions);
+    defer projection.deinit(alloc);
+    var reference_opening = try tree.decommit(alloc, projection.positions, &trace_columns);
+    defer reference_opening.deinit(alloc);
+    const coefficient_bytes = @sizeOf(Base) * rows * width * groups;
+    try std.testing.expectError(error.PackedCoefficientBudget, Source.open(alloc, &layout, &compact, &logical, projection.positions, coefficient_bytes - 1));
+    var opening = try Source.open(alloc, &layout, &compact, &logical, projection.positions, coefficient_bytes);
     defer opening.deinit(alloc);
+    try std.testing.expectEqualDeep(reference_opening.queried_values, opening.queried_values);
+    try std.testing.expectEqualDeep(reference_opening.decommitment.decommitment, opening.decommitment.decommitment);
     const direct_indices = try directPositions(result.query_positions);
     defer alloc.free(direct_indices);
     var direct_opening = try small_tree.decommit(alloc, direct_indices, &.{&small_trace});
     defer direct_opening.deinit(alloc);
-    try receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof);
+    try receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout);
+
+    var wrong_tree = try sourceLayout(2);
+    defer wrong_tree.deinit(alloc);
+    if (receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &wrong_tree)) |_|
+        return error.ChangedTreeIdentityAccepted
+    else |_| {}
 
     const small_word = &direct_opening.queried_values[0][0];
     small_word.* = small_word.add(Base.one());
-    try std.testing.expectError(error.RootMismatch, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof));
+    try std.testing.expectError(error.RootMismatch, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout));
     small_word.* = small_word.sub(Base.one());
 
-    const index = if (result.query_positions[0] & 1 == 0) @as(usize, 1) else 0;
-    const word = &opening.queried_values[groups - 1][index];
-    const saved = word.*;
-    word.* = saved.add(Base.one());
-    try std.testing.expectError(error.RootMismatch, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof));
-    word.* = saved;
+    for (0..2) |sign| {
+        const word = &opening.queried_values[groups - 1][sign];
+        word.* = word.add(Base.one());
+        try std.testing.expectError(error.RootMismatch, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout));
+        word.* = word.sub(Base.one());
+    }
     // Changing the shifted mask changes the Fiat-Shamir query set.
     samples[1][width + 2] = samples[1][width + 2].add(Secure.one());
-    try std.testing.expectError(error.InvalidQueryShape, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof));
+    try std.testing.expectError(error.InvalidQueryShape, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout));
     samples[1][width + 2] = samples[1][width + 2].sub(Secure.one());
     // Mutate an unqueried FRI witness under the original transcript. The trace
     // authentication still succeeds, so the FRI verifier must reject it.
     const witness = &result.fri_proof.proof.first_layer.fri_witness[0];
     witness.* = witness.add(Secure.one());
-    try std.testing.expectError(error.FirstLayerCommitmentInvalid, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof));
+    try std.testing.expectError(error.FirstLayerCommitmentInvalid, receive(roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout));
 }

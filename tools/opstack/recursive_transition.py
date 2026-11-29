@@ -27,6 +27,8 @@ OUTER_DOMAINS = {
     "m5_outer_canonical_m3_b4_q51_p26_fold4_v1": "m5-canonical-m3-b4-q51-p26-fold4",
     "m6_outer_diet_k3_r1_b2_q108_p20_fold4_v1": "m6-diet-k3-q108-p20-fold4",
     "m6_outer_diet_k4_cap3_r1_b2_q108_p20_fold4_v1": "m6-diet-k4-cap3-q108-p20-fold4",
+    "cpu_direct_products_k4_cap3_b2_q108_p20_fold4_v1": "cpu-direct-products-k4-cap3-q108-p20-fold4",
+    "cpu_mixed_k4_cap3_b2_q108_p20_fold4_v1": "cpu-mixed-k4-cap3-q108-p20-fold4",
     "m7_outer_gkr_k4_cap3_r1_b2_q108_p20_fold4_v1": "m7-outer-gkr-k4-cap3-q108-p20-fold4",
 }
 FIELDS = (
@@ -109,6 +111,14 @@ def wire_bytes(value, length):
     return value
 
 
+def completed_block(report):
+    """Read the neutral completion field and archived execution receipts."""
+    archived = report.get("completed_ethereum_block", True)
+    return archived is True and report.get(
+        "completed_block", report.get("completed_ethereum_block")
+    ) is True
+
+
 def admit_receipt(
     report,
     expected_output,
@@ -119,7 +129,6 @@ def admit_receipt(
         raise ValueError("unsupported receiver native profile")
     for flag in (
         "accepted",
-        "completed_ethereum_block",
         "shared_fresh_native_authority",
         "native_verified_before_recursion",
         "existing_recursive_proofs_only",
@@ -133,8 +142,9 @@ def admit_receipt(
     domain = OUTER_DOMAINS[expected_outer_profile]
     if (
         report.get("security_qualified") is not False
+        or not completed_block(report)
         or native.get("accepted") is not True
-        or native.get("completed_ethereum_block") is not True
+        or not completed_block(native)
         or native.get("security_profile") != expected_native_profile
         or outer_profile != f"stwo/circuit/native-om31/{domain}/lens-v1"
         or wire_bytes(report["output"], 43) != expected_output
