@@ -124,15 +124,15 @@ acceptance and rejection of altered openings for nonconstant, 1,024-row FRI
 inputs. The Cairo test proves and verifies the repository's 32,768-row
 Fibonacci register trace. Set `STWO_FPGA_TRACE` to select another binary trace.
 
-| Verified workload | Fold payload bytes | Fold cycles | Prior four-lane hash cycles | Pipeline hash cycles |
+| Verified workload | Fold payload bytes | Fold cycles | Prior four-lane hash cycles | Resident commit cycles |
 |---|---:|---:|---:|---:|
-| QM31, 1,024 rows, step 1 | 53,600 | 1,870 | 12,473 | 6,199 |
-| QM31, 1,024 rows, step 4 | 23,392 | 1,066 | 1,719 | 1,018 |
-| OM31, 1,024 rows, step 1 | 103,168 | 1,809 | 12,473 | 6,199 |
-| OM31, 1,024 rows, step 4 | 42,752 | 990 | 2,482 | 1,351 |
-| Cairo register trace, 32,768 rows | 3,424,352 | 118,798 | 1,579,288 | 514,707 |
-| RV64 FRI case 1, 16,384 rows | 677,312 | 15,639 | 38,561 | 16,521 |
-| RV64 FRI case 5, 524,288 rows | 21,670,912 | 500,266 | 1,232,232 | 519,403 |
+| QM31, 1,024 rows, step 1 | 53,600 | 1,870 | 12,473 | 5,606 |
+| QM31, 1,024 rows, step 4 | 23,392 | 1,066 | 1,719 | 939 |
+| OM31, 1,024 rows, step 1 | 103,168 | 1,809 | 12,473 | 5,606 |
+| OM31, 1,024 rows, step 4 | 42,752 | 990 | 2,482 | 1,276 |
+| Cairo register trace, 32,768 rows | 3,424,352 | 118,798 | 1,579,288 | 456,939 |
+| RV64 FRI case 1, 16,384 rows | 677,312 | 15,639 | 38,561 | 15,238 |
+| RV64 FRI case 5, 524,288 rows | 21,670,912 | 500,266 | 1,232,232 | 478,155 |
 
 The native RV64 oracle cases use the same coefficient seed, channel tag,
 degree, blowup, fold step and 256 queries as
@@ -183,18 +183,26 @@ fixture uses step 1 and retires the same work in the same cycle count. Compare
 one-job latency, parallel jobs per device, and energy on the chosen board.
 
 **Commitment interface.** The command supplies log row count (0–10), words
-per row (1–32), prefix mode and two seeds. Each 64-byte beat is zero-padded.
+per row (1–32), prefix mode, aligned tree-relative heap base and two seeds. Each 64-byte beat is zero-padded.
 For a two-block row the sender supplies block zero of every row first, then
 block one of every row. Twenty registered BLAKE2s half-rounds apply fixed
 message permutations. The pipeline accepts one block per unstalled clock.
 Registered reads from two child banks supply either the saved first-block
-chaining value or the next pair of child digests. Final digests retire in
-tree-layer order. The host retains every opening path and merges tile roots
-when a tree exceeds 1,024 leaves.
+chaining value or the next pair of child digests. Sibling digests retire together into a 512-bit device store. Each tree owns
+a one-based binary heap. The final singleton uses a lane mask to preserve
+its neighbor. Each tile returns one root after the final store handshake.
+Trees larger than 1,024 leaves submit the returned roots for upper merges.
+The shell must order accepted writes before subsequent reads of the tree.
+
+For openings, `merkle_gather` accepts a layer and 32-bit indices in query
+order. A 16-entry tag queue decouples requests from ordered memory responses.
+Consecutive requests to the same word reuse its response, including duplicates
+and siblings in either order. The Verilator memory model uses eight clocks of
+read latency and independently stalls the index, memory and result ports.
 
 Exactly uniform trees need one leaf compression sequence and one parent hash
 per level. The host checks every field word until the first mismatch, computes
-each distinct digest in RTL and fills opening storage from the result. The
+each distinct digest in RTL and retains one result per height for all openings. The
 Cairo trace reused 131,054 digests. Both nonconstant RV64 cases reused zero.
 Physical counts appear in `leaves` and `parents`, with `reused` reported
 separately. Unsupported profiles, mixed heights and wider rows still delegate
@@ -202,8 +210,8 @@ to the host. Fold-to-hash handoff still uses host memory.
 
 Tests compare every tree layer, reject invalid inputs, cover both hash profiles,
 flip the final word of a uniform candidate, stall the output and reset in
-flight. The raw stream test requires 128 consecutive leaf issues and 128
-consecutive retirements on the unstalled port. The 1,024-leaf test allows at
+flight. The raw stream test requires 128 consecutive leaf issues and 64
+paired writes at two-clock intervals on the unstalled port. The 1,024-leaf test allows at
 most 1.5 clocks per digest across the whole tree, including deterministic stalls.
 
 **Compare with CUDA.** Build the repository's `rv64-fri-fixtures` executable
@@ -224,19 +232,30 @@ result. Repeat the same fixtures on a routed board and report cold times and
 warm median/p95 for each scope. For a full-prover claim also measure verified
 job wall time, peak power and cost per proof on both hosts.
 
-With the current serial handoff, case 5 uses 1,019,669 simulated fold-plus-tree
-cycles. For a measured CUDA tree-plus-fold time of T microseconds, the FPGA
-requires more than 1,019,669/T MHz at the same cycle counts before extra
-transfer and host costs. At a hypothetical 250 MHz that is 4.08 ms. The case
-also moved 21,670,912 fold-port bytes, 279,692 hash-input beats of 64 bytes and
-279,627 hash-output beats of 32 bytes. Measure board DMA and overlap directly.
-No routed clock or physical timing has been established.
+On the same fixtures the previous pipeline exported every physical digest.
+The new host payload counts fold traffic, 64-byte commitment input beats,
+32-byte tile roots, 4-byte indices and 32-byte opening replies. It excludes
+command metadata, bus framing and host work. Device memory traffic is separate.
 
-**Hardware experiment.** Map `fold_stream` plus `fold_pair.sv` and
-`merkle_tile.sv` plus `blake_stream.sv` into a board shell. Measure DMA and dispatch first, then
-compare host-mediated commitments against feeding resident fold output directly
-into hash lanes and retaining tree levels in device memory. Record routed
-clock, hash throughput, bytes crossing PCIe and verified end-to-end wall time.
+| Workload | Previous host payload | Resident host payload | Opening digests / 64-byte reads | Gather cycles |
+|---|---:|---:|---:|---:|
+| RV64 case 1 | 1,516,000 B | 1,349,376 B | 3,128 / 1,564 | 4,322 |
+| RV64 case 5 | 48,519,264 B | 39,913,248 B | 9,376 / 4,688 | 12,682 |
+| Cairo register trace | 28,596,864 B | 16,145,224 B | 3,442 / 1,721 | 6,160 |
+
+Case 5 commits in 478,155 hash clocks versus 519,403 previously. Its device
+memory accepts 139,884 store beats and supplies 4,688 read beats. The two
+serial fold and commit stages take 978,421 clocks. For a measured CUDA
+tree-plus-fold time of T microseconds, their break-even clock is 978,421/T
+MHz before transfer and host work. At a hypothetical 250 MHz these stages
+take 3.91 ms. Gather takes another 12,682 simulated clocks. Actual memory
+latency, clock rate and overlap require measurements in the board shell.
+
+**Hardware experiment.** Connect the fold, commitment and gather RTL to
+a board shell with masked writes, ordered memory responses and DMA. Measure
+dispatch, host transfers, memory traffic and independent proof acceptance.
+Fold-to-hash transfer still traverses host memory and now accounts for much
+of the remaining traffic. Compare direct device handoff on the same fixtures.
 The current harness covers RV64's OM31 FRI and the generic Cairo trace AIR.
 Full RV64 guest proofs and official Cairo AIR/PIE service proofs require
 separate qualification.
@@ -248,6 +267,7 @@ utilization, route status and timing reports to a fresh directory. For example:
 ```sh
 vivado -mode batch -source tests/fpga/fri/route.tcl -tclargs fold_stream 8 xcvu9p-flgb2104-2-i 4.0 route-fold8
 vivado -mode batch -source tests/fpga/fri/route.tcl -tclargs merkle_tile - xcvu9p-flgb2104-2-i 4.0 route-hash
+vivado -mode batch -source tests/fpga/fri/route.tcl -tclargs merkle_gather - xcvu9p-flgb2104-2-i 4.0 route-gather
 ```
 
 The acceptance message requires completed routing and nonnegative internal
@@ -266,7 +286,9 @@ Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
 | Paired fold W=8 | 15,387 | 2,787 | 280 | 180 RAM32M16 |
 | Prior iterative BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
 | Prior four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
-| Pipelined Merkle tile | 14,974 | 16,290 | 0 | 8 RAMB36E2 |
+| Prior pipelined Merkle tile | 14,974 | 16,290 | 0 | 8 RAMB36E2 |
+| Resident Merkle tile | 15,307 | 17,382 | 0 | 8 RAMB36E2 |
+| Opening reader | 951 | 659 | 0 | 1 RAM32M16 |
 
 The pipeline trades flip-flops and eight block RAMs for throughput and a
 larger tile. Its delayed message/seed paths also map to 1,504 SRL16E and 256

@@ -91,6 +91,10 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
         // host copy or serializing the two arithmetic lanes breaks a ceiling.
         try std.testing.expect((2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4 <= 22_000_000);
         try std.testing.expect(Fpga.counters.cycles <= 510_000);
+        try std.testing.expect(merkle.stats.host_trees == 0 and merkle.stats.query_hashes > 0);
+        try std.testing.expect(merkle.stats.cycles <= 485_000 and merkle.stats.read_cycles <= 13_000);
+        const host_hash_bytes = (merkle.stats.tiles + merkle.stats.query_hashes) * 32 + merkle.stats.query_hashes * 4;
+        try std.testing.expect(host_hash_bytes <= 350_000);
     }
     try std.testing.expectEqualDeep(reference.fri_proof.proof, output.fri_proof.proof);
     try std.testing.expectEqual(host_channel.digestBytes(), device_channel.digestBytes());
@@ -110,7 +114,7 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
         } else try verifier.decommit(a, answers);
     }
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d} store_beats={d} root_responses={d} opening_hashes={d} read_beats={d} read_cycles={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests, merkle.stats.store_beats, merkle.stats.tiles, merkle.stats.query_hashes, merkle.stats.read_beats, merkle.stats.read_cycles });
     std.debug.print("FPGA-SIM rows={d} width={d} fold_step={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ values.len, width, fold_step, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4, Fpga.counters.cycles });
 }
 
@@ -131,7 +135,7 @@ test "Cairo register trace uses the RTL backend through the PCS" {
     try cairo.verifyCairoTrace(std.heap.page_allocator, config, output.statement, output.proof);
     try std.testing.expect(Fpga.counters.pairs > 0);
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d} store_beats={d} root_responses={d} opening_hashes={d} read_beats={d} read_cycles={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests, merkle.stats.store_beats, merkle.stats.tiles, merkle.stats.query_hashes, merkle.stats.read_beats, merkle.stats.read_cycles });
     std.debug.print("FPGA-SIM Cairo trace={s} log_rows={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ path, output.statement.log_size, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * 16, Fpga.counters.cycles });
 }
 
@@ -151,7 +155,7 @@ test "Merkle RTL matches every layer across block boundaries and host fallback" 
             defer expected.deinit(a);
             var actual = try merkle.commit(Hasher, a, columns[0..width]);
             defer actual.deinit(a);
-            try std.testing.expectEqualDeep(expected.layers, actual.layers);
+            try checkLayers(expected, actual);
             try std.testing.expectEqual(@as(u64, @intFromBool(width > 32)), merkle.stats.host_trees);
             try std.testing.expectEqual(@as(u64, if (width > 32) 0 else 8), merkle.stats.leaves);
         }
@@ -161,7 +165,7 @@ test "Merkle RTL matches every layer across block boundaries and host fallback" 
         defer expected.deinit(a);
         var actual = try merkle.commit(Hasher, a, &mixed);
         defer actual.deinit(a);
-        try std.testing.expectEqualDeep(expected.layers, actual.layers);
+        try checkLayers(expected, actual);
         try std.testing.expectEqual(@as(u64, 1), merkle.stats.host_trees);
     }
 }
@@ -194,7 +198,7 @@ test "Merkle tile traffic and full tree match the CPU at tile and spill boundari
         defer expected.deinit(a);
         var actual = try merkle.commit(Hasher, a, &columns);
         defer actual.deinit(a);
-        try std.testing.expectEqualDeep(expected.layers, actual.layers);
+        try checkLayers(expected, actual);
         const crossing_parents = if (rows > 1024) rows / 2048 else 0;
         try std.testing.expectEqual(rows - 1 - crossing_parents, merkle.stats.resident_parents);
         try std.testing.expectEqual(rows + crossing_parents, merkle.stats.input_blocks);
@@ -228,7 +232,7 @@ test "uniform compression preserves all openings and detects a last-word differe
             defer tree.deinit(a);
             var expected = try engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns);
             defer expected.deinit(a);
-            try std.testing.expectEqualDeep(expected.layers, tree.layers);
+            try checkLayers(expected, tree);
             try std.testing.expectEqual(@as(u64, if (uniform) 502 else 0), merkle.stats.reused_digests);
             try std.testing.expectEqual(@as(u64, if (uniform) 9 else 511), merkle.stats.leaves + merkle.stats.parents);
         }
@@ -256,4 +260,45 @@ test "fused FRI cleans up partial commitments on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(a, CaseRunner.run, .{});
+}
+
+fn checkLayers(expected: anytype, actual: anytype) !void {
+    try std.testing.expectEqual(expected.root(), actual.root());
+    for (expected.layers, 0..) |layer, log| {
+        const indices = try a.alloc(u32, layer.len);
+        defer a.free(indices);
+        for (indices, 0..) |*index, i| index.* = @intCast(i);
+        const hashes = try actual.readHashes(a, @intCast(log), indices);
+        defer a.free(hashes);
+        try std.testing.expectEqualDeep(layer, hashes);
+    }
+}
+
+test "resident gather preserves arbitrary order and shares consecutive sibling reads" {
+    const Hasher = core.vcs_lifted.blake2_merkle.Blake2sPlainMerkleHasher;
+    var data: [64]M = undefined;
+    for (&data, 0..) |*word, i| word.* = M.fromU64(i);
+    const cols = [_][]const M{&data};
+    var ref = try engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &cols);
+    defer ref.deinit(a);
+    var tree = try merkle.commit(Hasher, a, &cols);
+    defer tree.deinit(a);
+    merkle.stats = .{};
+    const indices = [_]u32{ 7, 6, 6, 1, 0, 19, 18, 7 };
+    const hashes = try tree.readHashes(a, 6, &indices);
+    defer a.free(hashes);
+    for (indices, hashes) |i, hash| try std.testing.expectEqual(ref.layers[6][i], hash);
+    try std.testing.expectEqual(@as(u64, 4), merkle.stats.read_beats);
+    try std.testing.expectEqual(indices.len, merkle.stats.query_hashes);
+    try std.testing.expectError(error.InvalidColumnSize, tree.readHashes(a, 6, &.{ 1, 64 }));
+    try std.testing.expectError(error.InvalidColumnSize, tree.readHashes(a, 7, &.{}));
+    const empty = try tree.readHashes(a, 6, &.{});
+    defer a.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expectEqual(@as(u64, 4), merkle.stats.read_beats);
+}
+
+extern fn stwo_sim_gather_protocol() c_int;
+test "opening reader bounds queued requests and recovers from malformed commands" {
+    try std.testing.expectEqual(@as(c_int, 0), stwo_sim_gather_protocol());
 }

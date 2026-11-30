@@ -12,6 +12,7 @@ if [[ ${1:-} == --check ]]; then
         "$verilator" --lint-only --top-module fold_stream "-GW=$w" "$src/fold_pair.sv" "$src/fold_stream.sv"
     done
     "$verilator" --lint-only --top-module merkle_tile "$src/blake_stream.sv" "$src/merkle_tile.sv"
+    "$verilator" --lint-only "$src/merkle_gather.sv"
     exit 0
 fi
 for w in 4 8; do
@@ -22,7 +23,9 @@ for w in 4 8; do
 done
 "$verilator" --cc --build --exe --output-split 0 --top-module merkle_tile --Mdir "$build/hash" \
     -CFLAGS "-fPIC" -LDFLAGS "-shared" -o "$build/libfrihash.so" "$src/blake_stream.sv" "$src/merkle_tile.sv" "$src/hash_transport.cpp"
-zig test -lfrihash -OReleaseSafe -lc -L"$build" -rpath "$build" -lfold4 -lfold8 \
+"$verilator" --cc --build --exe --output-split 0 --top-module merkle_gather --Mdir "$build/gather" \
+    -CFLAGS "-fPIC" -LDFLAGS "-shared" -o "$build/libfrigather.so" "$src/merkle_gather.sv" "$src/gather_transport.cpp"
+zig test -lfrigather -lfrihash -OReleaseSafe -lc -L"$build" -rpath "$build" -lfold4 -lfold8 \
     --dep stwo_core --dep stwo_prover_engine --dep stwo_backend_contracts --dep cairo_trace -Mroot="$src/proof.zig" \
     --dep stwo_core --dep stwo_prover_engine --dep stwo_backend_contracts -Mcairo_trace=src/frontends/cairo/prove_trace.zig \
     --dep stwo_core --dep stwo_backend_contracts --dep stwo_prover_api \

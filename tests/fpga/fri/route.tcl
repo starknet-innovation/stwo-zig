@@ -18,7 +18,12 @@ proc route_tile {args} {
             set sources {blake_stream.sv merkle_tile.sv}
             set port clk
         }
-        default {error "top must be fold_stream or merkle_tile"}
+        merkle_gather {
+            if {$width ne "-"} {error "use - for the fixed gather width"}
+            set sources {merkle_gather.sv}
+            set port clk
+        }
+        default {error "top must be fold_stream, merkle_tile or merkle_gather"}
     }
     if {[file exists $out]} {error "output directory already exists: $out"}
     file mkdir $out

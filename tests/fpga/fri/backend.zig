@@ -23,7 +23,10 @@ pub fn Backend(comptime S: type) type {
         pub fn foldLine(a: Alloc, values: []S, domain: core.poly.line.LineDomain, alpha: S, ws: *F.FoldLineWorkspace) !F.FoldLineResult {
             return foldLineN(a, values, domain, alpha, ws, core.fri.FOLD_STEP);
         }
-        pub const MerkleTree = engine.pcs.HostMerkleBackend.MerkleTree;
+        pub const MerkleTree = @import("merkle.zig").MerkleTree;
+        pub fn adoptHostMerkle(comptime H: type, tree: engine.pcs.HostMerkleBackend.MerkleTree(H)) MerkleTree(H) {
+            return .{ .host = tree };
+        }
         pub const commitMerkle = @import("merkle.zig").commit;
         pub const reuses_constant_merkle_parents = true;
         pub const lazyFriFoldInverseWorkspace = true;
