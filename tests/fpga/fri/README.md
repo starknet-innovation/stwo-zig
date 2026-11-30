@@ -109,3 +109,48 @@ Profile whole-job critical-path share on both before extending the design.
 If a staged fold loses, test keeping columns on the board through fold,
 BLAKE2s leaf hashing and tree commitment; release the root for the next
 transcript challenge. Select on verified wall time and cost per proof.
+
+## Run a proof with the experimental backend
+
+On Linux with Zig 0.15.2, Verilator 5, make and a C++20 toolchain:
+
+```sh
+bash tests/fpga/fri/prove.sh
+```
+
+The command builds two Verilated AXI4-Stream peripherals and links them to
+the normal Zig FRI prover through its existing backend hooks. The host owns
+the transcript, Merkle trees, twiddle generation and openings. The backend
+packs at most 128 pairs per call, clocks the selected RTL peripheral and uses
+its returned coordinates in the next prover layer. A missing transport or
+incomplete packet fails the run. Source and destination widths are fixed at
+512 and 256 bits respectively; the supported host supplies canonical limbs.
+Two input beats and one output beat per pair mean **160 bytes of stream payload
+per pair** in this first implementation, including repeated challenges and
+padding. This exceeds the earlier ideal column traffic model. The stream
+accepts at most one pair every two cycles. These are reasons to try retaining
+the challenge, and then whole columns, when optimizing a board implementation.
+
+Two experiments run by default:
+
+- Full FRI commit/open/verify for 1,024-row nonconstant polynomials in the
+  four- and eight-coordinate fields, with fold steps 1 and 4. Every run checks
+  exactly 1,022 completed RTL pairs, compares all proof fields and the final
+  transcript with the CPU reference, then verifies with a fresh verifier.
+  Changing a queried value must produce the expected commitment rejection.
+  The OM31 case exercises the field and FRI prover used by RV64. A complete
+  RV64 guest or block proof is a subsequent integration target.
+- The repository's generic Cairo register-trace prover reads `fib.trace`,
+  proves the 32,768-row trace through the PCS with 65,534 simulated RTL pairs
+  and verifies the resulting STARK. Set `STWO_FPGA_TRACE` to an absolute
+  binary Cairo VM trace path to try another input. The trace AIR exercises
+  pc/ap/fp commitments; qualification against the official Cairo AIR and
+  Starknet PIE service requires a separate run. The test parameters are for
+  functional parity.
+
+For a physical build, the synthesizable top is `fold_stream` plus
+`fold_pair.sv`. Instantiate W=4 or W=8, attach clock/reset and streaming
+DMA in the board shell, and replace the Verilator transport with that DMA
+driver. The stream handshake and packet order are implemented and exercised
+under output backpressure. This PR has no AWS AFI, board measurements or
+physical deployment. Simulator wall time is not a board-speed estimate.
