@@ -86,7 +86,7 @@ At an assumed 250 MHz and one pair per cycle, one lane takes 2.097 ms to do
 one level, or 3.932 ms for four levels. With eight ideal lanes these fall to
 0.262 and 0.492 ms. The resident lower bound is the larger of compute and
 stream time. Even in this optimistic example arithmetic matters at four levels.
-The model covers fused scheduling; the RTL implements one pair. A 32 MiB
+The model assumes continuous transfers and excludes packet overhead. A 32 MiB
 prefaulted host memmove on a Xeon Platinum 8573C took 2.949 ms (median of 11).
 That exercises the copy control and says nothing about F2 PCIe throughput.
 
@@ -118,39 +118,65 @@ On Linux with Zig 0.15.2, Verilator 5, make and a C++20 toolchain:
 bash tests/fpga/fri/prove.sh
 ```
 
-The command builds two Verilated AXI4-Stream peripherals and links them to
-the normal Zig FRI prover through its existing backend hooks. The host owns
-the transcript, Merkle trees, twiddle generation and openings. The backend
-packs at most 128 pairs per call, clocks the selected RTL peripheral and uses
-its returned coordinates in the next prover layer. A missing transport or
-incomplete packet fails the run. Source and destination widths are fixed at
-512 and 256 bits respectively; the supported host supplies canonical limbs.
-Two input beats and one output beat per pair mean **160 bytes of stream payload
-per pair** in this first implementation, including repeated challenges and
-padding. This exceeds the earlier ideal column traffic model. The stream
-accepts at most one pair every two cycles. These are reasons to try retaining
-the challenge, and then whole columns, when optimizing a board implementation.
+The command links the normal Zig prover to Verilated instances of the fold and
+BLAKE2s peripherals. It checks CPU proof and transcript equality, fresh verifier
+acceptance and rejection of altered openings for nonconstant, 1,024-row FRI
+inputs. The Cairo test proves and verifies the repository's 32,768-row
+Fibonacci register trace. Set `STWO_FPGA_TRACE` to select another binary trace.
 
-Two experiments run by default:
+| Verified workload | RTL butterflies | Fold payload bytes | Fold cycles | Hash leaves | Hash parents | Hash cycles |
+|---|---:|---:|---:|---:|---:|---:|
+| QM31, step 1 | 1,022 | 53,600 | 1,870 | 2,044 | 2,035 | 45,786 |
+| QM31, step 4 | 1,022 | 39,584 | 1,627 | 276 | 273 | 6,171 |
+| OM31, step 1 | 1,022 | 103,168 | 1,809 | 2,044 | 2,035 | 45,786 |
+| OM31, step 4 | 1,022 | 75,136 | 1,560 | 276 | 273 | 9,155 |
+| Cairo register trace, QM31 | 65,534 | 3,424,352 | 118,798 | 262,140 | 262,123 | 5,877,594 |
 
-- Full FRI commit/open/verify for 1,024-row nonconstant polynomials in the
-  four- and eight-coordinate fields, with fold steps 1 and 4. Every run checks
-  exactly 1,022 completed RTL pairs, compares all proof fields and the final
-  transcript with the CPU reference, then verifies with a fresh verifier.
-  Changing a queried value must produce the expected commitment rejection.
-  The OM31 case exercises the field and FRI prover used by RV64. A complete
-  RV64 guest or block proof is a subsequent integration target.
-- The repository's generic Cairo register-trace prover reads `fib.trace`,
-  proves the 32,768-row trace through the PCS with 65,534 simulated RTL pairs
-  and verifies the resulting STARK. Set `STWO_FPGA_TRACE` to an absolute
-  binary Cairo VM trace path to try another input. The trace AIR exercises
-  pc/ap/fp commitments; qualification against the official Cairo AIR and
-  Starknet PIE service requires a separate run. The test parameters are for
-  functional parity.
+Bytes count accepted fold-port payload including padded beats and challenge headers.
+The previous two-input-beat protocol used 163,520 bytes in each small FRI case.
+Cycles are per-engine simulation counts under deterministic backpressure. Hash
+batches and fold batches execute separately. Counts exclude construction and
+teardown of the simulator, host packing and twiddles, PCIe, HBM and verifier time.
 
-For a physical build, the synthesizable top is `fold_stream` plus
-`fold_pair.sv`. Instantiate W=4 or W=8, attach clock/reset and streaming
-DMA in the board shell, and replace the Verilator transport with that DMA
-driver. The stream handshake and packet order are implemented and exercised
-under output backpressure. This PR has no AWS AFI, board measurements or
-physical deployment. Simulator wall time is not a board-speed estimate.
+**Fold interface.** For W=4 or 8, input beats contain 2W little-endian 32-bit
+word lanes, output beats contain W. The host supplies canonical M31 limbs.
+The first header carries W challenge limbs followed by the pair count (bits
+0–7) and number of levels (bits 8–10). Each level receives packed twiddles,
+then only the first level receives adjacent input row pairs. Later headers
+carry the new challenge and zero geometry. TLAST closes the last input beat.
+The output is the final folded tile. Even and odd banks retain intermediate
+rows across up to four levels and 128 initial pairs. Invalid geometry or
+TLAST latches a fault until reset. Tests exercise stalls, dropped or premature
+TLAST, reset with a pending output, and successive requests.
+
+**Commitment interface.** A separate BLAKE2s engine processes one round per
+cycle, using the prover's leaf and parent seeds. The host transposes up to
+128 equal-width rows into blocks, supplies cumulative byte counts and retains
+tree layers for openings. Both ordinary and domain-prefixed hash profiles are
+tested against every CPU tree layer across the 64-byte block boundary.
+Unsupported profiles, mixed heights and rows wider than 32 field words go
+through the original host committer. The delegated-tree counter covers calls
+to the backend commitment hook.
+
+**Hardware experiment.** Map `fold_stream` plus `fold_pair.sv` and
+`blake_stream.sv` into a board shell. Measure DMA and dispatch first, then
+compare host-mediated commitments against feeding resident fold output directly
+into hash lanes and retaining tree levels in device memory. Record routed
+clock, hash throughput, bytes crossing PCIe and verified end-to-end wall time.
+The current harness covers RV64's OM31 FRI and the generic Cairo trace AIR.
+Full RV64 guest proofs and official Cairo AIR/PIE service proofs require
+separate qualification.
+
+Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
+
+| Top | Estimated logic cells | Flip-flops | DSP48E2 | Distributed RAM primitives |
+|---|---:|---:|---:|---|
+| Fold tile W=4 | 2,589 | 666 | 52 | 18 RAM32M16 + 36 RAM64M8 |
+| Fold tile W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
+| BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
+
+The twiddle buffer writes one aligned packed beat per address. Before packing,
+the same controller inferred 7,453 and 11,550 estimated logic cells for W=4
+and W=8. To reproduce, use the kernel synthesis commands above with top
+`fold_stream` and both fold source files, or top `blake_stream` and its single
+source file with no W override.
