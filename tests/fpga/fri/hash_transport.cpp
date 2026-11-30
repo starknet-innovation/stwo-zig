@@ -14,7 +14,7 @@ static void put_digest(uint8_t *out, const uint32_t *words) {
 }
 extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t count,
                                 const uint32_t *seed, const uint32_t *parent_seed,
-                                uint32_t prefix, uint32_t base, uint8_t *memory, size_t capacity, uint8_t *root, Receipt *stats) {
+                                uint32_t prefix, uint32_t base, uint8_t *memory, size_t capacity, uint32_t *capture, uint8_t *root, Receipt *stats) {
     if (!words || words > 32 || count > 1024 || !std::has_single_bit(count) ||
         (prefix && prefix != 64) || base<count || base%count || uint64_t(base)+count>capacity) return 1;
     VerilatedContext ctx;
@@ -23,6 +23,7 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
     auto tick = [&] { m.clk=1; m.eval(); m.clk=0; m.eval(); };
     m.clk=0; m.reset=1; m.start=0; m.in_valid=0; m.out_ready=0; m.eval(); tick();
     m.reset=0; m.start=1; m.words=words; m.log_rows=std::countr_zero(count);
+    m.capture_enable=capture!=nullptr; m.capture_ready=0;
     m.prefixed=prefix!=0; m.heap_base=base; m.store_ready=0;
     std::copy_n(seed,8,&m.leaf_seed[0]);
     std::copy_n(parent_seed,8,&m.parent_seed[0]);
@@ -33,6 +34,7 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
     bool stalled=false, held_last=false, presenting=false, store_stalled=false;
     std::array<uint32_t,16> held_store{};
     uint32_t held_addr=0, held_mask=0;
+    size_t captured=0;
     size_t width=count, layer_base=base, pos=0, nodes=0;
     std::array<uint32_t,8> held{};
     Receipt receipt{1,0,0,0}; // Includes the command cycle.
@@ -40,6 +42,7 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
         presenting |= receipt.input_blocks < expected_inputs && receipt.cycles%13!=5;
         m.in_valid=presenting;
         m.store_ready=receipt.cycles%7!=1;
+        m.capture_ready=receipt.cycles%29!=7;
         m.out_ready=receipt.cycles%11>=3;
         if (presenting) {
             size_t row=receipt.input_blocks%count;
@@ -56,6 +59,13 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
             !std::equal(held.begin(),held.end(),&m.digest[0])))) return 2;
         stalled=m.out_valid && !m.out_ready;
         if (stalled) { std::copy_n(&m.digest[0],8,held.begin()); held_last=m.out_last; }
+        if (m.capture_valid && m.capture_ready) {
+            if (!capture || captured>=receipt.input_blocks+size_t(presenting && m.in_ready)) return 9;
+            size_t address=(captured%count)*blocks_per_row + captured/count;
+            if (m.capture_addr!=address || address>=expected_inputs) return 10;
+            std::copy_n(&m.capture_data[0],16,capture+16*address);
+            ++captured;
+        }
         if (presenting && m.in_ready) { ++receipt.input_blocks; presenting=false; }
         if (store_stalled && (!m.store_valid || held_addr!=m.store_addr || held_mask!=m.store_mask ||
             !std::equal(held_store.begin(),held_store.end(),&m.store_data[0]))) return 6;
@@ -79,7 +89,7 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
             if (pos==width) { width/=2; layer_base/=2; pos=0; }
         }
         if (m.out_valid && m.out_ready) {
-            if (!m.out_last || nodes!=expected_outputs || receipt.outputs) return 3;
+            if (!m.out_last || nodes!=expected_outputs || receipt.outputs || captured!=(capture ? expected_inputs : 0)) return 3;
             put_digest(root,&m.digest[0]);
             ++receipt.outputs;
         }
@@ -107,6 +117,7 @@ extern "C" int stwo_sim_subtree_reset() {
     auto start = [&](unsigned words, unsigned log_rows, unsigned base) {
         m.start=1; m.words=words; m.log_rows=log_rows; m.heap_base=base; tick(); m.start=0; m.eval();
     };
+    m.capture_enable=0; m.capture_ready=0;
     m.prefixed=0; m.store_ready=0;
     std::fill_n(&m.data[0],16,0);
     std::fill_n(&m.leaf_seed[0],8,17);
@@ -122,6 +133,21 @@ extern "C" int stwo_sim_subtree_reset() {
     if (!m.fault || !reset()) return 4;
     start(1,2,6);
     if (!m.fault || !reset()) return 5;
+    m.capture_enable=1;
+    start(15,0,1);
+    if (!m.fault || !reset()) return 16;
+    start(32,0,1); m.in_valid=1; m.eval();
+    if (!m.in_ready || !m.capture_valid) return 17;
+    tick();
+    if (m.in_ready || !m.capture_valid || m.capture_addr!=0 || !reset() || m.capture_valid) return 18;
+    // The final input write can outlast all hashing. Fence root delivery
+    // until that write drains, even with the digest store always ready.
+    start(16,0,1); m.in_valid=1; m.store_ready=1; tick(); m.in_valid=0;
+    for (unsigned i=0;i<40;++i) tick();
+    if (m.out_valid || !m.capture_valid) return 19;
+    m.capture_ready=1; tick();
+    if (!m.out_valid || !reset()) return 20;
+    m.capture_enable=0;
     // All 128 leaf requests issue without bubbles; sibling writes then retire
     // every other clock. Reset while parents are in flight.
     start(1,7,128); m.store_ready=1;

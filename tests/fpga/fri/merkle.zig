@@ -10,7 +10,7 @@ const traversal = @import("stwo_prover_engine").vcs_lifted.decommit;
 const ReadReceipt = extern struct { cycles: u64, reads: u64 };
 extern fn stwo_sim_gather([*]const u8, usize, u32, [*]const u32, u32, [*]u8, *ReadReceipt) c_int;
 const Receipt = extern struct { cycles: u64, input_blocks: u64, outputs: u64, store_beats: u64 };
-extern fn stwo_sim_subtree([*]const u8, usize, usize, *const [8]u32, *const [8]u32, u32, u32, [*]u8, usize, *Digest, *Receipt) c_int;
+extern fn stwo_sim_subtree([*]const u8, usize, usize, *const [8]u32, *const [8]u32, u32, u32, [*]u8, usize, ?[*]u32, *Digest, *Receipt) c_int;
 pub const Stats = struct { leaves: u64 = 0, parents: u64 = 0, cycles: u64 = 0, host_trees: u64 = 0, tiles: u64 = 0, input_blocks: u64 = 0, resident_parents: u64 = 0, reused_digests: u64 = 0, store_beats: u64 = 0, query_hashes: u64 = 0, read_cycles: u64 = 0, read_beats: u64 = 0 };
 pub threadlocal var stats: Stats = .{};
 
@@ -74,11 +74,11 @@ pub fn MerkleTree(comptime H: type) type {
     };
 }
 
-fn subtree(input: []const u8, words: usize, count: usize, seed: [8]u32, parent_seed: [8]u32, prefix: u32, memory: []Digest, base: usize) !Digest {
+fn subtree(input: []const u8, words: usize, count: usize, seed: [8]u32, parent_seed: [8]u32, prefix: u32, memory: []Digest, base: usize, capture: ?[*]u32) !Digest {
     std.debug.assert(input.len == words * 4 * count);
     var root: Digest = undefined;
     var receipt: Receipt = undefined;
-    if (stwo_sim_subtree(input.ptr, words, count, &seed, &parent_seed, prefix, @intCast(base), @ptrCast(memory.ptr), memory.len, &root, &receipt) != 0 or
+    if (stwo_sim_subtree(input.ptr, words, count, &seed, &parent_seed, prefix, @intCast(base), @ptrCast(memory.ptr), memory.len, capture, &root, &receipt) != 0 or
         receipt.outputs != 1 or receipt.store_beats != count or receipt.input_blocks != count * ((words + 15) / 16))
         return error.FpgaHashTransportFailure;
     stats.tiles += 1;
@@ -90,6 +90,11 @@ fn subtree(input: []const u8, words: usize, count: usize, seed: [8]u32, parent_s
 }
 
 pub fn commit(comptime H: type, a: std.mem.Allocator, columns: []const []const M) !MerkleTree(H) {
+    return commitCapture(H, a, columns, null);
+}
+
+// The caller owns the row-major buffer and releases it after the first fold.
+pub fn commitCapture(comptime H: type, a: std.mem.Allocator, columns: []const []const M, capture: ?*?[]u32) !MerkleTree(H) {
     const supported = H == blake.Blake2sPlainMerkleHasher or H == blake.Blake2sPrefixedMerkleHasher;
     if (!supported or columns.len == 0 or columns.len > 32 or columns[0].len == 0 or columns[0].len > (1 << 30)) {
         stats.host_trees += 1;
@@ -120,12 +125,12 @@ pub fn commit(comptime H: type, a: std.mem.Allocator, columns: []const []const M
         const levels = try a.alloc(Digest, level + 1);
         errdefer a.free(levels);
         var scratch: [2]Digest = undefined;
-        levels[level] = try subtree(buf[0 .. 4 * columns.len], columns.len, 1, leaf_seed, parent_seed, prefix, &scratch, 1);
+        levels[level] = try subtree(buf[0 .. 4 * columns.len], columns.len, 1, leaf_seed, parent_seed, prefix, &scratch, 1, null);
         stats.leaves += 1;
         while (level != 0) {
             const children = [2]Digest{ levels[level], levels[level] };
             level -= 1;
-            levels[level] = try subtree(std.mem.asBytes(&children), 16, 1, parent_seed, parent_seed, prefix, &scratch, 1);
+            levels[level] = try subtree(std.mem.asBytes(&children), 16, 1, parent_seed, parent_seed, prefix, &scratch, 1, null);
             stats.parents += 1;
         }
         stats.reused_digests += 2 * rows - 1 - levels.len;
@@ -136,6 +141,11 @@ pub fn commit(comptime H: type, a: std.mem.Allocator, columns: []const []const M
     archive[0] = @splat(0); // paired read of the root also fetches the unused lane
     const roots = try a.alloc(Digest, @max(1, rows / tile_limit));
     defer a.free(roots);
+    const ingress = if (capture != null and (columns.len == 16 or columns.len == 32))
+        try a.alloc(u32, rows * columns.len)
+    else
+        null;
+    errdefer if (ingress) |words| a.free(words);
     var width = rows;
     while (true) {
         const leaf_phase = width == rows;
@@ -148,17 +158,20 @@ pub fn commit(comptime H: type, a: std.mem.Allocator, columns: []const []const M
                     const pos = 4 * (i * columns.len + j);
                     std.mem.writeInt(u32, buf[pos..][0..4], col[start + i].v, .little);
                 };
-                roots[start / tile] = try subtree(buf[0 .. 4 * tile * columns.len], columns.len, tile, leaf_seed, parent_seed, prefix, archive, width + start);
+                roots[start / tile] = try subtree(buf[0 .. 4 * tile * columns.len], columns.len, tile, leaf_seed, parent_seed, prefix, archive, width + start, if (ingress) |words| words[start * columns.len ..].ptr else null);
                 stats.leaves += tile;
             } else {
                 const children = roots[2 * start ..][0 .. 2 * tile];
-                roots[start / tile] = try subtree(std.mem.sliceAsBytes(children), 16, tile, parent_seed, parent_seed, prefix, archive, width + start);
+                roots[start / tile] = try subtree(std.mem.sliceAsBytes(children), 16, tile, parent_seed, parent_seed, prefix, archive, width + start, null);
                 stats.parents += tile;
             }
             stats.parents += tile - 1;
         }
         const n_roots = width / tile;
-        if (n_roots == 1) return .{ .resident = .{ .archive = archive, .cached_root = roots[0] } };
+        if (n_roots == 1) {
+            if (capture) |slot| slot.* = ingress;
+            return .{ .resident = .{ .archive = archive, .cached_root = roots[0] } };
+        }
         width = n_roots / 2;
     }
 }

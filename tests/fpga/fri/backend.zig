@@ -2,11 +2,12 @@
 const std = @import("std");
 const core = @import("stwo_core");
 const engine = @import("stwo_prover_engine");
+const merkle = @import("merkle.zig");
 const M = core.fields.m31.M31;
 const Alloc = std.mem.Allocator;
-const Counters = extern struct { cycles: u64 = 0, in_beats: u64 = 0, out_beats: u64 = 0, pairs: u64 = 0 };
-extern fn stwo_sim_fold4([*]const u32, [*]const u32, [*]const u32, [*]u32, usize, c_uint, *Counters) c_int;
-extern fn stwo_sim_fold8([*]const u32, [*]const u32, [*]const u32, [*]u32, usize, c_uint, *Counters) c_int;
+const Counters = extern struct { cycles: u64 = 0, in_beats: u64 = 0, out_beats: u64 = 0, pairs: u64 = 0, local_row_beats: u64 = 0 };
+extern fn stwo_sim_fold4([*]const u32, [*]const u32, [*]const u32, [*]u32, usize, c_uint, c_uint, u32, *Counters) c_int;
+extern fn stwo_sim_fold8([*]const u32, [*]const u32, [*]const u32, [*]u32, usize, c_uint, c_uint, u32, *Counters) c_int;
 
 pub fn Backend(comptime S: type) type {
     const F = core.fri.ForField(S);
@@ -27,7 +28,32 @@ pub fn Backend(comptime S: type) type {
         pub fn adoptHostMerkle(comptime H: type, tree: engine.pcs.HostMerkleBackend.MerkleTree(H)) MerkleTree(H) {
             return .{ .host = tree };
         }
-        pub const commitMerkle = @import("merkle.zig").commit;
+        const Column = engine.secure_column.SecureColumnByCoordsFor(S);
+        const Submission = struct { column: Column, armed: bool = true, image: ?[]u32 = null };
+        threadlocal var submission: ?*Submission = null;
+
+        // Scope capture to the stock prover's synchronous first commitment.
+        // Nested calls restore their caller; no buffer outlives its submission.
+        pub fn commitFri(comptime H: type, comptime Mix: type, a: Alloc, channel: anytype, config: F.FriConfig, domain: core.poly.circle.domain.CircleDomain, column: Column) !engine.fri.ForField(S).FriProver(@This(), H, Mix) {
+            const Prover = engine.fri.ForField(S).FriProver(@This(), H, Mix);
+            var job = Submission{ .column = column };
+            const prior = submission;
+            submission = if (config.fold_step >= 2 and config.fold_step <= 4) &job else null;
+            defer {
+                submission = prior;
+                if (job.image) |image| a.free(image);
+            }
+            return Prover.commit(a, channel, config, domain, column);
+        }
+
+        pub fn commitMerkle(comptime H: type, a: Alloc, columns: []const []const M) !MerkleTree(H) {
+            if (submission) |job| if (job.armed) {
+                job.armed = false;
+                if (columns.len == 4 * W and columns[0].len == job.column.len() / 4)
+                    return merkle.commitCapture(H, a, columns, &job.image);
+            };
+            return merkle.commit(H, a, columns);
+        }
         pub const reuses_constant_merkle_parents = true;
         pub const lazyFriFoldInverseWorkspace = true;
         pub threadlocal var fused_first_groups: u64 = 0;
@@ -76,14 +102,16 @@ pub fn Backend(comptime S: type) type {
                 var twiddles: [255]u32 = undefined;
                 var result: [128]Words = undefined;
                 const pairs: usize = @min(128, total_pairs - start);
-                for (0..2 * pairs) |i| {
+                const resident = comptime @TypeOf(src) == []const u32;
+                if (!resident) for (0..2 * pairs) |i| {
                     const index = 2 * start + i;
                     if (comptime @TypeOf(src) == []S) {
                         rows[i] = pack(src[index]);
                     } else {
                         for (src, 0..) |column, k| rows[i][k] = column[index].v;
                     }
-                }
+                };
+                const input: [*]const u32 = if (resident) src.ptr else @ptrCast(&rows);
                 var coordinates: [255]M = undefined;
                 var inverse: [255]M = undefined;
                 var offset: usize = 0;
@@ -95,7 +123,7 @@ pub fn Backend(comptime S: type) type {
                 try core.fields.batchInverseInPlace(M, coordinates[0..offset], inverse[0..offset]);
                 for (twiddles[0..offset], inverse[0..offset]) |*dst, t| dst.* = t.v;
                 var receipt: Counters = .{};
-                if (submit(&rows[0], &twiddles, &challenges[0], &result[0], pairs, levels, &receipt) != 0)
+                if (submit(input, &twiddles, &challenges[0], &result[0], pairs, levels, @intFromBool(resident), if (resident) @intCast(start) else 0, &receipt) != 0)
                     return error.FpgaStreamFailure;
                 const outputs = (2 * pairs) >> levels;
                 for (result[0..outputs], out[(2 * start) >> levels ..][0..outputs]) |words, *value| {
@@ -138,7 +166,19 @@ pub fn Backend(comptime S: type) type {
             var evaluation = blk: {
                 const values = try a.alloc(S, circle.size() >> levels);
                 errdefer a.free(values);
-                const domain = try foldGroup(values, column.columns, circle.size() / 2, circle.half_coset, line, channel.drawSecureFelt(), levels);
+                const alpha = channel.drawSecureFelt();
+                const domain = domain: {
+                    if (submission) |job| if (job.image) |image| {
+                        if (image.len != circle.size() * W) return error.ShapeMismatch;
+                        for (job.column.columns, column.columns) |original, current|
+                            if (original.ptr != current.ptr or original.len != current.len) return error.ShapeMismatch;
+                        const folded = try foldGroup(values, @as([]const u32, image), circle.size() / 2, circle.half_coset, line, alpha, levels);
+                        a.free(image);
+                        job.image = null;
+                        break :domain folded;
+                    };
+                    break :domain try foldGroup(values, column.columns, circle.size() / 2, circle.half_coset, line, alpha, levels);
+                };
                 break :blk try engine.line.LineEvaluationFor(S).initOwned(domain, values);
             };
             errdefer evaluation.deinit(a);

@@ -9,6 +9,16 @@ module fold_stream #(parameter W = 8)(
     output logic [32*W-1:0] m_axis_tdata,
     output logic m_axis_tvalid, m_axis_tlast,
     input logic m_axis_tready,
+    // Command sidebands sampled on first header. Address unit is one pair.
+    input logic replay_enable,
+    input logic [31:0] replay_base,
+    output logic read_valid,
+    input logic read_ready,
+    output logic [31:0] read_base,
+    output logic [7:0] read_count,
+    input logic [64*W-1:0] read_data,
+    input logic read_data_valid, read_last,
+    output logic read_data_ready,
     output logic fault,
     output logic [1:0] pair_issued
 );
@@ -30,17 +40,24 @@ module fold_stream #(parameter W = 8)(
     assign fault = state == FAILED;
     assign m_axis_tvalid = aresetn && state == ROWS && final_pass && selected_valid;
     assign m_axis_tlast = m_axis_tvalid && done;
+    logic replay, request_pending;
+    assign read_valid = aresetn && state != FAILED && request_pending;
+    assign read_count = first_count;
+    wire local_rows = state == ROWS && !second_pass && replay;
+    wire row_valid = local_rows ? read_data_valid && !request_pending : s_axis_tvalid;
+    wire [64*W-1:0] ingress = local_rows ? read_data : s_axis_tdata;
     wire advance = !m_axis_tvalid || m_axis_tready;
     assign s_axis_tready = aresetn && (state == HEADER || state == TWIDDLES ||
-        (state == ROWS && !second_pass && sent < count && advance));
+        (state == ROWS && !second_pass && !replay && sent < count && advance));
+    assign read_data_ready = aresetn && local_rows && !request_pending && sent < count && advance;
     wire accept = s_axis_tvalid && s_axis_tready;
-    wire issue_first = state == ROWS && sent < count && (second_pass || s_axis_tvalid);
+    wire issue_first = state == ROWS && sent < count && (second_pass || row_valid);
     wire issue_second = state == ROWS && paired && first_valid && primary_index[0];
     assign pair_issued = (aresetn && advance) ? 2'(issue_first) + 2'(issue_second) : 0;
 
     wire [31*WORDS-1:0] packed_input;
     for (genvar j=0; j<WORDS; j++)
-        assign packed_input[31*j +: 31] = s_axis_tdata[32*j +: 31];
+        assign packed_input[31*j +: 31] = ingress[32*j +: 31];
     wire [30:0] inverse[4];
     for (genvar k=0; k<4; k++) begin : twiddles
         localparam DEPTH = ((128 >> k) + WORDS-1) / WORDS;
@@ -81,12 +98,16 @@ module fold_stream #(parameter W = 8)(
     wire expected_last = state == ROWS && sent + 1 == first_count;
     always_ff @(posedge aclk) begin
         if (!aresetn) begin
-            state <= HEADER;
+            state <= HEADER; request_pending <= 0; replay <= 0;
             setup_level <= 0;
         end else begin
+            if (read_valid && read_ready) request_pending <= 0;
             if (accept && state == HEADER) begin
                 challenges[setup_level] <= packed_input[0 +: 31*W];
                 if (setup_level == 0) begin
+                    replay <= replay_enable;
+                    request_pending <= replay_enable;
+                    read_base <= replay_base;
                     first_count <= header_count;
                     levels <= header_levels;
                 end
@@ -128,6 +149,7 @@ module fold_stream #(parameter W = 8)(
                     end
                 end
             end
+            if (read_data_valid && read_data_ready && read_last != expected_last) state <= FAILED;
             if (accept && (s_axis_tlast != expected_last ||
                 (state == HEADER && (setup_level == 0 ? bad_geometry : geometry != 0)))) state <= FAILED;
         end

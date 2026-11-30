@@ -18,15 +18,15 @@ namespace {
 constexpr size_t W = FIELD_WORDS;
 using Beat = std::array<uint32_t, 2*W>;
 }
-struct Counters { uint64_t cycles, in_beats, out_beats, pairs; };
+struct Counters { uint64_t cycles, in_beats, out_beats, pairs, local_row_beats; };
 
 extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
                         const uint32_t *alphas, uint32_t *out, size_t pairs,
-                        unsigned levels, Counters *stats) {
+                        unsigned levels, unsigned resident, uint32_t base, Counters *stats) {
     if (!pairs || pairs > 128 || (pairs & (pairs-1)) || !levels ||
         levels > 4 || ((2*pairs) >> levels) == 0) return 1;
     // At most 128 data frames, four headers and 32 twiddle frames.
-    std::array<Beat,164> packet{};
+    std::array<Beat,36> packet{}; // control beats only
     size_t size = 0;
     for (unsigned level=0; level<levels; ++level) {
         auto &header = packet[size++];
@@ -37,14 +37,15 @@ extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
             std::copy_n(twiddles+i, std::min(2*W,count-i), packet[size++].begin());
         twiddles += count;
     }
-    for (size_t i=0; i<pairs; ++i)
-        std::copy_n(rows+2*i*W, 2*W, packet[size++].begin());
+    const size_t control_beats=size;
+    size+=pairs;
     VerilatedContext context;
     context.threads(1);
     Model model(&context);
     auto tick = [&] { model.aclk = 1; model.eval(); model.aclk = 0; model.eval(); };
     model.aclk = 0;
     model.aresetn = 0;
+    model.replay_enable=resident; model.replay_base=base; model.read_data_valid=0; model.read_ready=0;
     model.s_axis_tvalid = 0;
     model.m_axis_tready = 0;
     model.eval();
@@ -52,15 +53,26 @@ extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
     model.aresetn = 1;
     Counters receipt{};
     const size_t expected = (2*pairs) >> levels;
-    bool presenting = false, stalled = false, held_last = false;
+    uint64_t ready_cycle=0;
+    bool delivering=false, presenting=false, stalled=false, held_last=false;
     std::array<uint32_t,W> held{};
+    const size_t host_count=resident ? control_beats : size;
     for (; receipt.cycles < 12*pairs+64; ) {
         const auto cycle = receipt.cycles++;
         model.m_axis_tready = cycle % 9 >= 3;
-        presenting |= receipt.in_beats < size && cycle % 7 != 1;
+        model.read_ready=cycle%5!=2;
+        delivering |= ready_cycle && cycle>=ready_cycle && receipt.local_row_beats<pairs && cycle%7!=1;
+        model.read_data_valid=delivering;
+        model.read_last=delivering && receipt.local_row_beats+1==pairs;
+        if (delivering) std::copy_n(rows+(size_t(base)+receipt.local_row_beats)*2*W,2*W,&model.read_data[0]);
+        presenting |= receipt.in_beats < host_count && cycle % 7 != 1;
         model.s_axis_tvalid = presenting;
         model.s_axis_tlast = presenting && receipt.in_beats+1 == size;
-        if (presenting) std::copy_n(packet[receipt.in_beats].begin(), 2*W, &model.s_axis_tdata[0]);
+        if (presenting) {
+            const size_t index=receipt.in_beats;
+            const uint32_t *beat=index<control_beats ? packet[index].data() : rows+(index-control_beats)*2*W;
+            std::copy_n(beat,2*W,&model.s_axis_tdata[0]);
+        }
         model.eval();
         if (model.fault || (stalled && (!model.m_axis_tvalid || held_last != bool(model.m_axis_tlast) ||
             !std::equal(held.begin(),held.end(),&model.m_axis_tdata[0])))) return 2;
@@ -69,6 +81,11 @@ extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
             std::copy_n(&model.m_axis_tdata[0], W, held.begin());
             held_last = model.m_axis_tlast;
         }
+        if (model.read_valid && model.read_ready) {
+            if (!resident || ready_cycle || model.read_base!=base || model.read_count!=pairs) return 6;
+            ready_cycle=cycle+8;
+        }
+        if (delivering && model.read_data_ready) { ++receipt.local_row_beats; delivering=false; }
         receipt.pairs += model.pair_issued;
         if (presenting && model.s_axis_tready) { ++receipt.in_beats; presenting = false; }
         if (model.m_axis_tvalid && model.m_axis_tready) {
@@ -78,7 +95,8 @@ extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
         }
         tick();
         if (receipt.out_beats == expected) {
-            if (model.fault || receipt.in_beats != size || receipt.pairs != 2*pairs-expected) return 4;
+            if (model.fault || receipt.in_beats != host_count || receipt.local_row_beats != (resident ? pairs : 0) || receipt.pairs != 2*pairs-expected) return 4;
+            receipt.in_beats+=receipt.local_row_beats; // aggregate engine input, both ports
             *stats = receipt;
             return 0;
         }
@@ -96,6 +114,7 @@ extern "C" int PROTOCOL_TEST() {
     VerilatedContext context;
     context.threads(1);
     Model m(&context);
+    m.replay_enable=0; m.replay_base=0; m.read_ready=0; m.read_data_valid=0;
     auto tick = [&] { m.aclk=1; m.eval(); m.aclk=0; m.eval(); };
     auto reset = [&] {
         m.aclk=0; m.aresetn=0; m.s_axis_tvalid=0; m.m_axis_tready=0; m.eval(); tick();
@@ -145,5 +164,24 @@ extern "C" int PROTOCOL_TEST() {
         if (!m.m_axis_tvalid || !m.m_axis_tlast || m.fault) return 6;
         if (i) { m.m_axis_tready=1; tick(); m.m_axis_tready=0; m.eval(); }
     }
-    return m.m_axis_tvalid || m.fault;
+    if (m.m_axis_tvalid || m.fault) return 14;
+    // Stall the burst request across twiddle loading. Reset or a framing
+    // fault must suppress all remaining traffic until the shell restarts.
+    m.replay_enable=1; m.replay_base=137;
+    for (unsigned n=0; n<3; ++n) {
+        m.read_ready=0; m.read_data_valid=0;
+        if (!reset() || !send(0x102,false) || !send(0,false)) return 15;
+        for (unsigned delay=0; delay<4; ++delay) {
+            if (!m.read_valid || m.read_base!=137 || m.read_count!=2 || m.s_axis_tready || m.read_data_ready) return 16;
+            tick();
+        }
+        if (!n) continue;
+        m.read_ready=1; tick(); m.read_ready=0;
+        m.read_data_valid=1; m.read_last=n==1; m.eval();
+        if (!m.read_data_ready || m.s_axis_tready || m.read_valid) return 17;
+        tick();
+        if (n==2) tick(); // missing last on the second beat
+        if (!m.fault || m.read_data_ready || m.read_valid) return 18;
+    }
+    return reset() ? 0 : 19;
 }

@@ -56,7 +56,7 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     Fpga.fused_first_groups = 0;
     merkle.stats = .{};
     var device_channel = initial;
-    var device = try E.FriProver(Fpga, H, Mix).commit(a, &device_channel, config, domain, try Column.fromSecureSlice(a, values));
+    var device = try Fpga.commitFri(H, Mix, a, &device_channel, config, domain, try Column.fromSecureSlice(a, values));
     try std.testing.expectEqual(@as(u64, @intFromBool(fold_step >= 2 and fold_step <= 4)), Fpga.fused_first_groups);
     if (case.fixture_id == null and fold_step == 4) {
         const Prover = E.FriProver(Fpga, H, Mix);
@@ -86,6 +86,7 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     var output = try device.decommit(a, &device_channel);
     defer output.deinit(a);
     try std.testing.expectEqual(values.len - (@as(usize, 1) << case.blowup_log), Fpga.counters.pairs);
+    try std.testing.expectEqual(if (fold_step >= 2 and fold_step <= 4) values.len / 2 else 0, Fpga.counters.local_row_beats);
     if (case.fixture_id == 5) {
         // Fixed native fixture, fixed stalls. Reintroducing the intermediate
         // host copy or serializing the two arithmetic lanes breaks a ceiling.
@@ -115,6 +116,11 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     }
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
     std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d} store_beats={d} root_responses={d} opening_hashes={d} read_beats={d} read_cycles={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests, merkle.stats.store_beats, merkle.stats.tiles, merkle.stats.query_hashes, merkle.stats.read_beats, merkle.stats.read_cycles });
+    const local_bytes = Fpga.counters.local_row_beats * width * 8;
+    const fold_bytes = (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4;
+    const host_bytes = fold_bytes - local_bytes + 64 * merkle.stats.input_blocks + 32 * merkle.stats.tiles + 36 * merkle.stats.query_hashes;
+    if (case.fixture_id == 5) try std.testing.expect(host_bytes < 23_200_000);
+    std.debug.print("first_layer_local_bytes={d} host_payload={d}\n", .{ local_bytes, host_bytes });
     std.debug.print("FPGA-SIM rows={d} width={d} fold_step={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ values.len, width, fold_step, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4, Fpga.counters.cycles });
 }
 
@@ -248,18 +254,19 @@ test "fused FRI cleans up partial commitments on allocation failure" {
         }
     };
     const CaseRunner = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            const input = [_]S{S.one()} ** 64;
+        fn run(allocator: std.mem.Allocator, uniform: bool) !void {
+            const domain = core.poly.circle.canonic.CanonicCoset.new(6).circleDomain();
+            var input: [64]S = undefined;
+            for (&input, 0..) |*v, i| v.* = if (uniform) S.one() else S.fromM31Array(.{ domain.at(core.utils.bitReverseIndex(i, 6)).x, M.zero(), M.zero(), M.zero() });
             const column = try engine.secure_column.SecureColumnByCoordsFor(S).fromSecureSlice(allocator, &input);
             var config = try core.fri.ForField(S).FriConfig.init(0, 1, 3);
             config.fold_step = 3;
-            const domain = core.poly.circle.canonic.CanonicCoset.new(6).circleDomain();
             var channel = Channel.init();
-            var prover = try engine.fri.ForField(S).FriProver(backend.Backend(S), H, Mix).commit(allocator, &channel, config, domain, column);
+            var prover = try backend.Backend(S).commitFri(H, Mix, allocator, &channel, config, domain, column);
             defer prover.deinit(allocator);
         }
     };
-    try std.testing.checkAllAllocationFailures(a, CaseRunner.run, .{});
+    for ([_]bool{ false, true }) |uniform| try std.testing.checkAllAllocationFailures(a, CaseRunner.run, .{uniform});
 }
 
 fn checkLayers(expected: anytype, actual: anytype) !void {

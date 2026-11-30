@@ -214,6 +214,26 @@ flight. The raw stream test requires 128 consecutive leaf issues and 64
 paired writes at two-clock intervals on the unstalled port. The 1,024-leaf test allows at
 most 1.5 clocks per digest across the whole tree, including deterministic stalls.
 
+**Replay packed evaluations from device memory.** The experimental
+`Backend(S).commitFri` entry point runs the normal prover and scopes capture
+to its first tree. It enables replay for nonconstant packed QM31 and OM31
+inputs at fold steps 2–4. The commitment engine writes each accepted 64-byte
+input beat to a tile-relative memory address. For two-block OM31 leaves the
+addresses interleave the two passes into evaluation order. Root delivery waits
+for the final accepted capture and digest writes. The board shell must make
+those writes visible before the fold reads. A one-beat skid buffer absorbs
+short memory stalls. Uniform inputs keep the existing one-digest-per-height
+path. The normal PCS entry point used by the Cairo trace remains host-fed.
+
+After the root enters the transcript, the fold command supplies a pair address
+and count. Hardware issues an ordered read burst while loading the challenge
+and inverse twiddles. The model charges eight clocks from request acceptance
+to the first available beat and applies backpressure. The replay port carries
+one pair per beat (32 bytes for QM31, 64 for OM31). In a physical shell, split
+requests at the memory controller's burst and page boundaries, and quiesce
+outstanding reads before resetting. Source storage lives until the first fold
+finishes and is released on both successful and failed submissions.
+
 **Compare with CUDA.** Build the repository's `rv64-fri-fixtures` executable
 and `tests/cuda/rv64/fri_smoke.cu` against the same revision of the RV64 CUDA
 runtime. On the GPU host run:
@@ -237,14 +257,22 @@ The new host payload counts fold traffic, 64-byte commitment input beats,
 32-byte tile roots, 4-byte indices and 32-byte opening replies. It excludes
 command metadata, bus framing and host work. Device memory traffic is separate.
 
-| Workload | Previous host payload | Resident host payload | Opening digests / 64-byte reads | Gather cycles |
+| Workload | Export all digests | Resident digests | Resident digests and input replay | Opening digests / reads |
 |---|---:|---:|---:|---:|
-| RV64 case 1 | 1,516,000 B | 1,349,376 B | 3,128 / 1,564 | 4,322 |
-| RV64 case 5 | 48,519,264 B | 39,913,248 B | 9,376 / 4,688 | 12,682 |
-| Cairo register trace | 28,596,864 B | 16,145,224 B | 3,442 / 1,721 | 6,160 |
+| RV64 case 1 | 1,516,000 B | 1,349,376 B | 825,088 B | 3,128 / 1,564 |
+| RV64 case 5 | 48,519,264 B | 39,913,248 B | 23,136,032 B | 9,376 / 4,688 |
+| Cairo register trace | 28,596,864 B | 16,145,224 B | 16,145,224 B | 3,442 / 1,721 |
+
+On case 5, replay removes a 16 MiB upload and adds a 16 MiB local write
+and a 16 MiB local read. The aggregate payload on the arithmetic core stays
+the same. A serialized bandwidth-only model breaks even when effective local
+memory bandwidth exceeds twice the effective host upload bandwidth. Board
+measurements must also capture burst efficiency, contention with Merkle
+stores, and overlap. Replay leaves inner-layer handoffs host-mediated.
 
 Case 5 commits in 478,155 hash clocks versus 519,403 previously. Its device
-memory accepts 139,884 store beats and supplies 4,688 read beats. The two
+digest archive accepts 139,884 store beats and supplies 4,688 read beats,
+in addition to the replay traffic above. The two
 serial fold and commit stages take 978,421 clocks. For a measured CUDA
 tree-plus-fold time of T microseconds, their break-even clock is 978,421/T
 MHz before transfer and host work. At a hypothetical 250 MHz these stages
@@ -254,8 +282,9 @@ latency, clock rate and overlap require measurements in the board shell.
 **Hardware experiment.** Connect the fold, commitment and gather RTL to
 a board shell with masked writes, ordered memory responses and DMA. Measure
 dispatch, host transfers, memory traffic and independent proof acceptance.
-Fold-to-hash transfer still traverses host memory and now accounts for much
-of the remaining traffic. Compare direct device handoff on the same fixtures.
+Of the 23,136,032 remaining host bytes on case 5, 16 MiB is the initial
+packed input itself. A resident upstream producer would remove that upload.
+Compare this separately from keeping subsequent folded layers on device.
 The current harness covers RV64's OM31 FRI and the generic Cairo trace AIR.
 Full RV64 guest proofs and official Cairo AIR/PIE service proofs require
 separate qualification.
@@ -284,10 +313,13 @@ Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
 | Prior single-lane fold W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
 | Paired fold W=4 | 5,320 | 1,177 | 104 | 108 RAM32M16 |
 | Paired fold W=8 | 15,387 | 2,787 | 280 | 180 RAM32M16 |
+| Paired fold with replay W=4 | 5,454 | 1,211 | 104 | 108 RAM32M16 |
+| Paired fold with replay W=8 | 15,576 | 2,821 | 280 | 180 RAM32M16 |
 | Prior iterative BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
 | Prior four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
 | Prior pipelined Merkle tile | 14,974 | 16,290 | 0 | 8 RAMB36E2 |
 | Resident Merkle tile | 15,307 | 17,382 | 0 | 8 RAMB36E2 |
+| Resident Merkle tile with capture | 14,811 | 17,907 | 0 | 8 RAMB36E2 |
 | Opening reader | 951 | 659 | 0 | 1 RAM32M16 |
 
 The pipeline trades flip-flops and eight block RAMs for throughput and a
