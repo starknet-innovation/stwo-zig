@@ -53,12 +53,45 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     var reference = try host.decommit(a, &host_channel);
     defer reference.deinit(a);
     Fpga.counters = .{};
+    Fpga.fused_first_groups = 0;
     merkle.stats = .{};
     var device_channel = initial;
     var device = try E.FriProver(Fpga, H, Mix).commit(a, &device_channel, config, domain, try Column.fromSecureSlice(a, values));
+    try std.testing.expectEqual(@as(u64, @intFromBool(fold_step >= 2 and fold_step <= 4)), Fpga.fused_first_groups);
+    if (case.fixture_id == null and fold_step == 4) {
+        const Prover = E.FriProver(Fpga, H, Mix);
+        const measured = Fpga.counters;
+        const measured_hash = merkle.stats;
+        Fpga.counters = .{};
+        var audit: Prover.ProtocolWorkAudit = .{};
+        var replay = initial;
+        Mix.mixRoot(&replay, device.first_layer.merkle_tree.root());
+        var separate = try Prover.commitInnerLayers(a, &replay, config, device.first_layer, &audit);
+        defer {
+            for (separate.inner_layers) |*layer| layer.deinit(a);
+            a.free(separate.inner_layers);
+            separate.last_layer_evaluation.deinit(a);
+        }
+        var terminal = try Prover.commitLastLayer(a, &replay, config, &separate.last_layer_evaluation, &audit);
+        defer terminal.deinit(a);
+        try std.testing.expectEqualDeep(device.last_layer_poly.coefficients(), terminal.coefficients());
+        try std.testing.expectEqual(replay.digestBytes(), device_channel.digestBytes());
+        try std.testing.expectEqual(measured.pairs, Fpga.counters.pairs);
+        try std.testing.expect(measured.out_beats < Fpga.counters.out_beats and measured.in_beats < Fpga.counters.in_beats);
+        try std.testing.expect(!audit.complete);
+        try std.testing.expectEqual(@as(u64, 1), Fpga.fused_first_groups);
+        Fpga.counters = measured;
+        merkle.stats = measured_hash;
+    }
     var output = try device.decommit(a, &device_channel);
     defer output.deinit(a);
     try std.testing.expectEqual(values.len - (@as(usize, 1) << case.blowup_log), Fpga.counters.pairs);
+    if (case.fixture_id == 5) {
+        // Fixed native fixture, fixed stalls. Reintroducing the intermediate
+        // host copy or serializing the two arithmetic lanes breaks a ceiling.
+        try std.testing.expect((2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4 <= 22_000_000);
+        try std.testing.expect(Fpga.counters.cycles <= 510_000);
+    }
     try std.testing.expectEqualDeep(reference.fri_proof.proof, output.fri_proof.proof);
     try std.testing.expectEqual(host_channel.digestBytes(), device_channel.digestBytes());
 
@@ -83,8 +116,7 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
 
 test "FRI prover uses the FPGA stream for every circle and line butterfly" {
     inline for (.{ core.fields.qm31.QM31, core.fields.om31.OM31 }) |S| {
-        try roundTrip(S, 1, .{});
-        try roundTrip(S, 4, .{});
+        for ([_]u32{ 1, 2, 3, 4, 5 }) |step| try roundTrip(S, step, .{});
     }
 }
 
@@ -201,4 +233,27 @@ test "uniform compression preserves all openings and detects a last-word differe
             try std.testing.expectEqual(@as(u64, if (uniform) 9 else 511), merkle.stats.leaves + merkle.stats.parents);
         }
     }
+}
+
+test "fused FRI cleans up partial commitments on allocation failure" {
+    const S = core.fields.qm31.QM31;
+    const Channel = core.channel.raw_mod_m31.Qm31Channel;
+    const Mix = struct {
+        pub fn mixRoot(c: *Channel, root: H.Hash) void {
+            core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleChannel.mixRoot(&c.inner, root);
+        }
+    };
+    const CaseRunner = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const input = [_]S{S.one()} ** 64;
+            const column = try engine.secure_column.SecureColumnByCoordsFor(S).fromSecureSlice(allocator, &input);
+            var config = try core.fri.ForField(S).FriConfig.init(0, 1, 3);
+            config.fold_step = 3;
+            const domain = core.poly.circle.canonic.CanonicCoset.new(6).circleDomain();
+            var channel = Channel.init();
+            var prover = try engine.fri.ForField(S).FriProver(backend.Backend(S), H, Mix).commit(allocator, &channel, config, domain, column);
+            defer prover.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, CaseRunner.run, .{});
 }

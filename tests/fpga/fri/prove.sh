@@ -15,7 +15,7 @@ if [[ ${1:-} == --check ]]; then
     exit 0
 fi
 for w in 4 8; do
-    "$verilator" --cc --build --exe --top-module fold_stream --prefix "Vfold$w" \
+    "$verilator" --cc --build --exe --output-split 0 --top-module fold_stream --prefix "Vfold$w" \
         "-GW=$w" --Mdir "$build/obj$w" -CFLAGS "-fPIC -DFIELD_WORDS=$w" \
         -LDFLAGS "-shared" -o "$build/libfold$w.so" "$src/fold_pair.sv" \
         "$src/fold_stream.sv" "$src/stream_transport.cpp"

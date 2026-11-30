@@ -36,9 +36,9 @@ extern "C" int TRANSFER(const uint32_t *rows, const uint32_t *twiddles,
         for (size_t i=0; i<count; i+=2*W)
             std::copy_n(twiddles+i, std::min(2*W,count-i), packet[size++].begin());
         twiddles += count;
-        if (!level) for (size_t i=0; i<count; ++i)
-            std::copy_n(rows+2*i*W, 2*W, packet[size++].begin());
     }
+    for (size_t i=0; i<pairs; ++i)
+        std::copy_n(rows+2*i*W, 2*W, packet[size++].begin());
     VerilatedContext context;
     context.threads(1);
     Model model(&context);
@@ -102,9 +102,9 @@ extern "C" int PROTOCOL_TEST() {
         m.aresetn=1; m.eval();
         return m.s_axis_tready && !m.m_axis_tvalid && !m.fault;
     };
-    auto send = [&](uint32_t geometry, bool last) {
+    auto send = [&](uint32_t geometry, bool last, uint32_t left=0) {
         std::fill_n(&m.s_axis_tdata[0],2*W,0);
-        m.s_axis_tdata[W]=geometry;
+        m.s_axis_tdata[0]=left; m.s_axis_tdata[W]=geometry;
         m.s_axis_tvalid=1; m.s_axis_tlast=last; m.eval();
         bool accepted=m.s_axis_tready;
         tick(); m.s_axis_tvalid=0; m.eval();
@@ -115,6 +115,28 @@ extern "C" int PROTOCOL_TEST() {
     }
     if (!reset() || !send(0x101,true) || !m.fault) return 2;
     if (!reset() || !send(0x101,false) || !send(0,false) || !send(0,false) || !m.fault) return 3;
+    // Continuation headers reserve the geometry slot and TLAST is legal only
+    // on the last external row, including in multi-level transactions.
+    if (!reset() || !send(0x204,false) || !send(0,false) || !send(1,false) || !m.fault) return 7;
+    if (!reset() || !send(0x204,false) || !send(0,true) || !m.fault) return 8;
+    // Four row pairs, two levels, alpha zero. Distinct nonzero sums make
+    // duplication, cross-sibling corruption and stale pipeline results visible.
+    for (unsigned job=0; job<2; ++job) {
+        if (!reset() || !send(0x204,false) || !send(0,false) ||
+            !send(0,false) || !send(0,false)) return 9;
+        for (unsigned row=0; row<4; ++row)
+            if (!send(1,row==3,row+1+job)) return 10;
+        for (unsigned delay=0; delay<10; ++delay) tick();
+        if (!m.m_axis_tvalid || m.m_axis_tlast || m.m_axis_tdata[0]!=5+2*job) return 11;
+        if (job) {
+            m.m_axis_tready=1; tick();
+            unsigned waited=0;
+            while (!m.m_axis_tvalid && waited++<8) tick();
+            if (!m.m_axis_tvalid || !m.m_axis_tlast || m.m_axis_tdata[0]!=9+2*job) return 12;
+            tick();
+            if (m.m_axis_tvalid || m.fault) return 13;
+        }
+    }
     // Reset while a valid result is held; then complete two packets without reset.
     for (unsigned i=0; i<3; ++i) {
         if (i<2 && !reset()) return 4;

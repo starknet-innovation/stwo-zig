@@ -9,49 +9,68 @@ module fold_stream #(parameter W = 8)(
     output logic [32*W-1:0] m_axis_tdata,
     output logic m_axis_tvalid, m_axis_tlast,
     input logic m_axis_tready,
-    output logic fault, pair_issued
+    output logic fault,
+    output logic [1:0] pair_issued
 );
     localparam WORDS = 2*W;
-    typedef enum logic [2:0] {HEADER, TWIDDLES, ROWS, DRAIN, FAILED} state_t;
+    typedef enum logic [1:0] {HEADER, TWIDDLES, ROWS, FAILED} state_t;
     state_t state;
-    logic first_level;
-    logic [7:0] count, sent, retired, loaded;
+    logic [7:0] first_count, loaded, sent, primary_index, retired;
     logic [2:0] levels;
-    logic [30:0] alpha[W], left[W], right[W], result[W];
-    localparam SLOT_BITS = $clog2(WORDS);
-    logic [31*WORDS-1:0] inverse_mem[128/WORDS];
-    wire [31*WORDS-1:0] inverse_beat = inverse_mem[sent[6:SLOT_BITS]];
-    wire [30:0] inverse = inverse_beat[31*sent[SLOT_BITS-1:0] +: 31];
-    wire [31*WORDS-1:0] packed_twiddles;
-    for (genvar j=0; j<WORDS; j++)
-        assign packed_twiddles[31*j +: 31] = s_axis_tdata[32*j +: 31];
-    // Opposite banks supply adjacent children concurrently. Writes trail
-    // consumed addresses and finish before the next level header is accepted.
-    logic [31*W-1:0] even_bank[64], odd_bank[64];
-    logic [31*W-1:0] packed_result;
-    logic valid_result;
-    wire final_level = levels == 1;
-    wire advance = !final_level || !valid_result || m_axis_tready;
-    assign s_axis_tready = aresetn && (state == HEADER || state == TWIDDLES ||
-                                       (state == ROWS && first_level && advance));
-    wire accept = s_axis_tvalid && s_axis_tready;
-    wire issue = state == ROWS && (!first_level || s_axis_tvalid);
-    assign pair_issued = issue && advance && aresetn;
-    wire complete = retired + 1 == count;
-    wire last_twiddle = {1'b0,loaded} + 9'(WORDS) >= {1'b0,count};
-    wire expected_last = final_level && ((state == ROWS && sent + 1 == count) ||
-                                           (state == TWIDDLES && !first_level && last_twiddle));
+    logic [1:0] setup_level;
+    logic second_pass;
+    logic [31*W-1:0] challenges[4], even_bank[32], odd_bank[32], held_left;
+    wire [7:0] count = second_pass ? first_count >> 2 : first_count;
+    wire paired = second_pass ? levels == 4 : levels >= 2;
+    wire final_pass = second_pass || levels <= 2;
+    wire [7:0] outputs = paired ? count >> 1 : count;
+    wire done = retired + 1 == outputs;
+    logic first_valid, second_valid;
+    wire selected_valid = paired ? second_valid : first_valid;
     assign fault = state == FAILED;
-    assign m_axis_tvalid = aresetn && !fault && valid_result && final_level;
-    assign m_axis_tlast = m_axis_tvalid && complete;
-    for (genvar i=0; i<W; i++) begin
-        assign left[i] = first_level ? s_axis_tdata[32*i +: 31] : even_bank[sent[5:0]][31*i +: 31];
-        assign right[i] = first_level ? s_axis_tdata[32*(W+i) +: 31] : odd_bank[sent[5:0]][31*i +: 31];
-        assign packed_result[31*i +: 31] = result[i];
-        assign m_axis_tdata[32*i +: 32] = {1'b0,result[i]};
+    assign m_axis_tvalid = aresetn && state == ROWS && final_pass && selected_valid;
+    assign m_axis_tlast = m_axis_tvalid && done;
+    wire advance = !m_axis_tvalid || m_axis_tready;
+    assign s_axis_tready = aresetn && (state == HEADER || state == TWIDDLES ||
+        (state == ROWS && !second_pass && sent < count && advance));
+    wire accept = s_axis_tvalid && s_axis_tready;
+    wire issue_first = state == ROWS && sent < count && (second_pass || s_axis_tvalid);
+    wire issue_second = state == ROWS && paired && first_valid && primary_index[0];
+    assign pair_issued = (aresetn && advance) ? 2'(issue_first) + 2'(issue_second) : 0;
+
+    wire [31*WORDS-1:0] packed_input;
+    for (genvar j=0; j<WORDS; j++)
+        assign packed_input[31*j +: 31] = s_axis_tdata[32*j +: 31];
+    wire [30:0] inverse[4];
+    for (genvar k=0; k<4; k++) begin : twiddles
+        localparam DEPTH = ((128 >> k) + WORDS-1) / WORDS;
+        logic [31*WORDS-1:0] mem[DEPTH];
+        wire [7:0] address = k%2 == 0 ? sent : primary_index >> 1;
+        wire [31*WORDS-1:0] beat = mem[(int'(address)/WORDS)%DEPTH];
+        assign inverse[k] = beat[31*address[$clog2(WORDS)-1:0] +: 31];
+        always_ff @(posedge aclk)
+            if (accept && state == TWIDDLES && setup_level == k)
+                mem[(int'(loaded)/WORDS)%DEPTH] <= packed_input;
     end
-    fold_pair #(W) pair(.clk(aclk), .reset(!aresetn), .advance, .valid(issue),
-        .left, .right, .alpha, .twiddle(inverse), .result_valid(valid_result), .result);
+
+    logic [30:0] left[W], right[W], a0[W], a1[W], first[W], second[W], sibling[W];
+    wire [31*W-1:0] primary_result, selected;
+    for (genvar j=0; j<W; j++) begin
+        assign left[j] = second_pass ? even_bank[sent[4:0]][31*j +: 31] : packed_input[31*j +: 31];
+        assign right[j] = second_pass ? odd_bank[sent[4:0]][31*j +: 31] : packed_input[31*(W+j) +: 31];
+        assign a0[j] = challenges[second_pass ? 2 : 0][31*j +: 31];
+        assign a1[j] = challenges[second_pass ? 3 : 1][31*j +: 31];
+        assign sibling[j] = held_left[31*j +: 31];
+        assign primary_result[31*j +: 31] = first[j];
+        assign selected[31*j +: 31] = paired ? second[j] : first[j];
+        assign m_axis_tdata[32*j +: 32] = {1'b0,selected[31*j +: 31]};
+    end
+    fold_pair #(W) lane0(.clk(aclk), .reset(!aresetn), .advance, .valid(issue_first),
+        .left, .right, .alpha(a0), .twiddle(second_pass ? inverse[2] : inverse[0]),
+        .result_valid(first_valid), .result(first));
+    fold_pair #(W) lane1(.clk(aclk), .reset(!aresetn), .advance, .valid(issue_second),
+        .left(sibling), .right(first), .alpha(a1), .twiddle(second_pass ? inverse[3] : inverse[1]),
+        .result_valid(second_valid), .result(second));
 
     wire [31:0] geometry = s_axis_tdata[32*W +: 32];
     wire [7:0] header_count = geometry[7:0];
@@ -59,47 +78,58 @@ module fold_stream #(parameter W = 8)(
     wire bad_geometry = geometry[31:11] != 0 || header_count == 0 || header_count > 128 ||
         (header_count & (header_count-1)) != 0 || header_levels == 0 || header_levels > 4 ||
         ((9'd2 * 9'(header_count)) >> header_levels) == 0;
+    wire expected_last = state == ROWS && sent + 1 == first_count;
     always_ff @(posedge aclk) begin
         if (!aresetn) begin
             state <= HEADER;
-            first_level <= 1;
-            levels <= 0;
+            setup_level <= 0;
         end else begin
             if (accept && state == HEADER) begin
-                for (int i=0; i<W; i++) alpha[i] <= s_axis_tdata[32*i +: 31];
-                loaded <= 0;
-                sent <= 0;
-                retired <= 0;
-                if (first_level) begin
-                    count <= header_count;
+                challenges[setup_level] <= packed_input[0 +: 31*W];
+                if (setup_level == 0) begin
+                    first_count <= header_count;
                     levels <= header_levels;
                 end
+                loaded <= 0;
                 state <= TWIDDLES;
             end
             if (accept && state == TWIDDLES) begin
-                inverse_mem[loaded[6:SLOT_BITS]] <= packed_twiddles;
                 loaded <= loaded + 8'(WORDS);
-                if (last_twiddle) state <= ROWS;
-            end
-            if (pair_issued) begin
-                sent <= sent + 1;
-                if (sent + 1 == count) state <= DRAIN;
-            end
-            if (advance && valid_result && !fault) begin
-                if (!final_level) begin
-                    if (retired[0]) odd_bank[retired[6:1]] <= packed_result;
-                    else even_bank[retired[6:1]] <= packed_result;
+                if (9'(loaded) + 9'(WORDS) >= 9'(first_count >> setup_level)) begin
+                    if (3'(setup_level)+1 == levels) begin
+                        state <= ROWS;
+                        second_pass <= 0;
+                        sent <= 0; primary_index <= 0; retired <= 0;
+                    end else begin
+                        setup_level <= setup_level + 1;
+                        state <= HEADER;
+                    end
                 end
-                retired <= retired + 1;
-                if (complete) begin
-                    state <= HEADER;
-                    first_level <= final_level;
-                    levels <= levels - 1;
-                    count <= count >> 1;
+            end
+            if (state == ROWS && advance) begin
+                if (issue_first) sent <= sent + 1;
+                if (first_valid) begin
+                    primary_index <= primary_index + 1;
+                    if (!primary_index[0]) held_left <= primary_result;
+                end
+                if (selected_valid) begin
+                    if (!final_pass) begin
+                        if (retired[0]) odd_bank[retired[5:1]] <= selected;
+                        else even_bank[retired[5:1]] <= selected;
+                    end
+                    retired <= retired + 1;
+                    if (done) begin
+                        if (final_pass) begin
+                            state <= HEADER; setup_level <= 0;
+                        end else begin
+                            second_pass <= 1;
+                            sent <= 0; primary_index <= 0; retired <= 0;
+                        end
+                    end
                 end
             end
             if (accept && (s_axis_tlast != expected_last ||
-                (state == HEADER && (first_level ? bad_geometry : geometry != 0)))) state <= FAILED;
+                (state == HEADER && (setup_level == 0 ? bad_geometry : geometry != 0)))) state <= FAILED;
         end
     end
 endmodule

@@ -127,12 +127,12 @@ Fibonacci register trace. Set `STWO_FPGA_TRACE` to select another binary trace.
 | Verified workload | Fold payload bytes | Fold cycles | Prior four-lane hash cycles | Pipeline hash cycles |
 |---|---:|---:|---:|---:|
 | QM31, 1,024 rows, step 1 | 53,600 | 1,870 | 12,473 | 6,199 |
-| QM31, 1,024 rows, step 4 | 39,584 | 1,627 | 1,719 | 1,018 |
+| QM31, 1,024 rows, step 4 | 23,392 | 1,066 | 1,719 | 1,018 |
 | OM31, 1,024 rows, step 1 | 103,168 | 1,809 | 12,473 | 6,199 |
-| OM31, 1,024 rows, step 4 | 75,136 | 1,560 | 2,482 | 1,351 |
+| OM31, 1,024 rows, step 4 | 42,752 | 990 | 2,482 | 1,351 |
 | Cairo register trace, 32,768 rows | 3,424,352 | 118,798 | 1,579,288 | 514,707 |
-| RV64 FRI case 1, 16,384 rows | 1,195,456 | 24,727 | 38,561 | 16,521 |
-| RV64 FRI case 5, 524,288 rows | 38,251,520 | 791,015 | 1,232,232 | 519,403 |
+| RV64 FRI case 1, 16,384 rows | 677,312 | 15,639 | 38,561 | 16,521 |
+| RV64 FRI case 5, 524,288 rows | 21,670,912 | 500,266 | 1,232,232 | 519,403 |
 
 The native RV64 oracle cases use the same coefficient seed, channel tag,
 degree, blowup, fold step and 256 queries as
@@ -150,13 +150,37 @@ teardown of the simulator, host packing and twiddles, PCIe, HBM and verifier tim
 **Fold interface.** For W=4 or 8, input beats contain 2W little-endian 32-bit
 word lanes, output beats contain W. The host supplies canonical M31 limbs.
 The first header carries W challenge limbs followed by the pair count (bits
-0–7) and number of levels (bits 8–10). Each level receives packed twiddles,
-then only the first level receives adjacent input row pairs. Later headers
-carry the new challenge and zero geometry. TLAST closes the last input beat.
-The output is the final folded tile. Even and odd banks retain intermediate
-rows across up to four levels and 128 initial pairs. Invalid geometry or
-TLAST latches a fault until reset. Tests exercise stalls, dropped or premature
-TLAST, reset with a pending output, and successive requests.
+0–7) and number of levels (bits 8–10). Send the header and packed twiddles
+for **all levels first**, then the source row pairs. Later headers have zero
+geometry. TLAST belongs to the final source row. Use the matching transport
+and RTL from the same commit when loading an image.
+
+The first lane folds adjacent inputs. The second remembers one output and folds
+it with the next, using the independent challenge and twiddle for that level.
+Three- and four-level transactions keep only the two-level result in local
+banks and drain a second pass. Both lanes stall together. A geometry or framing
+fault stays latched until reset. The tests interrupt a two-level packet with
+nonzero results held and check subsequent jobs for stale output.
+
+For first-layer steps 2–4 the normal prover draws one transcript challenge,
+uses the circle y-coordinate for the first butterfly and the line x-coordinates
+for its successors, and returns the whole group's final rows. The remaining
+layers use the existing commitment and opening schedule. Audited runs use
+the separate fold route and retain their existing completeness semantics.
+Twiddle generation walks the bit-reversed tile's strided coset; one batch
+inverse covers all levels in a tile. Coordinate and inverse scratch each have
+capacity 255 field words, independent of the proof size.
+
+| RV64 fixture 5 configuration | Fold bytes | Simulated fold cycles | DSPs per OM31 tile |
+|---|---:|---:|---:|
+| Previous split first fold | 38,251,520 | 791,015 | 140 |
+| Fused first fold, original lane | 21,670,912 | 646,631 | 140 |
+| Fused first fold, two lanes | 21,670,912 | 500,266 | 280 |
+
+The software fusion alone removes 16,580,608 fold-port bytes. The second
+lane reduces latency at the cost of 140 more DSPs in OM31. The generic Cairo
+fixture uses step 1 and retires the same work in the same cycle count. Compare
+one-job latency, parallel jobs per device, and energy on the chosen board.
 
 **Commitment interface.** The command supplies log row count (0–10), words
 per row (1–32), prefix mode and two seeds. Each 64-byte beat is zero-padded.
@@ -200,11 +224,11 @@ result. Repeat the same fixtures on a routed board and report cold times and
 warm median/p95 for each scope. For a full-prover claim also measure verified
 job wall time, peak power and cost per proof on both hosts.
 
-With the current serial handoff, case 5 uses 1,310,418 simulated fold-plus-tree
+With the current serial handoff, case 5 uses 1,019,669 simulated fold-plus-tree
 cycles. For a measured CUDA tree-plus-fold time of T microseconds, the FPGA
-requires more than 1,310,418/T MHz at the same cycle counts before extra
-transfer and host costs. At a hypothetical 250 MHz that is 5.24 ms. The case
-also moved 38,251,520 fold-port bytes, 279,692 hash-input beats of 64 bytes and
+requires more than 1,019,669/T MHz at the same cycle counts before extra
+transfer and host costs. At a hypothetical 250 MHz that is 4.08 ms. The case
+also moved 21,670,912 fold-port bytes, 279,692 hash-input beats of 64 bytes and
 279,627 hash-output beats of 32 bytes. Measure board DMA and overlap directly.
 No routed clock or physical timing has been established.
 
@@ -217,12 +241,29 @@ The current harness covers RV64's OM31 FRI and the generic Cairo trace AIR.
 Full RV64 guest proofs and official Cairo AIR/PIE service proofs require
 separate qualification.
 
+To test routing before renting board time, run Vivado batch with the actual
+installed part and desired clock period in ns. Each run writes a checkpoint,
+utilization, route status and timing reports to a fresh directory. For example:
+
+```sh
+vivado -mode batch -source tests/fpga/fri/route.tcl -tclargs fold_stream 8 xcvu9p-flgb2104-2-i 4.0 route-fold8
+vivado -mode batch -source tests/fpga/fri/route.tcl -tclargs merkle_tile - xcvu9p-flgb2104-2-i 4.0 route-hash
+```
+
+The acceptance message requires completed routing and nonnegative internal
+clock-to-clock setup and hold slack on the chosen part. Inspect unconstrained
+I/O in the timing report. The board shell supplies external delays, DMA and
+clock integration. This script's control flow was exercised offline; a Vivado
+route and hardware run remain outstanding.
+
 Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
 
 | Top | Estimated logic cells | Flip-flops | DSP48E2 | Tile RAM primitives |
 |---|---:|---:|---:|---|
-| Fold tile W=4 | 2,589 | 666 | 52 | 18 RAM32M16 + 36 RAM64M8 |
-| Fold tile W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
+| Prior single-lane fold W=4 | 2,589 | 666 | 52 | 18 RAM32M16 + 36 RAM64M8 |
+| Prior single-lane fold W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
+| Paired fold W=4 | 5,320 | 1,177 | 104 | 108 RAM32M16 |
+| Paired fold W=8 | 15,387 | 2,787 | 280 | 180 RAM32M16 |
 | Prior iterative BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
 | Prior four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
 | Pipelined Merkle tile | 14,974 | 16,290 | 0 | 8 RAMB36E2 |

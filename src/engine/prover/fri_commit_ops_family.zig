@@ -212,6 +212,11 @@ pub fn ForField(comptime Secure: type) type {
                 pub const InnerCommitResult = struct {
                     inner_layers: []InnerLayerProver,
                     last_layer_evaluation: prover_line.LineEvaluation,
+
+                    // Existing resident backends may resume the standard commitment
+                    // schedule after folding the first group. Caller owns evaluation
+                    // on failure; the returned result owns it on success.
+                    pub const finishFromFirstFold = finishLineLayers;
                 };
 
                 pub const LazyFriCommitResult = struct {
@@ -465,6 +470,18 @@ pub fn ForField(comptime Secure: type) type {
                         if (work_audit) |audit| audit.observeAlphaSquare();
                     }
 
+                    return finishLineLayers(allocator, channel, config, &layer_evaluation, work_audit);
+                }
+
+                fn finishLineLayers(
+                    allocator: std.mem.Allocator,
+                    channel: anytype,
+                    config: core_fri.FriConfig,
+                    evaluation: *prover_line.LineEvaluation,
+                    work_audit: ?*ProtocolWorkAudit,
+                ) !InnerCommitResult {
+                    var layer_evaluation = evaluation.*;
+                    defer evaluation.* = layer_evaluation;
                     var layers = std.ArrayList(InnerLayerProver).empty;
                     defer layers.deinit(allocator);
                     errdefer {
