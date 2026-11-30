@@ -407,6 +407,10 @@ def commands_for_paths(
         deleted = tracked_deletions(root)
         if unknown := missing - deleted:
             raise DevTestError("path does not exist and is not a tracked deletion: " + ", ".join(sorted(unknown)))
+    fpga_sources = {"tests/fpga/fri/" + name for name in ("fold_pair.sv", "replay.sv", "replay.py")}
+    if any(path in fpga_sources and path not in missing for path in paths):
+        commands.append([sys.executable, "tests/fpga/fri/replay.py", "lint" if check_only else "test"])
+        paths = [path for path in paths if path not in fpga_sources]
     if python_paths:
         if check_only:
             commands.append([sys.executable, "-m", "compileall", "-q", "scripts"])
