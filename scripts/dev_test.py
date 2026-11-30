@@ -409,7 +409,7 @@ def commands_for_paths(
             raise DevTestError("path does not exist and is not a tracked deletion: " + ", ".join(sorted(unknown)))
     stream_sources = {"tests/fpga/fri/" + name for name in (
         "fold_stream.sv", "backend.zig", "proof.zig", "prove.sh", "stream_transport.cpp",
-        "merkle.zig", "hash_transport.cpp", "blake_stream.sv",
+        "merkle.zig", "hash_transport.cpp", "blake_stream.sv", "merkle_tile.sv",
     )}
     if any(path in stream_sources | {"tests/fpga/fri/fold_pair.sv"} and path not in missing for path in paths):
         commands.append(["bash", "tests/fpga/fri/prove.sh"] + (["--check"] if check_only else []))

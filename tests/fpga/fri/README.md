@@ -124,13 +124,20 @@ acceptance and rejection of altered openings for nonconstant, 1,024-row FRI
 inputs. The Cairo test proves and verifies the repository's 32,768-row
 Fibonacci register trace. Set `STWO_FPGA_TRACE` to select another binary trace.
 
-| Verified workload | RTL butterflies | Fold payload bytes | Fold cycles | Hash leaves | Hash parents | Hash cycles |
-|---|---:|---:|---:|---:|---:|---:|
-| QM31, step 1 | 1,022 | 53,600 | 1,870 | 2,044 | 2,035 | 45,786 |
-| QM31, step 4 | 1,022 | 39,584 | 1,627 | 276 | 273 | 6,171 |
-| OM31, step 1 | 1,022 | 103,168 | 1,809 | 2,044 | 2,035 | 45,786 |
-| OM31, step 4 | 1,022 | 75,136 | 1,560 | 276 | 273 | 9,155 |
-| Cairo register trace, QM31 | 65,534 | 3,424,352 | 118,798 | 262,140 | 262,123 | 5,877,594 |
+| Verified workload | RTL butterflies | Fold payload bytes | Fold cycles | Hash leaves | Hash parents | Single-lane hash cycles | Four-lane subtree cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QM31, step 1 | 1,022 | 53,600 | 1,870 | 2,044 | 2,035 | 45,786 | 12,473 |
+| QM31, step 4 | 1,022 | 39,584 | 1,627 | 276 | 273 | 6,171 | 1,719 |
+| OM31, step 1 | 1,022 | 103,168 | 1,809 | 2,044 | 2,035 | 45,786 | 12,473 |
+| OM31, step 4 | 1,022 | 75,136 | 1,560 | 276 | 273 | 9,155 | 2,482 |
+| Cairo register trace, QM31 | 65,534 | 3,424,352 | 118,798 | 262,140 | 262,123 | 5,877,594 | 1,579,288 |
+
+The harness also reconstructs native RV64 FRI oracle case 1 from
+`src/integrations/riscv_cuda/rv64_fri_fixture_main.zig` using the same seed,
+channel tag, degree log 12, blowup log 2, fold step 4 and 256 queries. The
+16,384-row proof retired 16,380 butterflies in 24,727 fold cycles and
+4,368 leaves plus 4,365 parents in 38,561 hash cycles. It matched the CPU
+proof and transcript and rejected an altered opening.
 
 Bytes count accepted fold-port payload including padded beats and challenge headers.
 The previous two-input-beat protocol used 163,520 bytes in each small FRI case.
@@ -149,17 +156,31 @@ rows across up to four levels and 128 initial pairs. Invalid geometry or
 TLAST latches a fault until reset. Tests exercise stalls, dropped or premature
 TLAST, reset with a pending output, and successive requests.
 
-**Commitment interface.** A separate BLAKE2s engine processes one round per
-cycle, using the prover's leaf and parent seeds. The host transposes up to
-128 equal-width rows into blocks, supplies cumulative byte counts and retains
-tree layers for openings. Both ordinary and domain-prefixed hash profiles are
-tested against every CPU tree layer across the 64-byte block boundary.
-Unsupported profiles, mixed heights and rows wider than 32 field words go
-through the original host committer. The delegated-tree counter covers calls
-to the backend commitment hook.
+**Commitment interface.** The `merkle_tile` command specifies the log row count
+(0–7), words per row (1–32), prefix mode and two seeds. The host packs each
+row into one or two zero-padded 64-byte beats. Four BLAKE2s lanes process
+consecutive rows in round-robin order. The controller derives block lengths
+and finalization, retires digests in order, and reads pairs of child digests
+from even and odd local banks for subsequent levels. A tile returns every
+digest level by level, ending with its root. Host opening storage receives all
+digests. For trees above 128 leaves the host submits pairs of tile roots as
+input to the next group. Unsupported profiles, mixed heights and wider rows
+go through the original committer.
+
+In the Cairo trace run 261,097 of 262,123 parents took both children directly
+from the tile. This eliminated 16,710,208 bytes of 64-byte hash-input beats.
+263,166 external input beats and 524,263 output digests still crossed the
+simulated hash ports. These figures exclude command and sideband signals.
+The current model still transfers folded values via host memory before hashing.
+
+The tests compare every tree layer to the CPU, including the 64-byte hash
+boundary, trees spanning multiple tiles and unsupported shapes. Raw protocol
+tests reset a stalled output, recover from malformed commands and run successive
+commands. A full 128-leaf single-block tile has a regression limit of four
+cycles per retired digest, including deterministic port stalls.
 
 **Hardware experiment.** Map `fold_stream` plus `fold_pair.sv` and
-`blake_stream.sv` into a board shell. Measure DMA and dispatch first, then
+`merkle_tile.sv` plus `blake_stream.sv` into a board shell. Measure DMA and dispatch first, then
 compare host-mediated commitments against feeding resident fold output directly
 into hash lanes and retaining tree levels in device memory. Record routed
 clock, hash throughput, bytes crossing PCIe and verified end-to-end wall time.
@@ -174,9 +195,11 @@ Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
 | Fold tile W=4 | 2,589 | 666 | 52 | 18 RAM32M16 + 36 RAM64M8 |
 | Fold tile W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
 | BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
+| Four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
 
 The twiddle buffer writes one aligned packed beat per address. Before packing,
 the same controller inferred 7,453 and 11,550 estimated logic cells for W=4
 and W=8. To reproduce, use the kernel synthesis commands above with top
 `fold_stream` and both fold source files, or top `blake_stream` and its single
-source file with no W override.
+source file with no W override. For the complete hash tile, read
+`blake_stream.sv merkle_tile.sv` and select top `merkle_tile` in both passes.

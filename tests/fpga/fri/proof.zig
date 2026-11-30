@@ -7,7 +7,13 @@ const M = core.fields.m31.M31;
 const H = core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleHasher;
 const a = std.testing.allocator;
 
-fn roundTrip(comptime S: type, fold_step: u32) !void {
+const Case = struct {
+    degree_log: u32 = 9,
+    blowup_log: u32 = 1,
+    queries: usize = 16,
+    fixture_id: ?u32 = null,
+};
+fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     const Fpga = backend.Backend(S);
     const Host = engine.pcs.HostMerkleBackend;
     const F = core.fri.ForField(S);
@@ -18,15 +24,15 @@ fn roundTrip(comptime S: type, fold_step: u32) !void {
             core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleChannel.mixRoot(&c.inner, root);
         }
     };
-    const column_log = 10;
+    const column_log = case.degree_log + case.blowup_log;
     const domain = core.poly.circle.canonic.CanonicCoset.new(column_log).circleDomain();
-    var config = try F.FriConfig.init(0, 1, 16);
+    var config = try F.FriConfig.init(0, case.blowup_log, case.queries);
     config.fold_step = fold_step;
     const width = @typeInfo(@TypeOf(S.zero().toM31Array())).array.len;
     var values: [1 << column_log]S = undefined;
-    var prng = std.Random.DefaultPrng.init(520);
+    var prng = std.Random.DefaultPrng.init(if (case.fixture_id) |id| 0xf11d001 + id else 520);
     for (0..width) |k| {
-        var coefficients: [1 << (column_log - 1)]M = undefined;
+        var coefficients: [1 << case.degree_log]M = undefined;
         for (&coefficients) |*v| v.* = M.fromU64(prng.random().int(u32));
         const poly = try engine.poly.circle.CircleCoefficients.initBorrowed(&coefficients);
         const eval = try poly.evaluate(a, domain);
@@ -38,23 +44,25 @@ fn roundTrip(comptime S: type, fold_step: u32) !void {
         }
     }
     const Column = engine.secure_column.SecureColumnByCoordsFor(S);
-    var host_channel = Channel.init();
+    var initial = Channel.init();
+    if (case.fixture_id) |id| initial.mixU32s(&.{ 0x52564652, 1, id });
+    var host_channel = initial;
     var host = try E.FriProver(Host, H, Mix).commit(a, &host_channel, config, domain, try Column.fromSecureSlice(a, &values));
     var reference = try host.decommit(a, &host_channel);
     defer reference.deinit(a);
     Fpga.counters = .{};
     merkle.stats = .{};
-    var device_channel = Channel.init();
+    var device_channel = initial;
     var device = try E.FriProver(Fpga, H, Mix).commit(a, &device_channel, config, domain, try Column.fromSecureSlice(a, &values));
     var output = try device.decommit(a, &device_channel);
     defer output.deinit(a);
-    try std.testing.expectEqual(values.len - 2, Fpga.counters.pairs);
+    try std.testing.expectEqual(values.len - (@as(usize, 1) << case.blowup_log), Fpga.counters.pairs);
     try std.testing.expectEqualDeep(reference.fri_proof.proof, output.fri_proof.proof);
     try std.testing.expectEqual(host_channel.digestBytes(), device_channel.digestBytes());
 
     for ([_]bool{ false, true }) |corrupt| {
-        var receiver_channel = Channel.init();
-        var verifier = try F.FriVerifier(H, Mix).commit(a, &receiver_channel, config, output.fri_proof.proof, F.CirclePolyDegreeBound.init(column_log - 1));
+        var receiver_channel = initial;
+        var verifier = try F.FriVerifier(H, Mix).commit(a, &receiver_channel, config, output.fri_proof.proof, F.CirclePolyDegreeBound.init(case.degree_log));
         defer verifier.deinit(a);
         const queries = try verifier.sampleQueryPositions(a, &receiver_channel);
         defer a.free(queries);
@@ -67,14 +75,14 @@ fn roundTrip(comptime S: type, fold_step: u32) !void {
         } else try verifier.decommit(a, answers);
     }
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees });
-    std.debug.print("FPGA-SIM width={d} fold_step={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ width, fold_step, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4, Fpga.counters.cycles });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents });
+    std.debug.print("FPGA-SIM rows={d} width={d} fold_step={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ values.len, width, fold_step, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4, Fpga.counters.cycles });
 }
 
 test "FRI prover uses the FPGA stream for every circle and line butterfly" {
     inline for (.{ core.fields.qm31.QM31, core.fields.om31.OM31 }) |S| {
-        try roundTrip(S, 1);
-        try roundTrip(S, 4);
+        try roundTrip(S, 1, .{});
+        try roundTrip(S, 4, .{});
     }
 }
 
@@ -89,7 +97,7 @@ test "Cairo register trace uses the RTL backend through the PCS" {
     try cairo.verifyCairoTrace(std.heap.page_allocator, config, output.statement, output.proof);
     try std.testing.expect(Fpga.counters.pairs > 0);
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents });
     std.debug.print("FPGA-SIM Cairo trace={s} log_rows={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ path, output.statement.log_size, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * 16, Fpga.counters.cycles });
 }
 
@@ -129,4 +137,42 @@ extern fn stwo_sim_protocol8() c_int;
 test "both streams reject malformed frames and recover after reset" {
     try std.testing.expectEqual(@as(c_int, 0), stwo_sim_protocol4());
     try std.testing.expectEqual(@as(c_int, 0), stwo_sim_protocol8());
+}
+
+extern fn stwo_sim_subtree_reset() c_int;
+test "Merkle tile rejects malformed commands, flushes a stalled digest and restarts" {
+    try std.testing.expectEqual(@as(c_int, 0), stwo_sim_subtree_reset());
+}
+
+test "Merkle tile traffic and full tree match the CPU at tile and spill boundaries" {
+    const Hasher = core.vcs_lifted.blake2_merkle.Blake2sPlainMerkleHasher;
+    var storage: [512]M = undefined;
+    for (&storage, 0..) |*word, i| word.* = M.fromU64(i * i + 7);
+    for ([_]usize{ 1, 3, 127, 129 }) |rows| {
+        const columns = [_][]const M{storage[0..rows]};
+        try std.testing.expectError(error.InvalidColumnSize, engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns));
+        try std.testing.expectError(error.InvalidColumnSize, merkle.commit(Hasher, a, &columns));
+    }
+    for ([_]usize{ 2, 4, 64, 128, 256, 512 }) |rows| {
+        const columns = [_][]const M{storage[0..rows]};
+        merkle.stats = .{};
+        var expected = try engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns);
+        defer expected.deinit(a);
+        var actual = try merkle.commit(Hasher, a, &columns);
+        defer actual.deinit(a);
+        try std.testing.expectEqualDeep(expected.layers, actual.layers);
+        const crossing_parents = if (rows > 128) rows / 256 else 0;
+        try std.testing.expectEqual(rows - 1 - crossing_parents, merkle.stats.resident_parents);
+        try std.testing.expectEqual(rows + crossing_parents, merkle.stats.input_blocks);
+        try std.testing.expectEqual(rows - 1, merkle.stats.parents);
+        // A full tile must sustain at least one retired digest per four cycles
+        // including command, drain and the harness's deterministic backpressure.
+        if (rows == 128) try std.testing.expect(merkle.stats.cycles <= 4 * (2 * rows - 1));
+    }
+}
+
+test "RV64 native FRI oracle case 1 proves with the FPGA backend" {
+    // Match rv64_fri_fixture_main.zig's case 1, including coefficient PRNG,
+    // channel domain tag, expansion factor and verifier query count.
+    try roundTrip(core.fields.om31.OM31, 4, .{ .degree_log = 12, .blowup_log = 2, .queries = 256, .fixture_id = 1 });
 }

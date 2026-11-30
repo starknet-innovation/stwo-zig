@@ -11,7 +11,7 @@ if [[ ${1:-} == --check ]]; then
     for w in 4 8; do
         "$verilator" --lint-only --top-module fold_stream "-GW=$w" "$src/fold_pair.sv" "$src/fold_stream.sv"
     done
-    "$verilator" --lint-only "$src/blake_stream.sv"
+    "$verilator" --lint-only --top-module merkle_tile "$src/blake_stream.sv" "$src/merkle_tile.sv"
     exit 0
 fi
 for w in 4 8; do
@@ -20,8 +20,8 @@ for w in 4 8; do
         -LDFLAGS "-shared" -o "$build/libfold$w.so" "$src/fold_pair.sv" \
         "$src/fold_stream.sv" "$src/stream_transport.cpp"
 done
-"$verilator" --cc --build --exe --top-module blake_stream --Mdir "$build/hash" \
-    -CFLAGS "-fPIC" -LDFLAGS "-shared" -o "$build/libfrihash.so" "$src/blake_stream.sv" "$src/hash_transport.cpp"
+"$verilator" --cc --build --exe --output-split 0 --top-module merkle_tile --Mdir "$build/hash" \
+    -CFLAGS "-fPIC" -LDFLAGS "-shared" -o "$build/libfrihash.so" "$src/blake_stream.sv" "$src/merkle_tile.sv" "$src/hash_transport.cpp"
 zig test -lfrihash -OReleaseSafe -lc -L"$build" -rpath "$build" -lfold4 -lfold8 \
     --dep stwo_core --dep stwo_prover_engine --dep stwo_backend_contracts --dep cairo_trace -Mroot="$src/proof.zig" \
     --dep stwo_core --dep stwo_prover_engine --dep stwo_backend_contracts -Mcairo_trace=src/frontends/cairo/prove_trace.zig \
