@@ -25,7 +25,7 @@ pub fn Backend(comptime S: type) type {
         }
         pub const MerkleTree = engine.pcs.HostMerkleBackend.MerkleTree;
         pub const commitMerkle = @import("merkle.zig").commit;
-        pub const reuses_constant_merkle_parents = false;
+        pub const reuses_constant_merkle_parents = true;
         pub threadlocal var counters: Counters = .{};
 
         fn pack(value: S) Words {

@@ -124,20 +124,22 @@ acceptance and rejection of altered openings for nonconstant, 1,024-row FRI
 inputs. The Cairo test proves and verifies the repository's 32,768-row
 Fibonacci register trace. Set `STWO_FPGA_TRACE` to select another binary trace.
 
-| Verified workload | RTL butterflies | Fold payload bytes | Fold cycles | Hash leaves | Hash parents | Single-lane hash cycles | Four-lane subtree cycles |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| QM31, step 1 | 1,022 | 53,600 | 1,870 | 2,044 | 2,035 | 45,786 | 12,473 |
-| QM31, step 4 | 1,022 | 39,584 | 1,627 | 276 | 273 | 6,171 | 1,719 |
-| OM31, step 1 | 1,022 | 103,168 | 1,809 | 2,044 | 2,035 | 45,786 | 12,473 |
-| OM31, step 4 | 1,022 | 75,136 | 1,560 | 276 | 273 | 9,155 | 2,482 |
-| Cairo register trace, QM31 | 65,534 | 3,424,352 | 118,798 | 262,140 | 262,123 | 5,877,594 | 1,579,288 |
+| Verified workload | Fold payload bytes | Fold cycles | Prior four-lane hash cycles | Pipeline hash cycles |
+|---|---:|---:|---:|---:|
+| QM31, 1,024 rows, step 1 | 53,600 | 1,870 | 12,473 | 6,199 |
+| QM31, 1,024 rows, step 4 | 39,584 | 1,627 | 1,719 | 1,018 |
+| OM31, 1,024 rows, step 1 | 103,168 | 1,809 | 12,473 | 6,199 |
+| OM31, 1,024 rows, step 4 | 75,136 | 1,560 | 2,482 | 1,351 |
+| Cairo register trace, 32,768 rows | 3,424,352 | 118,798 | 1,579,288 | 514,707 |
+| RV64 FRI case 1, 16,384 rows | 1,195,456 | 24,727 | 38,561 | 16,521 |
+| RV64 FRI case 5, 524,288 rows | 38,251,520 | 791,015 | 1,232,232 | 519,403 |
 
-The harness also reconstructs native RV64 FRI oracle case 1 from
-`src/integrations/riscv_cuda/rv64_fri_fixture_main.zig` using the same seed,
-channel tag, degree log 12, blowup log 2, fold step 4 and 256 queries. The
-16,384-row proof retired 16,380 butterflies in 24,727 fold cycles and
-4,368 leaves plus 4,365 parents in 38,561 hash cycles. It matched the CPU
-proof and transcript and rejected an altered opening.
+The native RV64 oracle cases use the same coefficient seed, channel tag,
+degree, blowup, fold step and 256 queries as
+`src/integrations/riscv_cuda/rv64_fri_fixture_main.zig`. Both cases matched
+the CPU proof and transcript, passed verification and rejected a changed
+opening. The four-lane reference for case 5 was replayed with the same inputs
+using the tile and host adapter from commit `5b2445fb`.
 
 Bytes count accepted fold-port payload including padded beats and challenge headers.
 The previous two-input-beat protocol used 163,520 bytes in each small FRI case.
@@ -156,28 +158,55 @@ rows across up to four levels and 128 initial pairs. Invalid geometry or
 TLAST latches a fault until reset. Tests exercise stalls, dropped or premature
 TLAST, reset with a pending output, and successive requests.
 
-**Commitment interface.** The `merkle_tile` command specifies the log row count
-(0–7), words per row (1–32), prefix mode and two seeds. The host packs each
-row into one or two zero-padded 64-byte beats. Four BLAKE2s lanes process
-consecutive rows in round-robin order. The controller derives block lengths
-and finalization, retires digests in order, and reads pairs of child digests
-from even and odd local banks for subsequent levels. A tile returns every
-digest level by level, ending with its root. Host opening storage receives all
-digests. For trees above 128 leaves the host submits pairs of tile roots as
-input to the next group. Unsupported profiles, mixed heights and wider rows
-go through the original committer.
+**Commitment interface.** The command supplies log row count (0–10), words
+per row (1–32), prefix mode and two seeds. Each 64-byte beat is zero-padded.
+For a two-block row the sender supplies block zero of every row first, then
+block one of every row. Twenty registered BLAKE2s half-rounds apply fixed
+message permutations. The pipeline accepts one block per unstalled clock.
+Registered reads from two child banks supply either the saved first-block
+chaining value or the next pair of child digests. Final digests retire in
+tree-layer order. The host retains every opening path and merges tile roots
+when a tree exceeds 1,024 leaves.
 
-In the Cairo trace run 261,097 of 262,123 parents took both children directly
-from the tile. This eliminated 16,710,208 bytes of 64-byte hash-input beats.
-263,166 external input beats and 524,263 output digests still crossed the
-simulated hash ports. These figures exclude command and sideband signals.
-The current model still transfers folded values via host memory before hashing.
+Exactly uniform trees need one leaf compression sequence and one parent hash
+per level. The host checks every field word until the first mismatch, computes
+each distinct digest in RTL and fills opening storage from the result. The
+Cairo trace reused 131,054 digests. Both nonconstant RV64 cases reused zero.
+Physical counts appear in `leaves` and `parents`, with `reused` reported
+separately. Unsupported profiles, mixed heights and wider rows still delegate
+to the host. Fold-to-hash handoff still uses host memory.
 
-The tests compare every tree layer to the CPU, including the 64-byte hash
-boundary, trees spanning multiple tiles and unsupported shapes. Raw protocol
-tests reset a stalled output, recover from malformed commands and run successive
-commands. A full 128-leaf single-block tile has a regression limit of four
-cycles per retired digest, including deterministic port stalls.
+Tests compare every tree layer, reject invalid inputs, cover both hash profiles,
+flip the final word of a uniform candidate, stall the output and reset in
+flight. The raw stream test requires 128 consecutive leaf issues and 128
+consecutive retirements on the unstalled port. The 1,024-leaf test allows at
+most 1.5 clocks per digest across the whole tree, including deterministic stalls.
+
+**Compare with CUDA.** Build the repository's `rv64-fri-fixtures` executable
+and `tests/cuda/rv64/fri_smoke.cu` against the same revision of the RV64 CUDA
+runtime. On the GPU host run:
+
+```sh
+rv64-fri-fixtures export fixtures
+fri-smoke fixtures readbacks
+rv64-fri-fixtures verify fixtures readbacks
+```
+
+For honest cases the smoke test emits `resident_tree_us`, `resident_fold_us`,
+GPU name and row count. Timing events bracket each tree/fold call on its
+compute stream. Upload, transcript, terminal checks, openings, readback and
+verification are outside those two intervals. Retain the independent verify
+result. Repeat the same fixtures on a routed board and report cold times and
+warm median/p95 for each scope. For a full-prover claim also measure verified
+job wall time, peak power and cost per proof on both hosts.
+
+With the current serial handoff, case 5 uses 1,310,418 simulated fold-plus-tree
+cycles. For a measured CUDA tree-plus-fold time of T microseconds, the FPGA
+requires more than 1,310,418/T MHz at the same cycle counts before extra
+transfer and host costs. At a hypothetical 250 MHz that is 5.24 ms. The case
+also moved 38,251,520 fold-port bytes, 279,692 hash-input beats of 64 bytes and
+279,627 hash-output beats of 32 bytes. Measure board DMA and overlap directly.
+No routed clock or physical timing has been established.
 
 **Hardware experiment.** Map `fold_stream` plus `fold_pair.sv` and
 `merkle_tile.sv` plus `blake_stream.sv` into a board shell. Measure DMA and dispatch first, then
@@ -190,12 +219,18 @@ separate qualification.
 
 Independent UltraScale+ technology maps (Yosys/Slang, no placement or shell):
 
-| Top | Estimated logic cells | Flip-flops | DSP48E2 | Distributed RAM primitives |
+| Top | Estimated logic cells | Flip-flops | DSP48E2 | Tile RAM primitives |
 |---|---:|---:|---:|---|
 | Fold tile W=4 | 2,589 | 666 | 52 | 18 RAM32M16 + 36 RAM64M8 |
 | Fold tile W=8 | 7,544 | 1,285 | 140 | 36 RAM32M16 + 72 RAM64M8 |
-| BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
-| Four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
+| Prior iterative BLAKE2s lane | 5,068 | 1,287 | 0 | 0 |
+| Prior four-lane Merkle tile | 21,541 | 7,789 | 0 | 74 RAM64M8 |
+| Pipelined Merkle tile | 14,974 | 16,290 | 0 | 8 RAMB36E2 |
+
+The pipeline trades flip-flops and eight block RAMs for throughput and a
+larger tile. Its delayed message/seed paths also map to 1,504 SRL16E and 256
+SRLC32E shift registers. Estimated logic cells alone do not determine the
+number of tiles that fit or the routed clock.
 
 The twiddle buffer writes one aligned packed beat per address. Before packing,
 the same controller inferred 7,453 and 11,550 estimated logic cells for W=4

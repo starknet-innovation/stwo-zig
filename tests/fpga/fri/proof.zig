@@ -29,15 +29,17 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     var config = try F.FriConfig.init(0, case.blowup_log, case.queries);
     config.fold_step = fold_step;
     const width = @typeInfo(@TypeOf(S.zero().toM31Array())).array.len;
-    var values: [1 << column_log]S = undefined;
+    const values = try a.alloc(S, 1 << column_log);
+    defer a.free(values);
     var prng = std.Random.DefaultPrng.init(if (case.fixture_id) |id| 0xf11d001 + id else 520);
     for (0..width) |k| {
-        var coefficients: [1 << case.degree_log]M = undefined;
-        for (&coefficients) |*v| v.* = M.fromU64(prng.random().int(u32));
-        const poly = try engine.poly.circle.CircleCoefficients.initBorrowed(&coefficients);
+        const coefficients = try a.alloc(M, 1 << case.degree_log);
+        defer a.free(coefficients);
+        for (coefficients) |*v| v.* = M.fromU64(prng.random().int(u32));
+        const poly = try engine.poly.circle.CircleCoefficients.initBorrowed(coefficients);
         const eval = try poly.evaluate(a, domain);
         defer a.free(eval.values);
-        for (&values, eval.values) |*v, coordinate| {
+        for (values, eval.values) |*v, coordinate| {
             var coords = if (k == 0) S.zero().toM31Array() else v.toM31Array();
             coords[k] = coordinate;
             v.* = S.fromM31Array(coords);
@@ -47,13 +49,13 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
     var initial = Channel.init();
     if (case.fixture_id) |id| initial.mixU32s(&.{ 0x52564652, 1, id });
     var host_channel = initial;
-    var host = try E.FriProver(Host, H, Mix).commit(a, &host_channel, config, domain, try Column.fromSecureSlice(a, &values));
+    var host = try E.FriProver(Host, H, Mix).commit(a, &host_channel, config, domain, try Column.fromSecureSlice(a, values));
     var reference = try host.decommit(a, &host_channel);
     defer reference.deinit(a);
     Fpga.counters = .{};
     merkle.stats = .{};
     var device_channel = initial;
-    var device = try E.FriProver(Fpga, H, Mix).commit(a, &device_channel, config, domain, try Column.fromSecureSlice(a, &values));
+    var device = try E.FriProver(Fpga, H, Mix).commit(a, &device_channel, config, domain, try Column.fromSecureSlice(a, values));
     var output = try device.decommit(a, &device_channel);
     defer output.deinit(a);
     try std.testing.expectEqual(values.len - (@as(usize, 1) << case.blowup_log), Fpga.counters.pairs);
@@ -75,7 +77,7 @@ fn roundTrip(comptime S: type, fold_step: u32, comptime case: Case) !void {
         } else try verifier.decommit(a, answers);
     }
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests });
     std.debug.print("FPGA-SIM rows={d} width={d} fold_step={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ values.len, width, fold_step, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * width * 4, Fpga.counters.cycles });
 }
 
@@ -97,7 +99,7 @@ test "Cairo register trace uses the RTL backend through the PCS" {
     try cairo.verifyCairoTrace(std.heap.page_allocator, config, output.statement, output.proof);
     try std.testing.expect(Fpga.counters.pairs > 0);
     try std.testing.expect(merkle.stats.parents > 0 and merkle.stats.leaves > 0);
-    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents });
+    std.debug.print("hash leaves={d} parents={d} hash_cycles={d} delegated_trees={d} tiles={d} external_blocks={d} resident_parents={d} reused={d}\n", .{ merkle.stats.leaves, merkle.stats.parents, merkle.stats.cycles, merkle.stats.host_trees, merkle.stats.tiles, merkle.stats.input_blocks, merkle.stats.resident_parents, merkle.stats.reused_digests });
     std.debug.print("FPGA-SIM Cairo trace={s} log_rows={d} rtl_pairs={d} stream_bytes={d} cycles={d} verified\n", .{ path, output.statement.log_size, Fpga.counters.pairs, (2 * Fpga.counters.in_beats + Fpga.counters.out_beats) * 16, Fpga.counters.cycles });
 }
 
@@ -146,14 +148,14 @@ test "Merkle tile rejects malformed commands, flushes a stalled digest and resta
 
 test "Merkle tile traffic and full tree match the CPU at tile and spill boundaries" {
     const Hasher = core.vcs_lifted.blake2_merkle.Blake2sPlainMerkleHasher;
-    var storage: [512]M = undefined;
+    var storage: [4096]M = undefined;
     for (&storage, 0..) |*word, i| word.* = M.fromU64(i * i + 7);
     for ([_]usize{ 1, 3, 127, 129 }) |rows| {
         const columns = [_][]const M{storage[0..rows]};
         try std.testing.expectError(error.InvalidColumnSize, engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns));
         try std.testing.expectError(error.InvalidColumnSize, merkle.commit(Hasher, a, &columns));
     }
-    for ([_]usize{ 2, 4, 64, 128, 256, 512 }) |rows| {
+    for ([_]usize{ 2, 4, 64, 128, 256, 512, 1024, 2048, 4096 }) |rows| {
         const columns = [_][]const M{storage[0..rows]};
         merkle.stats = .{};
         var expected = try engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns);
@@ -161,13 +163,12 @@ test "Merkle tile traffic and full tree match the CPU at tile and spill boundari
         var actual = try merkle.commit(Hasher, a, &columns);
         defer actual.deinit(a);
         try std.testing.expectEqualDeep(expected.layers, actual.layers);
-        const crossing_parents = if (rows > 128) rows / 256 else 0;
+        const crossing_parents = if (rows > 1024) rows / 2048 else 0;
         try std.testing.expectEqual(rows - 1 - crossing_parents, merkle.stats.resident_parents);
         try std.testing.expectEqual(rows + crossing_parents, merkle.stats.input_blocks);
         try std.testing.expectEqual(rows - 1, merkle.stats.parents);
-        // A full tile must sustain at least one retired digest per four cycles
-        // including command, drain and the harness's deterministic backpressure.
-        if (rows == 128) try std.testing.expect(merkle.stats.cycles <= 4 * (2 * rows - 1));
+        // Include command, level drains and deterministic port backpressure.
+        if (rows == 1024) try std.testing.expect(merkle.stats.cycles * 2 <= 3 * (2 * rows - 1));
     }
 }
 
@@ -175,4 +176,29 @@ test "RV64 native FRI oracle case 1 proves with the FPGA backend" {
     // Match rv64_fri_fixture_main.zig's case 1, including coefficient PRNG,
     // channel domain tag, expansion factor and verifier query count.
     try roundTrip(core.fields.om31.OM31, 4, .{ .degree_log = 12, .blowup_log = 2, .queries = 256, .fixture_id = 1 });
+}
+
+test "RV64 native FRI oracle case 5 proves with the FPGA backend" {
+    try roundTrip(core.fields.om31.OM31, 4, .{ .degree_log = 17, .blowup_log = 2, .queries = 256, .fixture_id = 5 });
+}
+
+test "uniform compression preserves all openings and detects a last-word difference" {
+    const blake = core.vcs_lifted.blake2_merkle;
+    var tail = [_]M{M.one()} ** 256;
+    const zeros = [_]M{M.zero()} ** 256;
+    var columns: [17][]const M = @splat(&zeros);
+    columns[16] = &tail;
+    inline for (.{ blake.Blake2sPlainMerkleHasher, blake.Blake2sPrefixedMerkleHasher }) |Hasher| {
+        for ([_]bool{ true, false }) |uniform| {
+            tail[255] = if (uniform) M.one() else M.zero();
+            merkle.stats = .{};
+            var tree = try merkle.commit(Hasher, a, &columns);
+            defer tree.deinit(a);
+            var expected = try engine.pcs.HostMerkleBackend.commitMerkle(Hasher, a, &columns);
+            defer expected.deinit(a);
+            try std.testing.expectEqualDeep(expected.layers, tree.layers);
+            try std.testing.expectEqual(@as(u64, if (uniform) 502 else 0), merkle.stats.reused_digests);
+            try std.testing.expectEqual(@as(u64, if (uniform) 9 else 511), merkle.stats.leaves + merkle.stats.parents);
+        }
+    }
 }

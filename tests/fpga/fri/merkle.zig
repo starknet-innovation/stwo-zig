@@ -5,15 +5,16 @@ const core = @import("stwo_core");
 const Host = @import("stwo_prover_engine").pcs.HostMerkleBackend;
 const blake = core.vcs_lifted.blake2_merkle;
 const M = core.fields.m31.M31;
+const tile_limit = 1024;
 const Receipt = extern struct { cycles: u64, input_blocks: u64, outputs: u64 };
 extern fn stwo_sim_subtree([*]const u8, usize, usize, *const [8]u32, *const [8]u32, u32, [*]u8, *Receipt) c_int;
-pub const Stats = struct { leaves: u64 = 0, parents: u64 = 0, cycles: u64 = 0, host_trees: u64 = 0, tiles: u64 = 0, input_blocks: u64 = 0, resident_parents: u64 = 0 };
+pub const Stats = struct { leaves: u64 = 0, parents: u64 = 0, cycles: u64 = 0, host_trees: u64 = 0, tiles: u64 = 0, input_blocks: u64 = 0, resident_parents: u64 = 0, reused_digests: u64 = 0 };
 pub threadlocal var stats: Stats = .{};
 
 // Scatter one complete authenticated tile into the normal tree's opening storage.
 fn subtree(input: []const u8, words: usize, count: usize, seed: [8]u32, parent_seed: [8]u32, prefix: u32, layers: [][][32]u8, start: usize) !void {
     std.debug.assert(input.len == words * 4 * count);
-    var outputs: [255][32]u8 = undefined;
+    var outputs: [2 * tile_limit - 1][32]u8 = undefined;
     var receipt: Receipt = undefined;
     if (stwo_sim_subtree(input.ptr, words, count, &seed, &parent_seed, prefix, @ptrCast(&outputs), &receipt) != 0 or
         receipt.outputs != 2 * count - 1 or receipt.input_blocks != count * ((words + 15) / 16))
@@ -54,14 +55,38 @@ pub fn commit(comptime H: type, a: std.mem.Allocator, columns: []const []const M
     const layers = try T.allocateLayers(a, @intCast(std.math.log2_int(usize, rows)));
     errdefer T.freeLayers(a, layers);
     var level = layers.len - 1;
+    // Exact field equality across every column is the witness that all leaf
+    // preimages coincide. One differing word takes the ordinary tiled path.
+    const uniform = uniform: {
+        for (columns) |col| for (col[1..]) |word| {
+            if (word.v != col[0].v) break :uniform false;
+        };
+        break :uniform true;
+    };
+    if (uniform) {
+        var buf: [128]u8 = undefined;
+        for (columns, 0..) |col, i| std.mem.writeInt(u32, buf[4 * i ..][0..4], col[0].v, .little);
+        try subtree(buf[0 .. 4 * columns.len], columns.len, 1, leaf_seed, parent_seed, prefix, layers, 0);
+        stats.leaves += 1;
+        while (true) {
+            @memset(layers[level][1..], layers[level][0]);
+            stats.reused_digests += layers[level].len - 1;
+            if (level == 0) break;
+            const children = std.mem.sliceAsBytes(layers[level][0..2]);
+            try subtree(children, 16, 1, parent_seed, parent_seed, prefix, layers[0..level], 0);
+            stats.parents += 1;
+            level -= 1;
+        }
+        return T.fromLayers(a, layers);
+    }
     while (true) {
         const leaf_phase = level == layers.len - 1;
         const width = layers[level].len;
-        const tile: usize = @min(128, width);
+        const tile: usize = @min(tile_limit, width);
         var start: usize = 0;
         while (start < width) : (start += tile) {
             if (leaf_phase) {
-                var buf: [128 * 32 * 4]u8 = undefined;
+                var buf: [tile_limit * 32 * 4]u8 = undefined;
                 for (0..tile) |i| for (columns, 0..) |col, j| {
                     const pos = 4 * (i * columns.len + j);
                     std.mem.writeInt(u32, buf[pos..][0..4], col[start + i].v, .little);

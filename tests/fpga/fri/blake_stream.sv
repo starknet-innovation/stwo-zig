@@ -1,8 +1,7 @@
-// BLAKE2s-256 compression. A request streams little-endian 64-byte blocks
-// plus the cumulative byte count. The first block uses the supplied domain
-// seed. Subsequent blocks use local chaining state; only final digests retire.
+// Twenty globally stalled half-round stages. A block carries its own chaining
+// value and length; message permutations become static wiring in each stage.
 module blake_stream(
-    input logic clk, reset, in_valid, first_block, final_block, out_ready,
+    input logic clk, reset, in_valid, final_block, out_ready,
     input logic [511:0] data,
     input logic [255:0] seed,
     input logic [63:0] byte_count,
@@ -30,43 +29,38 @@ module blake_stream(
         a = a+b+y; d = rotr(d^a,8);  c = c+d; b = rotr(b^c,7);
         return {a,b,c,d};
     endfunction
-    logic [3:0] round_id;
-    logic busy, last;
-    logic [15:0][31:0] message, v, mid, next_v;
-    logic [7:0][31:0] chain;
-    assign digest = chain;
-    assign in_ready = !reset && !busy && (!out_valid || out_ready);
-    for (genvar i=0; i<4; i++) begin
-        assign {mid[i], mid[i+4], mid[i+8], mid[i+12]} =
-            mix(v[i],v[i+4],v[i+8],v[i+12],message[SIGMA[round_id][2*i]],message[SIGMA[round_id][2*i+1]]);
-        localparam B=4+(i+1)%4, C=8+(i+2)%4, D=12+(i+3)%4;
-        assign {next_v[i],next_v[B],next_v[C],next_v[D]} =
-            mix(mid[i],mid[B],mid[C],mid[D],message[SIGMA[round_id][8+2*i]],message[SIGMA[round_id][9+2*i]]);
-    end
+    localparam DEPTH = 20;
+    logic [DEPTH-1:0] valid;
+    wire advance = !valid[DEPTH-1] || out_ready;
+    assign in_ready = !reset && advance;
+    assign out_valid = !reset && valid[DEPTH-1];
     always_ff @(posedge clk) begin
-        if (reset) begin
-            busy <= 0; out_valid <= 0; round_id <= 0;
-        end else begin
-            if (out_ready) out_valid <= 0;
-            if (in_ready && in_valid) begin
-                v[7:0] <= first_block ? seed : chain;
-                if (first_block) chain <= seed;
-                for (int i=0; i<8; i++) begin
-                    case (i)
-                        4: v[8+i] <= IV[i] ^ byte_count[31:0];
-                        5: v[8+i] <= IV[i] ^ byte_count[63:32];
-                        6: v[8+i] <= IV[i] ^ {32{final_block}};
-                        default: v[8+i] <= IV[i];
-                    endcase
-                end
-                message <= data; busy <= 1; last <= final_block; round_id <= 0;
-            end else if (busy) begin
-                v <= next_v;
-                if (round_id == 9) begin
-                    for (int i=0; i<8; i++) chain[i] <= chain[i] ^ next_v[i] ^ next_v[8+i];
-                    busy <= 0; out_valid <= last;
-                end else round_id <= round_id + 1;
-            end
+        if (reset) valid <= '0;
+        else if (advance) valid <= {valid[DEPTH-2:0], in_valid};
+    end
+
+    logic [15:0][31:0] state_at[DEPTH+1], message_at[DEPTH+1];
+    logic [255:0] seed_at[DEPTH+1];
+    assign state_at[0][7:0] = seed;
+    for (genvar i=0; i<8; i++) begin
+        assign state_at[0][8+i] = IV[i] ^ (i==4 ? byte_count[31:0] :
+            i==5 ? byte_count[63:32] : i==6 ? {32{final_block}} : 32'd0);
+    end
+    assign message_at[0] = data;
+    assign seed_at[0] = seed;
+    for (genvar s=0; s<DEPTH; s++) begin : stage
+        wire [15:0][31:0] mixed;
+        for (genvar i=0; i<4; i++) begin
+            localparam D = s%2, B = 4+(i+D)%4, C = 8+(i+2*D)%4, E = 12+(i+3*D)%4;
+            assign {mixed[i],mixed[B],mixed[C],mixed[E]} =
+                mix(state_at[s][i],state_at[s][B],state_at[s][C],state_at[s][E],
+                    message_at[s][SIGMA[s/2][8*D+2*i]],message_at[s][SIGMA[s/2][8*D+2*i+1]]);
+        end
+        always_ff @(posedge clk) if (advance) begin
+            state_at[s+1] <= mixed;
+            message_at[s+1] <= message_at[s];
+            seed_at[s+1] <= seed_at[s];
         end
     end
+    assign digest = seed_at[DEPTH] ^ state_at[DEPTH][7:0] ^ state_at[DEPTH][15:8];
 endmodule

@@ -10,7 +10,7 @@ struct Receipt { uint64_t cycles, input_blocks, outputs; };
 extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t count,
                                 const uint32_t *seed, const uint32_t *parent_seed,
                                 uint32_t prefix, uint8_t *out, Receipt *stats) {
-    if (!words || words > 32 || count > 128 || !std::has_single_bit(count) ||
+    if (!words || words > 32 || count > 1024 || !std::has_single_bit(count) ||
         (prefix && prefix != 64)) return 1;
     VerilatedContext ctx;
     ctx.threads(1);
@@ -33,8 +33,8 @@ extern "C" int stwo_sim_subtree(const uint8_t *messages, size_t words, size_t co
         m.in_valid=presenting;
         m.out_ready=receipt.cycles%7!=1;
         if (presenting) {
-            size_t row=receipt.input_blocks/blocks_per_row;
-            size_t offset=16*(receipt.input_blocks%blocks_per_row);
+            size_t row=receipt.input_blocks%count;
+            size_t offset=16*(receipt.input_blocks/count);
             const uint8_t *p=messages+4*(row*words+offset);
             for (size_t j=0; j<16; ++j) {
                 uint32_t word=0;
@@ -90,6 +90,32 @@ extern "C" int stwo_sim_subtree_reset() {
         if (!m.fault || m.in_ready || m.out_valid || m.idle) return 2;
     }
     if (!reset()) return 3;
+    start(1,11);
+    if (!m.fault || !reset()) return 9;
+
+    // No bubbles allowed on either port in the full, unstalled leaf pipeline.
+    // Drop reset into the next level while parent compressions are in flight.
+    start(1,7);
+    m.out_ready=1;
+    unsigned sent=0, leaves=0;
+    for (unsigned cycle=0; cycle<160 && leaves<128; ++cycle) {
+        m.in_valid=sent<128;
+        m.data[0]=sent;
+        m.eval();
+        if (m.in_valid && !m.in_ready) return 10;
+        if (leaves && !m.out_valid) return 11;
+        if (m.out_valid) {
+            if (m.out_last || leaves>=sent) return 12;
+            ++leaves;
+        }
+        if (m.in_valid) ++sent;
+        tick();
+    }
+    if (sent!=128 || leaves!=128) return 13;
+    m.in_valid=0;
+    for (unsigned i=0; i<8; ++i) tick();
+    if (!reset()) return 14;
+    std::fill_n(&m.data[0],16,0);
     std::array<uint32_t,8> expected{};
     // Abort a two-leaf tile with output stalled, then retire two singleton
     // commands back-to-back; each must reproduce the aborted first leaf.

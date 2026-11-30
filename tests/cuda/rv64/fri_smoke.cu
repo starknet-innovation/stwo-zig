@@ -20,6 +20,7 @@ static void write_words(std::ofstream &f, const std::vector<uint32_t> &words) {
 }
 struct LayerStorage {
   StwoRv64Plane column{}, tree{}, alpha{}, values{}, paths{};
+  cudaEvent_t tree_begin{}, tree_end{}, fold_begin{}, fold_end{};
   uint32_t count = 0, steps = 0, leaf = 0, shift = 0, height = 0;
   uint64_t tree_words = 0, value_words = 0, path_words = 0;
 };
@@ -54,6 +55,12 @@ static void exercise(const std::string &directory, const std::string &outputs,
   for (uint32_t i = 0; i < layers; ++i) {
     const auto *d = description.data() + i * 8;
     auto &s = storage[i];
+    if (!fault) {
+      s.tree_begin = o.event();
+      s.tree_end = o.event();
+      s.fold_begin = o.event();
+      s.fold_end = o.event();
+    }
     s.count = d[0];
     s.steps = d[1];
     s.leaf = d[2];
@@ -93,8 +100,10 @@ static void exercise(const std::string &directory, const std::string &outputs,
     if (!stwo_rv64_fri_tree_on(o.ctx, 1, s.column, s.count, s.leaf,
                                s.tree.words + 1, s.tree_words))
       throw std::runtime_error("FRI misaligned hash tree accepted");
+    if (!fault) CHECK(cudaEventRecord(s.tree_begin, stream));
     CHECK(stwo_rv64_fri_tree_on(o.ctx, 1, s.column, s.count, s.leaf,
                                 s.tree.words, s.tree_words));
+    if (!fault) CHECK(cudaEventRecord(s.tree_end, stream));
     const uint32_t *root = s.tree.words + s.tree_words - 8;
     CHECK(stwo_rv64_channel_mix_on(o.ctx, 1, state.words, step, 17 + step,
                                    18 + step, root, 8, 0, boundary.words));
@@ -114,7 +123,9 @@ static void exercise(const std::string &directory, const std::string &outputs,
     fold.count = s.count;
     fold.steps = s.steps;
     fold.first_is_circle = i == 0;
+    if (!fault) CHECK(cudaEventRecord(s.fold_begin, stream));
     CHECK(stwo_rv64_fri_fold_on(o.ctx, 1, &fold));
+    if (!fault) CHECK(cudaEventRecord(s.fold_end, stream));
   }
   if (fault == 1)
     fri_tamper<<<1, 1, 0, stream>>>(last.words, 42);
@@ -214,6 +225,23 @@ static void exercise(const std::string &directory, const std::string &outputs,
   } else if (!verdict)
     throw std::runtime_error("FRI mutant accepted");
   CHECK(stwo_exec_context_dependency_release(o.ctx, &ready));
+  if (!fault) {
+    // Readbacks above already synchronized the work. Keep per-layer timing
+    // outside the dispatch loop so measurement introduces no host barriers.
+    double tree_us = 0, fold_us = 0;
+    for (const auto &layer : storage) {
+      float ms;
+      CHECK(cudaEventElapsedTime(&ms, layer.tree_begin, layer.tree_end));
+      tree_us += 1000.0 * ms;
+      CHECK(cudaEventElapsedTime(&ms, layer.fold_begin, layer.fold_end));
+      fold_us += 1000.0 * ms;
+    }
+    cudaDeviceProp device{};
+    CHECK(cudaGetDeviceProperties(&device, 0));
+    std::printf("{\"case\":%u,\"rows\":%u,\"gpu\":\"%s\","
+                "\"resident_tree_us\":%.3f,\"resident_fold_us\":%.3f}\n",
+                id, rows, device.name, tree_us, fold_us);
+  }
   o.close();
   std::printf("{\"case\":%u,\"layers\":%u,\"queries\":%u,\"fault\":%u,"
               "\"status\":%u,\"result\":\"PASS\"}\n",
