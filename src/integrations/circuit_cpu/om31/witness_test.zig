@@ -49,7 +49,10 @@ test "om31 outer lookup denominator uses upper challenge coordinates" {
 test "om31 outer witness instantiates full source path and rejects malformed MAIN" {
     var base = circuit.witness.trace.BaseTrace{ .allocator = std.testing.allocator, .columns = &.{}, .log_sizes = circuit.common.component_list.PerComponent(u32).fromArray(@splat(5)), .output_values = &.{} };
     defer base.deinit();
+    // Only the ordinary profile is defined: the empty MAIN trace must be
+    // rejected before any preprocessed column is read.
     var pp: circuit.common.preprocessed.PreprocessedCircuit = undefined;
+    pp.mixed_arithmetic = false;
     try std.testing.expectError(error.InvalidTraceShape, W.writeReleasing(std.testing.allocator, &base, &pp, O.one(), O.basis()));
 }
 
