@@ -3807,7 +3807,7 @@
     },
     {
       "path": "vectors/riscv_csp/recursion-shape-audit-v2.json",
-      "sha256": "7fbaf9482bec0e62663a51b9fde60cb6b17fe3f0db0f5355de6dd689062dcb9c",
+      "sha256": "7d72b86bf9cc93bd73ff21369d74fe218c5f3352e66e613ccd8634702a8cb677",
       "bytes": 24234,
       "group": "vectors/riscv_csp"
     },
