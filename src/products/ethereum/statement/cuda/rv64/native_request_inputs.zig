@@ -542,7 +542,7 @@ pub const Binding = struct {
         // Early truth (STWO_RV64_ADMISSION_PREGPU): join the block's truth
         // keys, seals and classes started at inventory time.
         const early_truth: ?*EarlyTruth = if (self.early_truth) |e| (if (e.block == wb.block) e else null) else null;
-        var early: EarlyTruth = undefined;
+        var early_state: EarlyTruth = undefined;
         if (early_truth) |e| {
             self.early_truth = null;
             e.thread.join();
@@ -550,11 +550,11 @@ pub const Binding = struct {
                 self.discardEarlyTruthJoined(e);
                 return err;
             };
-            early = e.*;
+            early_state = e.*;
             self.a.destroy(e);
         }
-        errdefer if (early_truth != null) early.added.deinit(self.a);
-        const b = if (early_truth != null) early.b else blk: {
+        errdefer if (early_truth != null) early_state.added.deinit(self.a);
+        const b = if (early_truth != null) early_state.b else blk: {
             const fresh = try self.a.create(Block);
             fresh.* = .{ .a = self.a, .arena = std.heap.ArenaAllocator.init(self.a) };
             break :blk fresh;
@@ -569,23 +569,23 @@ pub const Binding = struct {
         };
         if (early_truth != null) {
             // The early classes now roll back with this block.
-            try added.appendSlice(a, early.added.items);
-            early.added.clearAndFree(self.a);
+            try added.appendSlice(a, early_state.added.items);
+            early_state.added.clearAndFree(self.a);
         }
-        const decls = if (early_truth != null) early.decls else try truthDecls(a, inv, config.*, self.options);
+        const decls = if (early_truth != null) early_state.decls else try truthDecls(a, inv, config.*, self.options);
         const keys_start = phase_timer.read();
         if (early_truth == null) b.keys = try self.truthKeys(inv, decls);
-        keys_ns = if (early_truth != null) early.keys_ns else phase_timer.read() -| keys_start;
+        keys_ns = if (early_truth != null) early_state.keys_ns else phase_timer.read() -| keys_start;
         const cpus = try a.alloc(*const NCB.Setup, inv.count());
         for (cpus, 0..) |*setup, i| setup.* = inv.setup(i);
         const expected = try ProductCPU.rv64_ethereum_receiver.expectedFromRequests(inv.image, program.identity, inv.requests, config.max_steps, config.batch_steps, true);
         b.grouped = self.options.grouped_recursion and try groupedTail(b.keys.?.truths, cpus.len);
-        const truth_seals: []FixedSeal = if (early_truth != null) early.seals else if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
+        const truth_seals: []FixedSeal = if (early_truth != null) early_state.seals else if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
         const seal_start = phase_timer.read();
         if (inv.fixed_device) |device| {
             const keys = try a.alloc(FixedAuthority.ProducerKey, cpus.len);
             for (keys, inv.segs) |*key, seg| key.* = seg.device_key orelse return error.GpuNativeFixedNotWarmed;
-            const truth_keys = if (early_truth != null) early.truth_keys else try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
+            const truth_keys = if (early_truth != null) early_state.truth_keys else try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
             if (early_truth == null) try sealTruths(self.a, device, inv.config, b.keys.?.truths, truth_seals, truth_keys);
             b.producer_fixed = try ProducerFixed.initWithDeviceTruths(self.a, keys, truth_keys, inv.config);
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .producer = &b.producer_fixed.? });
@@ -595,7 +595,7 @@ pub const Binding = struct {
             b.fixed = try FixedSet.initWithPreparedCpus(self.a, &inv.fixed_cache, cpus, fixed_cpus, b.keys.?.truths, inv.config);
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .receiver = &b.fixed.? });
         }
-        seal_ns = if (early_truth != null) early.seal_ns else phase_timer.read() -| seal_start;
+        seal_ns = if (early_truth != null) early_state.seal_ns else phase_timer.read() -| seal_start;
         b.native_inputs = try a.alloc(S2.RequestInputs, inv.count());
         const rec = for (self.native.blocks.items) |r| {
             if (r.block == wb.block) break r;
@@ -616,7 +616,7 @@ pub const Binding = struct {
             const sealed = if (b.producer_fixed != null) truth_seals[i] else null;
             const worker = b.inventory.?.workers[ordinal];
             if (!std.mem.eql(u8, &worker.fixed, &header.fixed_root)) return error.GpuNativeFixedNotWarmed;
-            if (early_truth != null) if (!std.mem.eql(u8, &early.truth_keys[i].candidate.header.fixed_root, &header.fixed_root)) return error.GpuNativeFixedNotWarmed;
+            if (early_truth != null) if (!std.mem.eql(u8, &early_state.truth_keys[i].candidate.header.fixed_root, &header.fixed_root)) return error.GpuNativeFixedNotWarmed;
             const key = try self.truthClass(inv, truth, header.fixed_root, sealed, authority, factory, &added);
             out.* = .{ .class = key, .calls = truth.count(), .first_id = truth.first(), .compact = &.{}, .seed = Seed.seedOf(header.begin(inv.config, worker)) };
             const class = factory.classes.get(key).?.class;
@@ -624,8 +624,8 @@ pub const Binding = struct {
         }
         truth_class_ns = phase_timer.read() -| truth_class_start;
         if (early_truth != null) {
-            std.debug.print("GPU_PREGPU_TRUTH_EARLY block={d} keys_ns={d} seal_ns={d} class_ns={d} early_wall_ns={d} late_class_ns={d}\n", .{ wb.block, early.keys_ns, early.seal_ns, early.class_ns, early.wall_ns, truth_class_ns });
-            truth_class_ns += early.class_ns;
+            std.debug.print("GPU_PREGPU_TRUTH_EARLY block={d} keys_ns={d} seal_ns={d} class_ns={d} early_wall_ns={d} late_class_ns={d}\n", .{ wb.block, early_state.keys_ns, early_state.seal_ns, early_state.class_ns, early_state.wall_ns, truth_class_ns });
+            truth_class_ns += early_state.class_ns;
         }
         const recipes: ?RC.RecipeInputs = if (inv.fixed_device) |device| .{
             .inventory = &b.inventory.?,
