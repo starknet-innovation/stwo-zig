@@ -40,6 +40,7 @@ const RC = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.recursion_
 const Sources = @import("stwo_riscv_cuda_integration").rv64.execution.source.gkr_sources;
 const CaptureBinding = @import("../native_capture_bind.zig");
 const RequestInputs = @import("../native_request_inputs.zig");
+const Budget = @import("../recursion_preparation_budget.zig");
 const Guest = @import("stwo_riscv_cuda_integration").rv64.execution.runtime.guest_execution;
 const GuestFraming = @import("../guest_framing.zig");
 const Pack = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.native_pack_capture;
@@ -1073,6 +1074,7 @@ const Installer = struct {
             epoch.inputs.setup_pool = self.source.setup_pool;
         }
         errdefer epoch.inputs.deinit();
+        if (device_execution and Budget.pregpu("TRUTH_EARLY")) epoch.builder.inventory_hook = epoch.inputs.inventoryHook();
         if (device_execution) config.resource_peak = .{ .ctx = &epoch.inputs, .words = RequestInputs.Binding.resourcePeak };
         binding.fallback.ctx = &epoch.inputs;
         binding.fallback.recursion_shape = RequestInputs.Binding.shape;

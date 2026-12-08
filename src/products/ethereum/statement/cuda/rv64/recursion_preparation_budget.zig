@@ -82,6 +82,15 @@ pub fn fast(comptime item: []const u8) bool {
     return !std.mem.eql(u8, v, "0");
 }
 
+/// STWO_RV64_ADMISSION_PREGPU=1 enables every pre-GPU admission item
+/// (TRUTH_EARLY, NATIVE_CACHE, TRUTH_CACHE, LANES, DISCOVERY); each item can
+/// be turned off alone with STWO_RV64_ADMISSION_PREGPU_<ITEM>=0.
+pub fn pregpu(comptime item: []const u8) bool {
+    if (!envFlag("STWO_RV64_ADMISSION_PREGPU")) return false;
+    const v = std.posix.getenv("STWO_RV64_ADMISSION_PREGPU_" ++ item) orelse return true;
+    return !std.mem.eql(u8, v, "0");
+}
+
 /// QW1 ceiling on preparation slots (control max_slots = 8).
 pub const fast_max_slots: usize = 12;
 

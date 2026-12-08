@@ -145,6 +145,27 @@ pub const Binding = struct {
     setup_capacity: ?@FieldType(RC.RecipeInputs, "capacity") = null,
     setup_pool: ?*@import("stwo_prover_engine").work_pool.WorkPool = null,
     deferred: ?*Deferred = null,
+    /// STWO_RV64_ADMISSION_PREGPU (truth sub-flag): the truth keys, device
+    /// FIXED seals and truth classes of a block start as soon as its native
+    /// inventory exists, beside the native class builds (`inventoryReady`).
+    /// `prepare` joins it; everything that reads the native FIXED keys
+    /// (producer authority, execution inventory, worker roots) stays there.
+    early_truth: ?*EarlyTruth = null,
+    const EarlyTruth = struct {
+        thread: std.Thread = undefined,
+        block: u64,
+        b: *Block,
+        result: anyerror!void = {},
+        decls: []const CPU.rv64_gkr_bundle_wire.TruthDeclaration = &.{},
+        seals: []FixedSeal = &.{},
+        truth_keys: []FixedAuthority.ProducerTruthKey = &.{},
+        added: std.ArrayListUnmanaged(G.ClassKey) = .empty,
+        keys_ns: u64 = 0,
+        seal_ns: u64 = 0,
+        class_ns: u64 = 0,
+        started: std.time.Instant,
+        wall_ns: u64 = 0,
+    };
     const Deferred = struct {
         thread: std.Thread = undefined,
         joined: bool = false,
@@ -442,6 +463,7 @@ pub const Binding = struct {
         }
     }
     pub fn deinit(self: *Binding) void {
+        if (self.early_truth) |e| self.discardEarlyTruth(e);
         if (self.deferred) |d| {
             if (!d.joined) d.thread.join();
             self.a.destroy(d);
@@ -517,50 +539,54 @@ pub const Binding = struct {
         if (native_keys.len != inv.count()) return error.GpuNativeCaptureSegmentCountChanged;
         const config: *const ProductCPU.rv64_ethereum_request.Config = @ptrCast(@alignCast(wb.capture.config));
         const program: *const CPU.rv64_program.Program = @ptrCast(@alignCast(wb.capture.program));
-        const b = try self.a.create(Block);
-        b.* = .{ .a = self.a, .arena = std.heap.ArenaAllocator.init(self.a) };
+        // Early truth (STWO_RV64_ADMISSION_PREGPU): join the block's truth
+        // keys, seals and classes started at inventory time.
+        const early_truth: ?*EarlyTruth = if (self.early_truth) |e| (if (e.block == wb.block) e else null) else null;
+        var early: EarlyTruth = undefined;
+        if (early_truth) |e| {
+            self.early_truth = null;
+            e.thread.join();
+            e.result catch |err| {
+                self.discardEarlyTruthJoined(e);
+                return err;
+            };
+            early = e.*;
+            self.a.destroy(e);
+        }
+        errdefer if (early_truth != null) early.added.deinit(self.a);
+        const b = if (early_truth != null) early.b else blk: {
+            const fresh = try self.a.create(Block);
+            fresh.* = .{ .a = self.a, .arena = std.heap.ArenaAllocator.init(self.a) };
+            break :blk fresh;
+        };
         errdefer b.deinit();
         const a = b.arena.allocator();
-        const strict = (try CPU.rv64_native_policy.current()).strictRoster();
-        const canonical = false;
-        var calls: [CPU.rv64_services_types.FAMILIES]u32 = @splat(0);
-        for (inv.requests) |request| {
-            for (&calls, request.calls) |*total, count| total.* = try std.math.add(u32, total.*, count);
-            calls[0] = try std.math.add(u32, calls[0], request.sponge.perms);
+        const factory = if (self.binding.truth) |*f| f else return error.GpuNativeTruthFactoryMissing;
+        var added: std.ArrayListUnmanaged(G.ClassKey) = .empty;
+        errdefer for (added.items) |key| if (factory.classes.fetchRemove(key)) |entry| {
+            entry.value.class.deinit();
+            self.a.destroy(entry.value.class);
+        };
+        if (early_truth != null) {
+            // The early classes now roll back with this block.
+            try added.appendSlice(a, early.added.items);
+            early.added.clearAndFree(self.a);
         }
-        const decls = try Plan.truthsForServiceCounts(a, calls, .{ .v3 = config.execution_profile == .ethereum_services_v3, .uniform_throughput = self.options.uniform, .one_per_family = self.options.one_per_family, .coalesce_families = self.options.coalesce, .split_families = Plan.truthSplitEnabled(), .rung_bound = strict or canonical }, self.options.max_log);
-        if (strict or canonical) {
-            const classes = try a.alloc(Plan.CanonClass, decls.len);
-            try Plan.canonicalTruths(decls, CPU.rv64_native_rungs, classes);
-        }
-        const suite = CPU.rv64_pcs_suite.Suite.experimentalFold4();
+        const decls = if (early_truth != null) early.decls else try truthDecls(a, inv, config.*, self.options);
         const keys_start = phase_timer.read();
-        b.keys = if (inv.fixed_device != null) key: {
-            if (self.truth_setups) |cache| break :key try cache.acquire(self.a, inv.image, decls);
-            break :key try Keys.initProducerTruths(self.a, inv.image, decls, suite, null);
-        } else try Keys.initWithSuiteAndCaches(self.a, inv.image, &.{}, decls, true, suite, .{});
-        keys_ns = phase_timer.read() -| keys_start;
+        if (early_truth == null) b.keys = try self.truthKeys(inv, decls);
+        keys_ns = if (early_truth != null) early.keys_ns else phase_timer.read() -| keys_start;
         const cpus = try a.alloc(*const NCB.Setup, inv.count());
         for (cpus, 0..) |*setup, i| setup.* = inv.setup(i);
         const expected = try ProductCPU.rv64_ethereum_receiver.expectedFromRequests(inv.image, program.identity, inv.requests, config.max_steps, config.batch_steps, true);
         b.grouped = self.options.grouped_recursion and try groupedTail(b.keys.?.truths, cpus.len);
-        const truth_seals: []FixedSeal = if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
+        const truth_seals: []FixedSeal = if (early_truth != null) early.seals else if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
         const seal_start = phase_timer.read();
         if (inv.fixed_device) |device| {
             const keys = try a.alloc(FixedAuthority.ProducerKey, cpus.len);
             for (keys, inv.segs) |*key, seg| key.* = seg.device_key orelse return error.GpuNativeFixedNotWarmed;
-            const truth_keys = try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
-            const descriptor: FixedAuthority.Fixed.CommitmentDescriptor = .{ .log_blowup = inv.config.fri_config.log_blowup_factor };
-            for (b.keys.?.truths, truth_seals, truth_keys) |truth, *seal, *truth_key| {
-                const source_beta = truth.key().suite.config().fri_config.log_blowup_factor;
-                const columns = try truth.fixedColumns(self.a);
-                defer self.a.free(columns);
-                seal.* = try device.sealEvaluations(self.a, columns, descriptor, truth.key().root, source_beta);
-                truth_key.* = .{
-                    .candidate = try FixedAuthority.ProducerKey.fromDeviceRoot(truth.key(), inv.config, seal.root),
-                    .source_root = seal.source_root orelse return error.GpuNativeFixedNotWarmed,
-                };
-            }
+            const truth_keys = if (early_truth != null) early.truth_keys else try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
+            if (early_truth == null) try sealTruths(self.a, device, inv.config, b.keys.?.truths, truth_seals, truth_keys);
             b.producer_fixed = try ProducerFixed.initWithDeviceTruths(self.a, keys, truth_keys, inv.config);
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .producer = &b.producer_fixed.? });
         } else {
@@ -569,7 +595,7 @@ pub const Binding = struct {
             b.fixed = try FixedSet.initWithPreparedCpus(self.a, &inv.fixed_cache, cpus, fixed_cpus, b.keys.?.truths, inv.config);
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .receiver = &b.fixed.? });
         }
-        seal_ns = phase_timer.read() -| seal_start;
+        seal_ns = if (early_truth != null) early.seal_ns else phase_timer.read() -| seal_start;
         b.native_inputs = try a.alloc(S2.RequestInputs, inv.count());
         const rec = for (self.native.blocks.items) |r| {
             if (r.block == wb.block) break r;
@@ -580,13 +606,7 @@ pub const Binding = struct {
             .terminal_tuples = try boundaryTuples(a, request.base.memory.terminal, false),
             .public = rec.public_inputs[i],
         };
-        const factory = if (self.binding.truth) |*f| f else return error.GpuNativeTruthFactoryMissing;
-        var added: std.ArrayListUnmanaged(G.ClassKey) = .empty;
-        try added.ensureTotalCapacity(a, b.keys.?.truths.len);
-        errdefer for (added.items) |key| if (factory.classes.fetchRemove(key)) |entry| {
-            entry.value.class.deinit();
-            self.a.destroy(entry.value.class);
-        };
+        try added.ensureTotalCapacity(a, added.items.len + b.keys.?.truths.len);
         b.truths = try a.alloc(TF.Request, b.keys.?.truths.len);
         const truth_class_start = phase_timer.read();
         for (b.keys.?.truths, b.truths, 0..) |truth, *out, i| {
@@ -596,29 +616,17 @@ pub const Binding = struct {
             const sealed = if (b.producer_fixed != null) truth_seals[i] else null;
             const worker = b.inventory.?.workers[ordinal];
             if (!std.mem.eql(u8, &worker.fixed, &header.fixed_root)) return error.GpuNativeFixedNotWarmed;
-            const key = try K.classKey(truth, inv.config, header.fixed_root);
-            if (!factory.classes.contains(key)) {
-                const columns = if (authority) |binding| binding.lease.key.tree.coefficients orelse return error.DeviceGkrCoefficientsRequired else &.{};
-                const fixed = try a.alloc(K.FixedColumn, columns.len);
-                defer a.free(fixed);
-                for (fixed, columns) |*d, c| {
-                    const words = c.coefficients();
-                    d.* = .{ .log_size = c.logSize(), .words = @as([*]const u32, @ptrCast(words.ptr))[0..words.len] };
-                }
-                const class = try K.build(self.a, .{ .truth = truth, .config = inv.config, .fixed = fixed, .fixed_root = header.fixed_root, .device_fixed = sealed, .psym = self.native.env.psym, .wide_framing = self.native.env.wide });
-                errdefer {
-                    class.deinit();
-                    self.a.destroy(class);
-                }
-                try K.bindLaunches(class, self.a, self.base);
-                try factory.addClass(class, 0);
-                added.appendAssumeCapacity(key);
-            }
+            if (early_truth != null) if (!std.mem.eql(u8, &early.truth_keys[i].candidate.header.fixed_root, &header.fixed_root)) return error.GpuNativeFixedNotWarmed;
+            const key = try self.truthClass(inv, truth, header.fixed_root, sealed, authority, factory, &added);
             out.* = .{ .class = key, .calls = truth.count(), .first_id = truth.first(), .compact = &.{}, .seed = Seed.seedOf(header.begin(inv.config, worker)) };
             const class = factory.classes.get(key).?.class;
             std.debug.print("GPU_M8_GN_TRUTH class={s} family={s} log={} calls={} first={} main_words={} inter_words={} comp_words={} compact_per_call={}\n", .{ std.fmt.bytesToHex(key[0..6], .lower), @tagName(truth), class.log, truth.count(), truth.first(), class.mainEvalWords(), class.inter_plan.coefficient_cells, class.composition.coefficientWords(), class.compact_words_per_call });
         }
         truth_class_ns = phase_timer.read() -| truth_class_start;
+        if (early_truth != null) {
+            std.debug.print("GPU_PREGPU_TRUTH_EARLY block={d} keys_ns={d} seal_ns={d} class_ns={d} early_wall_ns={d} late_class_ns={d}\n", .{ wb.block, early.keys_ns, early.seal_ns, early.class_ns, early.wall_ns, truth_class_ns });
+            truth_class_ns += early.class_ns;
+        }
         const recipes: ?RC.RecipeInputs = if (inv.fixed_device) |device| .{
             .inventory = &b.inventory.?,
             .cpus = cpus,
@@ -676,6 +684,147 @@ pub const Binding = struct {
         try self.blocks.put(self.a, wb.block, b);
         std.debug.print("GPU_M8_GN_INPUTS installed block={d} native={d} truths={d}\n", .{ wb.block, inv.count(), b.truths.len });
         return b;
+    }
+
+    fn truthDecls(a: std.mem.Allocator, inv: *const NCB.Inventory, config: ProductCPU.rv64_ethereum_request.Config, options: Options) ![]CPU.rv64_gkr_bundle_wire.TruthDeclaration {
+        const strict = (try CPU.rv64_native_policy.current()).strictRoster();
+        const canonical = false;
+        var calls: [CPU.rv64_services_types.FAMILIES]u32 = @splat(0);
+        for (inv.requests) |request| {
+            for (&calls, request.calls) |*total, count| total.* = try std.math.add(u32, total.*, count);
+            calls[0] = try std.math.add(u32, calls[0], request.sponge.perms);
+        }
+        const decls = try Plan.truthsForServiceCounts(a, calls, .{ .v3 = config.execution_profile == .ethereum_services_v3, .uniform_throughput = options.uniform, .one_per_family = options.one_per_family, .coalesce_families = options.coalesce, .split_families = Plan.truthSplitEnabled(), .rung_bound = strict or canonical }, options.max_log);
+        if (strict or canonical) {
+            const classes = try a.alloc(Plan.CanonClass, decls.len);
+            try Plan.canonicalTruths(decls, CPU.rv64_native_rungs, classes);
+        }
+        return decls;
+    }
+
+    fn truthKeys(self: *Binding, inv: *const NCB.Inventory, decls: []const CPU.rv64_gkr_bundle_wire.TruthDeclaration) !Keys {
+        const suite = CPU.rv64_pcs_suite.Suite.experimentalFold4();
+        if (inv.fixed_device != null) {
+            if (self.truth_setups) |cache| return cache.acquire(self.a, inv.image, decls);
+            return Keys.initProducerTruths(self.a, inv.image, decls, suite, null);
+        }
+        return Keys.initWithSuiteAndCaches(self.a, inv.image, &.{}, decls, true, suite, .{});
+    }
+
+    fn sealTruths(a: std.mem.Allocator, device: anytype, config: anytype, truths: anytype, seals: []FixedSeal, truth_keys: []FixedAuthority.ProducerTruthKey) !void {
+        const descriptor: FixedAuthority.Fixed.CommitmentDescriptor = .{ .log_blowup = config.fri_config.log_blowup_factor };
+        for (truths, seals, truth_keys) |truth, *seal, *truth_key| {
+            const source_beta = truth.key().suite.config().fri_config.log_blowup_factor;
+            const columns = try truth.fixedColumns(a);
+            defer a.free(columns);
+            seal.* = try device.sealEvaluations(a, columns, descriptor, truth.key().root, source_beta);
+            truth_key.* = .{
+                .candidate = try FixedAuthority.ProducerKey.fromDeviceRoot(truth.key(), config, seal.root),
+                .source_root = seal.source_root orelse return error.GpuNativeFixedNotWarmed,
+            };
+        }
+    }
+
+    /// The truth class of `truth` under `fixed_root` (built and added to the
+    /// factory unless already there). `added` must have spare capacity.
+    fn truthClass(self: *Binding, inv: *const NCB.Inventory, truth: anytype, fixed_root: [32]u8, sealed: ?FixedSeal, authority: ?*const FixedAuthority.Binding, factory: *TF.Factory, added: *std.ArrayListUnmanaged(G.ClassKey)) !G.ClassKey {
+        const key = try K.classKey(truth, inv.config, fixed_root);
+        if (factory.classes.contains(key)) return key;
+        const columns = if (authority) |binding| binding.lease.key.tree.coefficients orelse return error.DeviceGkrCoefficientsRequired else &.{};
+        const fixed = try self.a.alloc(K.FixedColumn, columns.len);
+        defer self.a.free(fixed);
+        for (fixed, columns) |*d, c| {
+            const words = c.coefficients();
+            d.* = .{ .log_size = c.logSize(), .words = @as([*]const u32, @ptrCast(words.ptr))[0..words.len] };
+        }
+        const class = try K.build(self.a, .{ .truth = truth, .config = inv.config, .fixed = fixed, .fixed_root = fixed_root, .device_fixed = sealed, .psym = self.native.env.psym, .wide_framing = self.native.env.wide });
+        errdefer {
+            class.deinit();
+            self.a.destroy(class);
+        }
+        try K.bindLaunches(class, self.a, self.base);
+        try factory.addClass(class, 0);
+        added.appendAssumeCapacity(key);
+        return key;
+    }
+
+    /// NCB.Builder.inventory_hook: start the block's early truth phase
+    /// (device FIXED inventories only; at most one block at a time).
+    pub fn inventoryReady(raw: *anyopaque, block: u64, inv: *NCB.Inventory, config: *const ProductCPU.rv64_ethereum_request.Config) void {
+        const self: *Binding = @ptrCast(@alignCast(raw));
+        if (inv.fixed_device == null or self.early_truth != null or self.blocks.contains(block)) return;
+        const b = self.a.create(Block) catch return;
+        b.* = .{ .a = self.a, .arena = std.heap.ArenaAllocator.init(self.a) };
+        const e = self.a.create(EarlyTruth) catch {
+            b.deinit();
+            return;
+        };
+        e.* = .{ .block = block, .b = b, .started = std.time.Instant.now() catch {
+            self.a.destroy(e);
+            b.deinit();
+            return;
+        } };
+        e.thread = std.Thread.spawn(.{ .stack_size = 64 << 20 }, runEarlyTruth, .{ self, e, inv, config.* }) catch {
+            self.a.destroy(e);
+            b.deinit();
+            return;
+        };
+        self.early_truth = e;
+    }
+
+    /// NCB.Builder.inventory_hook cancel: a failed native build joins the
+    /// early truth phase before its inventory is freed.
+    pub fn inventoryCancel(raw: *anyopaque, block: u64) void {
+        const self: *Binding = @ptrCast(@alignCast(raw));
+        const e = self.early_truth orelse return;
+        if (e.block == block) self.discardEarlyTruth(e);
+    }
+
+    pub fn inventoryHook(self: *Binding) NCB.Builder.InventoryHook {
+        return .{ .ctx = self, .ready = inventoryReady, .cancel = inventoryCancel };
+    }
+
+    fn runEarlyTruth(self: *Binding, e: *EarlyTruth, inv: *NCB.Inventory, config: ProductCPU.rv64_ethereum_request.Config) void {
+        var timer = std.time.Timer.start() catch unreachable;
+        defer e.wall_ns = timer.read();
+        e.result = self.earlyTruth(e, inv, config);
+        if (e.result) |_| {} else |err| std.debug.print("GPU_PREGPU_TRUTH_EARLY_FAILED block={d} error={s}\n", .{ e.block, @errorName(err) });
+    }
+
+    fn earlyTruth(self: *Binding, e: *EarlyTruth, inv: *NCB.Inventory, config: ProductCPU.rv64_ethereum_request.Config) !void {
+        const b = e.b;
+        const a = b.arena.allocator();
+        var timer = try std.time.Timer.start();
+        const decls = try truthDecls(a, inv, config, self.options);
+        e.decls = decls;
+        b.keys = try self.truthKeys(inv, decls);
+        e.keys_ns = timer.read();
+        const device = inv.fixed_device.?;
+        e.seals = try a.alloc(FixedSeal, decls.len);
+        e.truth_keys = try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
+        try sealTruths(self.a, device, inv.config, b.keys.?.truths, e.seals, e.truth_keys);
+        e.seal_ns = timer.read() -| e.keys_ns;
+        const factory = if (self.binding.truth) |*f| f else return error.GpuNativeTruthFactoryMissing;
+        try e.added.ensureTotalCapacity(self.a, decls.len);
+        for (b.keys.?.truths, e.seals, e.truth_keys) |truth, seal, truth_key|
+            _ = try self.truthClass(inv, truth, truth_key.candidate.header.fixed_root, seal, null, factory, &e.added);
+        e.class_ns = timer.read() -| e.keys_ns -| e.seal_ns;
+    }
+
+    fn discardEarlyTruthJoined(self: *Binding, e: *EarlyTruth) void {
+        if (self.binding.truth) |*factory| for (e.added.items) |key| if (factory.classes.fetchRemove(key)) |entry| {
+            entry.value.class.deinit();
+            self.a.destroy(entry.value.class);
+        };
+        e.added.deinit(self.a);
+        e.b.deinit();
+        self.a.destroy(e);
+    }
+
+    fn discardEarlyTruth(self: *Binding, e: *EarlyTruth) void {
+        e.thread.join();
+        self.early_truth = null;
+        self.discardEarlyTruthJoined(e);
     }
 
     fn deferredRegister(self: *Binding, d: *Deferred) void {
