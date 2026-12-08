@@ -823,6 +823,25 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     const overlap2 = (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1 and setup_mode == .device_geometry and made == 1;
     if (!overlap2 and (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1) std.debug.print("GPU_OVERLAP2 disabled setup_mode={s} devices={d}\n", .{ @tagName(setup_mode), made });
     const setup_words: u64 = std.mem.alignForward(u64, try envUnsigned("STWO_RV64_OVERLAP2_SETUP_WORDS", 1 << 30), W.Arena.granule);
+    // STWO_RV64_ADMISSION_PREGPU: reserve the request batch slots and their
+    // pinned staging (the first install's 0.5 s pinned allocation) at service
+    // start, before readiness. Installs grow them only when a plan needs more.
+    if (Budget.pregpu("BATCHES")) {
+        const Reserve = struct {
+            jobs: usize,
+            words: usize,
+            fn run(raw: *anyopaque, w: *W.Worker) anyerror!void {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                try w.reserveBatches(r.jobs, r.words);
+            }
+        };
+        const defaults = R.Config{ .capacity_words = &.{}, .max_segments = 0, .slab_words = 0 };
+        const pinned: usize = @intCast(@max(defaults.batch_pinned_words, default_batch_pinned_bytes / 4) + (if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20) else 0) + try envUnsigned("STWO_RV64_PREGPU_BATCH_MARGIN_WORDS", 0));
+        var reserve = Reserve{ .jobs = defaults.max_jobs_per_device, .words = pinned };
+        var reserve_timer = try std.time.Timer.start();
+        for (workers[0..made]) |w| try w.call(.{ .ctx = &reserve, .run = Reserve.run });
+        std.debug.print("GPU_PREGPU_BATCHES_RESERVED jobs={d} pinned_words={d} ns={d}\n", .{ reserve.jobs, reserve.words, reserve_timer.read() });
+    }
     const setup_worker: ?*W.Worker = if (overlap2) try W.Worker.create(a, &libs.ops, .{ .device = config.devices[0], .arena_words = @intCast(setup_words), .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 }) else null;
     defer if (setup_worker) |w| w.destroy();
     if (overlap2) std.debug.print("GPU_OVERLAP2 enabled setup_arena_words={d} persistent_reserve_words={d} pinned_reserve_words={d}\n", .{ setup_words, try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 512 << 20), try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20) });

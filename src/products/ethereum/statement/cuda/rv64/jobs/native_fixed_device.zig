@@ -70,10 +70,14 @@ pub const Device = struct {
     }
 
     pub fn sealEvaluations(self: *Device, a: std.mem.Allocator, columns: []const Column, descriptor: Fixed.CommitmentDescriptor, custody: [32]u8, source_beta: ?u32) !FixedSeed.Sealed {
+        var timer = std.time.Timer.start() catch unreachable;
         var job = try FixedSeed.Job.initEvaluations(a, columns, descriptor, custody, &self.symbols, source_beta);
         defer job.deinit();
+        const init_ns = timer.read();
         self.mutex.lock();
         defer self.mutex.unlock();
+        const locked_at = timer.read();
+        defer std.debug.print("GPU_PREGPU_SEAL kind={s} words={d} init_ns={d} wait_ns={d} locked_ns={d} resident={d}\n", .{ if (source_beta != null) "truth" else "cpu", job.regionWords(), init_ns, locked_at -| init_ns, timer.read() -| locked_at, @intFromBool(job.require_resident) });
         const epoch = self.worker.persistentEpoch();
         if (epoch != self.worker_epoch) {
             self.sealed.clearRetainingCapacity();

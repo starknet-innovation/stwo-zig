@@ -725,6 +725,32 @@ pub const Binding = struct {
         }
     }
 
+    /// sealTruths with each truth's FIXED columns and commit plan built on
+    /// its own thread; the device commits stay serialized by the device lock.
+    fn sealTruthsParallel(a: std.mem.Allocator, device: anytype, config: anytype, truths: anytype, seals: []FixedSeal, truth_keys: []FixedAuthority.ProducerTruthKey) !void {
+        const n = truths.len;
+        if (n <= 1) return sealTruths(a, device, config, truths, seals, truth_keys);
+        const errs = try a.alloc(?anyerror, n);
+        defer a.free(errs);
+        @memset(errs, null);
+        const threads = try a.alloc(?std.Thread, n);
+        defer a.free(threads);
+        @memset(threads, null);
+        const Run = struct {
+            fn one(al: std.mem.Allocator, dev: @TypeOf(device), cfg: @TypeOf(config), t: *const std.meta.Elem(@TypeOf(truths)), seal: *FixedSeal, key: *FixedAuthority.ProducerTruthKey, err: *?anyerror) void {
+                sealTruths(al, dev, cfg, t[0..1], seal[0..1], key[0..1]) catch |x| {
+                    err.* = x;
+                };
+            }
+        };
+        for (threads, 0..) |*t, i| t.* = std.Thread.spawn(.{ .stack_size = 16 << 20 }, Run.one, .{ a, device, config, &truths[i], &seals[i], &truth_keys[i], &errs[i] }) catch blk: {
+            Run.one(a, device, config, &truths[i], &seals[i], &truth_keys[i], &errs[i]);
+            break :blk null;
+        };
+        for (threads) |t| if (t) |th| th.join();
+        for (errs) |e| if (e) |err| return err;
+    }
+
     /// The truth class of `truth` under `fixed_root` (built and added to the
     /// factory unless already there). `added` must have spare capacity.
     fn truthClass(self: *Binding, inv: *const NCB.Inventory, truth: anytype, fixed_root: [32]u8, sealed: ?FixedSeal, authority: ?*const FixedAuthority.Binding, factory: *TF.Factory, added: *std.ArrayListUnmanaged(G.ClassKey)) !G.ClassKey {
@@ -802,7 +828,7 @@ pub const Binding = struct {
         const device = inv.fixed_device.?;
         e.seals = try a.alloc(FixedSeal, decls.len);
         e.truth_keys = try a.alloc(FixedAuthority.ProducerTruthKey, decls.len);
-        try sealTruths(self.a, device, inv.config, b.keys.?.truths, e.seals, e.truth_keys);
+        try sealTruthsParallel(self.a, device, inv.config, b.keys.?.truths, e.seals, e.truth_keys);
         e.seal_ns = timer.read() -| e.keys_ns;
         const factory = if (self.binding.truth) |*f| f else return error.GpuNativeTruthFactoryMissing;
         try e.added.ensureTotalCapacity(self.a, decls.len);
