@@ -22,6 +22,7 @@ const TF = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.truth_fact
 const TJ = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.truth_job;
 const K = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.truth_class;
 const Seed = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.native_stage1;
+const OSD = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.outer_seed_device;
 const Plan = ProductCPU.rv64_ethereum_plan;
 const Keys = ProductCPU.rv64_ethereum_keys.Owner;
 const SetupBudget = @import("stwo_prover_engine").host_budget_allocator.SharedHostBudget;
@@ -363,11 +364,59 @@ pub const Binding = struct {
         const b = try self.prepare(wb, native_keys);
         return .{ .truths = @intCast(b.truths.len), .fold_arity = 4, .grouped_recursion = b.grouped };
     }
+    /// Stage-2 framing of one recursion leaf derived from class data only
+    /// (no leaf trace, no FIXED commit): the leaf image from the PCS shape,
+    /// the receiver tail from the native GKR plan (saturated) or the truth
+    /// claim count, and the fixed leaf output width.
+    const EarlyLeaf = struct {
+        image_words: u32,
+        tail_seeds: u32,
+        output_words: u32,
+        fn suffixWords(self: EarlyLeaf) usize {
+            return @as(usize, self.image_words) + 4 * @as(usize, self.tail_seeds) + self.output_words;
+        }
+        fn matches(self: EarlyLeaf, built: RC.Leaf, diagnostic_words: usize) bool {
+            return self.image_words == built.image_words and self.tail_seeds == built.tail_seeds and
+                self.output_words == built.output_words and self.suffixWords() == built.suffixWords() + diagnostic_words;
+        }
+    };
+    fn earlyLeaves(self: *Binding, a: std.mem.Allocator, b: *Block, inv: anytype, native_keys: []const G.ClassKey, factory: *TF.Factory) ![]EarlyLeaf {
+        const output_words: u32 = (LF.Geometry{ .wire_words = 0, .image_words = 0, .tail_seeds = 0 }).output_words;
+        const out = try a.alloc(EarlyLeaf, native_keys.len + b.truths.len);
+        for (native_keys, out[0..native_keys.len], 0..) |key, *leaf, i| {
+            const pool = self.binding.stage2.classes.get(S2.framingKey(key)) orelse return error.GpuNativeClassNotWarmed;
+            const f0 = pool.instances.items[0];
+            var storage: OSD.Shape.TreeStorage = undefined;
+            const leaf_shape = try OSD.Shape.fromPcs(f0.pcs.prepared.metadata.shape, &storage);
+            const image_words = (try OSD.Layout.of(leaf_shape)).words;
+            if (image_words != f0.program.pcs_words) return error.GpuNativeLeafImageShape;
+            const c = try self.binding.registry.class(key);
+            const fr = self.native.class(key).?.framing.?;
+            const zero_claims = try a.alloc(core.fields.om31.OM31, fr.claim_count);
+            @memset(zero_claims, core.fields.om31.OM31.zero());
+            const words = try CPU.rv64_om31_cpu_leaf.expectedWords(a, inv.setup(i), inv.requests[i], b.inventory.?.first_ids[i], b.inventory.?.workers[i], @splat(0), @splat(0), @splat(0), zero_claims);
+            const spec = LB.Cpu{
+                .geometry = .{ .wire_words = 0, .image_words = 0, .tail_seeds = 0 },
+                .plan = c.spec.gkr,
+                .section = &c.section,
+                .physical = &fr.program,
+                .public_words = words,
+                .claims = fr.claim_count,
+            };
+            leaf.* = .{ .image_words = std.math.cast(u32, image_words) orelse return error.GnNodeChildRegion, .tail_seeds = try spec.saturatedTailSeeds(a), .output_words = output_words };
+        }
+        for (b.truths, out[native_keys.len..]) |truth, *leaf| {
+            const class = factory.classes.get(truth.class).?.class;
+            leaf.* = .{ .image_words = std.math.cast(u32, class.encode.pcs_words) orelse return error.GnNodeChildRegion, .tail_seeds = try LB.truthTailSeeds(class.claim_count), .output_words = output_words };
+        }
+        return out;
+    }
     fn prepare(self: *Binding, wb: G.WarmBlock, native_keys: []const G.ClassKey) !*Block {
         if (self.blocks.get(wb.block)) |known| return known;
         var phase_timer = std.time.Timer.start() catch unreachable;
         var pre_register_ns: u64 = 0;
         var register_ns: u64 = 0;
+        var early_ns: u64 = 0;
         defer std.debug.print("GPU_ADMISSION_INPUTS block={d} pre_register_ns={d} register_ns={d} post_register_ns={d}\n", .{ wb.block, pre_register_ns, register_ns, phase_timer.read() -| pre_register_ns -| register_ns });
         const inv = self.native.inventories.get(wb.block) orelse return error.GpuNativeInventoryMissing;
         if (self.options.grouped_recursion and inv.fixed_device == null) return error.ServiceGroupRequiresProoflessInstall;
@@ -481,15 +530,46 @@ pub const Binding = struct {
             .capacity = device.capacity,
             .grouped_recursion = b.grouped,
         } else null;
+        // STWO_RV64_ADMISSION_OVERLAP=1: stage-2 framing (leaf_suffix_words
+        // and the truth encode bound) is derived from class data before the
+        // recursion classes are built, and is consumed at that point. After
+        // register, every built leaf must reproduce the early value exactly
+        // (fail closed otherwise). This is the framing input an overlapped
+        // native Stage2 would read before buildClasses finishes.
+        const early_start = phase_timer.read();
+        const early: ?[]EarlyLeaf = if (admissionOverlap()) try self.earlyLeaves(a, b, inv, native_keys, factory) else null;
+        early_ns = phase_timer.read() -| early_start;
+        if (early) |leaves| {
+            for (native_keys, leaves[0..native_keys.len]) |key, leaf| {
+                const pool = self.binding.stage2.classes.get(S2.framingKey(key)) orelse return error.GpuNativeClassNotWarmed;
+                for (pool.instances.items) |framing| framing.leaf_suffix_words = @max(framing.leaf_suffix_words, leaf.suffixWords());
+            }
+            for (b.truths, leaves[native_keys.len..]) |truth, leaf| {
+                const entry = factory.classes.getPtr(truth.class).?;
+                entry.max_encoded_bytes = @max(entry.max_encoded_bytes, entry.class.encode.max_encoded_bytes + 4 * leaf.suffixWords());
+            }
+        }
         pre_register_ns = phase_timer.read();
         try self.recursion_classes.register(wb.block, &self.binding.recursion, native_keys, &self.binding.stage2, b.truths, factory, recipes);
         register_ns = phase_timer.read() -| pre_register_ns;
+        var early_mismatches: usize = 0;
         for (native_keys, 0..) |key, i| {
             const suffix = try self.recursion_classes.leaf(wb.block, i);
             const pool = self.binding.stage2.classes.get(S2.framingKey(key)) orelse return error.GpuNativeClassNotWarmed;
             for (pool.instances.items) |framing| {
                 if (framing.program.pcs_words != suffix.image_words) return error.GpuNativeLeafImageShape;
                 const diagnostic_words = if (b.native_inputs[i].oods_diagnostic) S2.oodsDiagnosticWords(framing) else 0;
+                if (early) |leaves| {
+                    if (!leaves[i].matches(suffix, diagnostic_words)) {
+                        early_mismatches += 1;
+                        std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=cpu early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic={d}\n", .{ wb.block, i, leaves[i].image_words, leaves[i].tail_seeds, leaves[i].output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words, diagnostic_words });
+                        break;
+                    }
+                    // The early value was already applied; the built leaf
+                    // must not move the framing.
+                    if (framing.leaf_suffix_words < suffix.suffixWords() + diagnostic_words) return error.AdmissionOverlapFramingMismatch;
+                    continue;
+                }
                 framing.leaf_suffix_words = @max(framing.leaf_suffix_words, suffix.suffixWords() + diagnostic_words);
             }
         }
@@ -497,13 +577,33 @@ pub const Binding = struct {
             const suffix = try self.recursion_classes.leaf(wb.block, native_keys.len + i);
             const entry = factory.classes.getPtr(truth.class).?;
             if (entry.class.pcs.outputWords() != suffix.image_words) return error.GpuNativeLeafImageShape;
+            if (early) |leaves| {
+                const leaf = leaves[native_keys.len + i];
+                if (!leaf.matches(suffix, 0)) {
+                    early_mismatches += 1;
+                    std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=truth early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic=0\n", .{ wb.block, native_keys.len + i, leaf.image_words, leaf.tail_seeds, leaf.output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words });
+                    continue;
+                }
+                if (entry.max_encoded_bytes < entry.class.encode.max_encoded_bytes + 4 * suffix.suffixWords()) return error.AdmissionOverlapFramingMismatch;
+                continue;
+            }
             entry.max_encoded_bytes = @max(entry.max_encoded_bytes, entry.class.encode.max_encoded_bytes + 4 * suffix.suffixWords());
+        }
+        if (early) |leaves| {
+            std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING block={d} leaves={d} matched={d} mismatched={d} early_ns={d}\n", .{ wb.block, leaves.len, leaves.len - early_mismatches, early_mismatches, early_ns });
+            if (early_mismatches != 0) return error.AdmissionOverlapFramingMismatch;
         }
         try self.blocks.put(self.a, wb.block, b);
         std.debug.print("GPU_M8_GN_INPUTS installed block={d} native={d} truths={d}\n", .{ wb.block, inv.count(), b.truths.len });
         return b;
     }
 };
+
+/// STWO_RV64_ADMISSION_OVERLAP=1 (opt-in): admission/GPU overlap mode.
+fn admissionOverlap() bool {
+    const value = std.posix.getenv("STWO_RV64_ADMISSION_OVERLAP") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
 
 fn boundaryTuples(a: std.mem.Allocator, cells: []const Front.memory.closed_ram.types.Cell, initial: bool) ![]u32 {
     const out = try a.alloc(u32, try std.math.mul(usize, cells.len, 14));

@@ -19,25 +19,22 @@ pub const Cpu = struct {
     public_words: []const u32,
     claims: usize,
 
-    pub fn build(self: Cpu, a: std.mem.Allocator, exact_counts: ?[]const u32) !L.Program {
+    /// Receiver tail ops in leaf_tape order. Polynomial ops carry the full
+    /// cubic width (four coefficients) until resolvePolynomialWidths.
+    fn appendTail(self: Cpu, a: std.mem.Allocator, tail: *std.ArrayListUnmanaged(L.Op)) !void {
         const plan = self.plan;
         const section = self.section;
-        const physical = self.physical;
         const public_words = self.public_words;
         const claims = self.claims;
         const first_public = 41 + 8 * claims;
         if (public_words.len < first_public) return error.NativeLeafProgramShape;
-        var tail: std.ArrayListUnmanaged(L.Op) = .empty;
-        defer tail.deinit(a);
-        var frame: std.ArrayListUnmanaged(L.Op) = .empty;
-        defer frame.deinit(a);
-        try op(&tail, a, .word, .pool, 0, 9); // ordinal, statement
-        try op(&tail, a, .word, .manifest, 0, 8);
+        try op(tail, a, .word, .pool, 0, 9); // ordinal, statement
+        try op(tail, a, .word, .manifest, 0, 8);
         const fields = plan.fields;
         for (0..plan.traversal.layers) |depth| {
             const records = try section.get(.gkr_section, fields.records(@intCast(depth)));
             for (0..depth) |round| {
-                try op(&tail, a, .polynomial, .section, records.offset + 44 * round, 4);
+                try op(tail, a, .polynomial, .section, records.offset + 44 * round, 4);
             }
         }
         const max_variables = plan.traversal.layers;
@@ -48,13 +45,39 @@ pub const Cpu = struct {
                 const masks = try section.get(.gkr_section, fields.masks(depth));
                 var before: usize = 0;
                 for (plan.variables[0..i]) |prior| before += @intFromBool(prior >= remaining);
-                try op(&tail, a, .felts, .section, masks.offset + 32 * before, 4);
+                try op(tail, a, .felts, .section, masks.offset + 32 * before, 4);
             }
         }
         const roots = try section.get(.gkr_section, fields.roots());
-        try op(&tail, a, .felts, .section, roots.offset, 2 * plan.variables.len);
-        try op(&tail, a, .felts, .claims, 0, claims);
-        try op(&tail, a, .word, .pool, first_public, public_words.len - first_public);
+        try op(tail, a, .felts, .section, roots.offset, 2 * plan.variables.len);
+        try op(tail, a, .felts, .claims, 0, claims);
+        try op(tail, a, .word, .pool, first_public, public_words.len - first_public);
+    }
+
+    /// Tail seed count of a saturated receiver tail (every GKR round a full
+    /// cubic). This is class data only (no recursion class build). It equals
+    /// the built leaf's tail only when that tail is saturated; the admission
+    /// overlap path compares it with the built class and fails closed.
+    pub fn saturatedTailSeeds(self: Cpu, a: std.mem.Allocator) !u32 {
+        var tail: std.ArrayListUnmanaged(L.Op) = .empty;
+        defer tail.deinit(a);
+        try self.appendTail(a, &tail);
+        var seeds: u64 = 0;
+        for (tail.items) |operation| seeds += 2 * @as(u64, operation.count);
+        return std.math.cast(u32, seeds) orelse error.NativeLeafProgramShape;
+    }
+
+    pub fn build(self: Cpu, a: std.mem.Allocator, exact_counts: ?[]const u32) !L.Program {
+        const physical = self.physical;
+        const public_words = self.public_words;
+        const claims = self.claims;
+        const first_public = 41 + 8 * claims;
+        if (public_words.len < first_public) return error.NativeLeafProgramShape;
+        var tail: std.ArrayListUnmanaged(L.Op) = .empty;
+        defer tail.deinit(a);
+        var frame: std.ArrayListUnmanaged(L.Op) = .empty;
+        defer frame.deinit(a);
+        try self.appendTail(a, &tail);
 
         try op(&frame, a, .word, .pool, 0, 17); // ordinal, statement, FIXED
         try op(&frame, a, .word, .pcs, physical.get(.off_roots) + 8, 8); // MAIN
