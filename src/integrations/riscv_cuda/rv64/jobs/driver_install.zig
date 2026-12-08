@@ -235,6 +235,12 @@ pub fn keepLanes() bool {
     return !std.mem.eql(u8, item, "0");
 }
 
+/// Fresh slab words with STWO_RV64_PREGPU_SLAB_HEADROOM_PCT (default 25) headroom.
+fn slabHeadroom(words: u64) u64 {
+    const pct: u64 = if (std.posix.getenv("STWO_RV64_PREGPU_SLAB_HEADROOM_PCT")) |v| (std.fmt.parseInt(u64, v, 10) catch 25) else 25;
+    return words + words / 100 * pct;
+}
+
 const Kept = struct {
     worker: *W.Worker,
     slab: [*]u32,
@@ -750,11 +756,21 @@ pub const Owner = struct {
                     adopted = true;
                 } else try freeKept(self.ops, self.peer_ops, k);
             }
+            var fresh_half: usize = @intCast(l.plan.slab_words);
             if (adopted) slab = kept.?.slab else {
-                try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
+                // PREGPU LANES: a fresh slab gets headroom so a later, slightly
+                // larger block can adopt it. Falls back to the exact plan size
+                // when the device cannot hold the headroom.
+                const roomy = if (keepLanes()) slabHeadroom(l.plan.slab_words) else l.plan.slab_words;
+                if (roomy > l.plan.slab_words and ex.alloc_u32_long(w.context, @intCast(2 * roomy), &slab) == 0 and slab != null) {
+                    fresh_half = @intCast(roomy);
+                } else {
+                    slab = null;
+                    try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
+                }
                 self.install_allocations += 1;
             }
-            const half: usize = if (adopted) kept.?.half else @intCast(l.plan.slab_words);
+            const half: usize = if (adopted) kept.?.half else fresh_half;
             const ptr = slab orelse return error.CudaArenaFailed;
             l.slab = .{ .{ .ptr = ptr, .words = half }, .{ .ptr = ptr + half, .words = half } };
             l.slab_allocated = true;
