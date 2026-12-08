@@ -247,6 +247,55 @@ pub fn mainSpillFloorWords() ?u64 {
     return gib << 28; // words
 }
 
+/// Service-lifetime pinned spill buffer (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
+/// reserved at service start like the PREGPU batch pinned pool). An install
+/// whose spill fits adopts it and returns it at release; otherwise the lane
+/// allocates its own.
+var spill_reserve: []u32 = &.{};
+var spill_reserve_busy: bool = false;
+var spill_mutex: std.Thread.Mutex = .{};
+
+/// Service start (any thread with the CUDA runtime): reserve `words` pinned.
+pub fn reserveSpillHost(ops: *const O.Ops, words: usize) !void {
+    if (words == 0) return;
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve.len >= words) return;
+    if (spill_reserve.len != 0) {
+        try O.check(ops.wait.host_free(spill_reserve.ptr));
+        spill_reserve = &.{};
+    }
+    var host: ?*anyopaque = null;
+    try O.check(ops.wait.host_alloc(words * 4, &host));
+    spill_reserve = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
+}
+
+/// Service teardown.
+pub fn releaseSpillHost(ops: *const O.Ops) void {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve.len != 0 and !spill_reserve_busy) {
+        O.check(ops.wait.host_free(spill_reserve.ptr)) catch |err| std.log.warn("spill reserve release: {s}", .{@errorName(err)});
+        spill_reserve = &.{};
+    }
+}
+
+fn takeSpillReserve(words: usize) ?[]u32 {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve_busy or spill_reserve.len < words) return null;
+    spill_reserve_busy = true;
+    return spill_reserve;
+}
+
+fn returnSpillReserve(buffer: []u32) bool {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (!spill_reserve_busy or buffer.ptr != spill_reserve.ptr) return false;
+    spill_reserve_busy = false;
+    return true;
+}
+
 /// Pinned host words the spill layout of one admitted roster needs.
 fn rosterSpillWords(a: std.mem.Allocator, cache: *G.ClassCache, roster: []const SlabClass, region: u64) !u64 {
     var n: usize = 0;
@@ -834,11 +883,15 @@ pub const Owner = struct {
                 try O.check(self.peer_ops.event_create_timed(&l.end_event[p]));
             }
             if (l.spill_host_words != 0) {
-                var host: ?*anyopaque = null;
                 var spill_timer = std.time.Timer.start() catch unreachable;
-                try O.check(wt.host_alloc(@intCast(l.spill_host_words * 4), &host));
-                l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..@intCast(l.spill_host_words)];
-                std.debug.print("GPU_M8_MAIN_SPILL_HOST device={d} words={d} alloc_ns={d}\n", .{ s.device, l.spill_host_words, spill_timer.read() });
+                const words: usize = @intCast(l.spill_host_words);
+                const reserved = takeSpillReserve(words);
+                if (reserved) |buffer| l.spill_host = buffer else {
+                    var host: ?*anyopaque = null;
+                    try O.check(wt.host_alloc(words * 4, &host));
+                    l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
+                }
+                std.debug.print("GPU_M8_MAIN_SPILL_HOST device={d} words={d} reserved={} alloc_ns={d}\n", .{ s.device, l.spill_host_words, reserved != null, spill_timer.read() });
             }
             if (adopted) std.debug.print("GPU_PREGPU_LANE_KEPT device={d} half_words={d} plan_slab_words={d}\n", .{ s.device, half, l.plan.slab_words });
             marks[3] = lane_timer.read();
@@ -896,7 +949,7 @@ pub const Owner = struct {
                 l.end_event = .{ null, null };
             }
             if (l.spill_host.len != 0) {
-                try O.check(wt.host_free(l.spill_host.ptr));
+                if (!returnSpillReserve(l.spill_host)) try O.check(wt.host_free(l.spill_host.ptr));
                 l.spill_host = &.{};
             }
             if (l.slab_allocated) {

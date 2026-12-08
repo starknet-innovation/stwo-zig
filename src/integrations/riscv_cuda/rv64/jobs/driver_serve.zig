@@ -31,6 +31,9 @@
 const std = @import("std");
 /// STWO_RV64_ADMISSION_PREGPU (LANES): free lane resources kept across epochs.
 pub const releaseKeptLanes = @import("driver_install.zig").releaseKeptLanes;
+pub const reserveSpillHost = @import("driver_install.zig").reserveSpillHost;
+pub const releaseSpillHost = @import("driver_install.zig").releaseSpillHost;
+pub const mainSpillFloorWords = @import("driver_install.zig").mainSpillFloorWords;
 /// Instrumentation: when the current ticket's admission began (the capture
 /// source reports its first published segment against it).
 pub var admission_started: ?std.time.Instant = null;
