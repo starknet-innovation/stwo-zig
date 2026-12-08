@@ -24,6 +24,7 @@ const Recipe = CPU.rv64_om31_execution_wrap.ClassSetup;
 const RootCache = @import("jobs/recursion_fixed_roots.zig").RootCache;
 const Setup = @import("native_recursion_recipe.zig");
 const Budget = @import("recursion_preparation_budget.zig");
+const Store = @import("recursion_class_store.zig");
 
 extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
 extern "c" fn unsetenv([*:0]const u8) c_int;
@@ -112,10 +113,14 @@ pub const Owner = struct {
             false;
         self.* = .{ .a = a, .base = &libs.base, .shared = try Outer.Shared.init(&libs.base, &libs.addon, fs_path), .setup_only = setup_only, .packed_ingress = packed_ingress, .fixed_roots = fixed_roots };
         errdefer self.deinitContents();
+        if (Store.dir() != null and (!setup_only or cache_mode == .off)) return error.ClassStoreRequiresClassCache;
         if (setup_only and cache_mode != .off) {
             const cache = try a.create(Setup.InstalledCache);
             cache.* = .{ .a = a, .mode = cache_mode };
             self.cache = cache;
+            // STWO_RV64_CLASS_STORE: the first (service-start) owner restores
+            // every stored class before any block is admitted.
+            try Store.load(a, cache, fixed_roots, &self.shared, &libs.base);
             persistent = self;
         }
         if (setup_only) return self;
@@ -515,11 +520,16 @@ pub const Owner = struct {
         for (truths, leaf_keys[native.len..]) |truth, *key| key.* = truth.class;
         var topo = try D.Topology.carryExecution(self.a, @intCast(native.len), @intCast(truths.len), 4, grouped);
         defer topo.deinit();
+        var built_now = false;
         if (self.setup_only and !self.blocks.contains(block)) {
             const nodes = try self.buildClasses(&topo, stage2, truth_factory, leaf_keys, native.len, recipes orelse return error.GpuNativeRecursionSetupMissing);
             errdefer self.a.free(nodes);
             try self.blocks.put(self.a, block, .{ .nodes = nodes, .grouped_recursion = grouped });
+            built_now = true;
         }
+        // STWO_RV64_CLASS_STORE_WRITE=1: persist new classes once their
+        // programs are laid out for this block (population runs only).
+        defer if (built_now) if (self.cache) |cache| Store.save(self.a, cache, self.fixed_roots) catch |err| std.debug.print("GPU_CLASS_STORE save_error={s}\n", .{@errorName(err)});
         const b = self.blocks.getPtr(block) orelse return error.GpuNativeBlockNotWarmed;
         if (topo.nodes.len != b.nodes.len or b.grouped_recursion != grouped) return error.GpuNativeRecursionInstallTopology;
         const leaves = try self.a.alloc(Leaf, native.len + truths.len);
@@ -643,8 +653,9 @@ pub const Owner = struct {
         const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing, .cache = self.cache };
         const cache_before = if (self.cache) |c| [4]usize{ c.hits, c.misses, c.waits, c.verified } else [4]usize{ 0, 0, 0, 0 };
         var cache_timer = try std.time.Timer.start();
-        defer if (self.cache) |c| std.debug.print("GPU_RECURSION_CLASS_CACHE block_nodes={d} hits={d} misses={d} waits={d} verified={d} cached={d} build_wall_ns={d}\n", .{
-            topo.nodes.len, c.hits - cache_before[0], c.misses - cache_before[1], c.waits - cache_before[2], c.verified - cache_before[3], c.count(), cache_timer.read(),
+        const store_before = if (self.cache) |c| c.store_hits else 0;
+        defer if (self.cache) |c| std.debug.print("GPU_RECURSION_CLASS_CACHE block_nodes={d} hits={d} misses={d} waits={d} verified={d} cached={d} store_hits={d} store_loaded={d} build_wall_ns={d}\n", .{
+            topo.nodes.len, c.hits - cache_before[0], c.misses - cache_before[1], c.waits - cache_before[2], c.verified - cache_before[3], c.count(), c.store_hits - store_before, c.loaded, cache_timer.read(),
         });
         const nodes = try self.a.alloc(*Outer.NodeClasses.Entry, topo.nodes.len);
         errdefer self.a.free(nodes);

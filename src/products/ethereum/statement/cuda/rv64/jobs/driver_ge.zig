@@ -883,6 +883,14 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         .truth_setups = if (truth_setups) |*setups| setups else null,
     };
     defer if (installer.active) |epoch| epoch.deinit(source, a);
+    // STWO_RV64_CLASS_STORE: create the persistent recursion owner (which
+    // restores the stored classes) during service setup, not in admission.
+    if (std.posix.getenv("STWO_RV64_CLASS_STORE")) |store| if (store.len != 0 and setup_mode == .device_geometry) {
+        var store_timer = std.time.Timer.start() catch unreachable;
+        var classes = try installer.installRecursion(a, &libs, library, manifest_path, spool, true, &fixed_roots);
+        classes.deinit();
+        std.debug.print("GPU_CLASS_STORE service_start_load_ns={d}\n", .{store_timer.read()});
+    };
     if (source.guest != null) {
         try S.serveSpoolWith(a, spool, timer.read(), .{
             .ctx = &installer,

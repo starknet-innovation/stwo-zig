@@ -565,6 +565,135 @@ pub fn retainTemplate(a: std.mem.Allocator, input: Input, source: *const St.Stag
     const compressed = try packTemplate(a, &owner.staged);
     return .{ .staged = &owner.staged, .compressed = compressed, .pack_ns = timer.read() };
 }
+/// STWO_RV64_CLASS_STORE: the plain-data part of a packed retained template
+/// (retainTemplate after packTemplate released its raw sources). Statics are
+/// NOT stored: restoreTemplate rebuilds them from the (verifier) authority,
+/// exactly as retainTemplate's unpinned path does.
+pub const TemplateParts = struct {
+    count: usize,
+    zero_variables: u32,
+    two_variables: u32,
+    seeds: []const u32,
+    runs: []const St.Run,
+    level_ends: []const usize,
+    ends: []const u32,
+    needs_device_ends: bool,
+    wide: bool,
+    narrow: bool,
+    chain: bool,
+    sample_first_gg: u32,
+    reusable: bool,
+    expected_words: usize,
+    class_key: [32]u8,
+    graph_key: [32]u8,
+    ordinal: u32,
+    image: St.Image,
+    shared_twiddle_log: ?u32,
+    fixed_root: [32]u8,
+    lookup: ?Checks.LookupStatic,
+    device_twiddles: bool,
+
+    /// Inverse of restoreTemplate (borrows `source`).
+    pub fn of(source: *const St.Staged) !TemplateParts {
+        if (source.release != TemplateOwner.release) return error.GnPackedTemplateNotOwned;
+        const s = source.assignment;
+        if (s.sample_tape != null or s.sample_map != null or s.tasks.len != 0 or s.indices.len != 0 or source.fixed_raw.len != 0)
+            return error.ClassStoreTemplateNotPacked;
+        if (source.statics.composition == null) return error.ClassStoreTemplateNotPacked;
+        return .{
+            .count = s.count,
+            .zero_variables = s.zero_variables,
+            .two_variables = s.two_variables,
+            .seeds = s.seeds,
+            .runs = s.runs,
+            .level_ends = s.level_ends,
+            .ends = s.ends,
+            .needs_device_ends = s.needs_device_ends,
+            .wide = s.wide != null,
+            .narrow = s.narrow != null,
+            .chain = s.chain != null,
+            .sample_first_gg = s.sample_first_gg,
+            .reusable = s.reusable,
+            .expected_words = source.expected.len,
+            .class_key = source.class_key,
+            .graph_key = source.graph_key,
+            .ordinal = source.ordinal,
+            .image = source.image,
+            .shared_twiddle_log = source.shared_twiddle_log,
+            .fixed_root = source.fixed_root,
+            .lookup = source.lookup,
+            .device_twiddles = source.statics.device_twiddles,
+        };
+    }
+};
+
+/// Rebuild a packed retained template from stored parts. The statics are
+/// recomputed from `key` (a pure function of the authority) and every stored
+/// image range that the statics determine is checked against them.
+pub fn restoreTemplate(a: std.mem.Allocator, key: *const Authority, library: *std.DynLib, parts: TemplateParts) !*St.Staged {
+    const owner = try a.create(TemplateOwner);
+    errdefer a.destroy(owner);
+    owner.* = .{ .a = a, .arena = std.heap.ArenaAllocator.init(a), .raw_sources = std.heap.ArenaAllocator.init(a) };
+    errdefer owner.arena.deinit();
+    errdefer owner.raw_sources.deinit();
+    const ar = owner.arena.allocator();
+    const s = try Statics.init(a, key, library, true, parts.device_twiddles);
+    errdefer s.destroy();
+    s.public.class_plan = @ptrCast(&s.slot);
+    owner.statics = s;
+    const statics = &s.public;
+    if (!std.mem.eql(u8, &statics.identity, &key.identity) or !std.mem.eql(u8, &parts.fixed_root, &key.fixedRoot()))
+        return error.ClassStoreAuthorityMismatch;
+    const image = parts.image;
+    if (image.rc_blob.words != statics.rc_blob.len or image.gathered_fixed.words != statics.gathered_fixed.len or
+        image.main_logs.words != statics.plan.main.logs.len or image.fixed_logs.words != statics.fixed_sorted_logs.len)
+        return error.ClassStoreStaticsMismatch;
+    const seed = library.lookup(K.Launch, "stwo_circuit_assignment_seed_on") orelse return error.MissingCircuitAssignmentKernel;
+    const level = library.lookup(K.Launch, "stwo_circuit_assignment_level_on") orelse return error.MissingCircuitAssignmentKernel;
+    const assignment = St.Assignment{
+        .count = parts.count,
+        .zero_variables = parts.zero_variables,
+        .two_variables = parts.two_variables,
+        .seeds = try ar.dupe(u32, parts.seeds),
+        .tasks = &.{},
+        .indices = &.{},
+        .runs = try ar.dupe(St.Run, parts.runs),
+        .level_ends = try ar.dupe(usize, parts.level_ends),
+        .ends = try ar.dupe(u32, parts.ends),
+        .needs_device_ends = parts.needs_device_ends,
+        .seed = seed,
+        .level = level,
+        .wide = if (parts.wide) library.lookup(K.Launch, "stwo_circuit_assignment_wide_level_on") orelse return error.MissingCircuitAssignmentChainKernel else null,
+        .narrow = if (parts.narrow) library.lookup(K.LaunchRun, "stwo_circuit_assignment_narrow_run_on") orelse return error.MissingCircuitAssignmentNarrowRunKernel else null,
+        .chain = if (parts.chain) library.lookup(K.LaunchChain, "stwo_circuit_assignment_chain_run_on") orelse return error.MissingCircuitAssignmentChainKernel else null,
+        .sample_first_gg = parts.sample_first_gg,
+        .reusable = parts.reusable,
+    };
+    if (assignment.seeds.len % 5 != 0) return error.InvalidOuterSeedLayout;
+    for (0..assignment.seeds.len / 5) |i| if (!std.mem.allEqual(u32, assignment.seeds[5 * i + 1 ..][0..4], 0)) return error.ClassStoreSeedValues;
+    const expected = try ar.alloc(u32, parts.expected_words);
+    @memset(expected, 0);
+    owner.staged = .{
+        .assignment = assignment,
+        .statics = statics,
+        .checkpoint = @splat(0),
+        .expected = expected,
+        .class_key = parts.class_key,
+        .graph_key = parts.graph_key,
+        .ordinal = parts.ordinal,
+        .image = image,
+        .shared_twiddle_log = parts.shared_twiddle_log,
+        .fixed_root = parts.fixed_root,
+        .fixed_logs = try ar.dupe(u32, &key.fixed_logs),
+        .fixed_raw = &.{},
+        .pcs_points = if (s.rc) |*rc| @ptrCast(rc.points) else null,
+        .lookup = parts.lookup,
+        .owner = owner,
+        .release = TemplateOwner.release,
+    };
+    return &owner.staged;
+}
+
 const TemplateOwner = struct {
     a: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
