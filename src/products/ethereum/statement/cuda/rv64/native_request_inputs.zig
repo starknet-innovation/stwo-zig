@@ -162,11 +162,22 @@ pub const Binding = struct {
 
     fn installed(raw: *anyopaque) anyerror!void {
         const self = of(raw);
+        var leaf_timer = try std.time.Timer.start();
         var it = self.blocks.valueIterator();
-        while (it.next()) |b| {
+        if (@import("recursion_preparation_budget.zig").fast("WARM_BATCH")) {
+            // QW4: leaf-program uploads queued back to back, one drain.
+            var pipe = @import("native_recursion_install.zig").Pipe(LW.Job){ .a = self.a };
+            defer pipe.drain();
+            while (it.next()) |b| {
+                for (b.*.native_inputs) |input| if (input.leaf_program) |p| for (self.binding.registry.workers) |worker| try pipe.submit(worker, .{ .program = p });
+                for (b.*.truths) |truth| if (truth.leaf_program) |p| for (self.binding.registry.workers) |worker| try pipe.submit(worker, .{ .program = p });
+            }
+            try pipe.finish();
+        } else while (it.next()) |b| {
             for (b.*.native_inputs) |input| if (input.leaf_program) |p| for (self.binding.registry.workers) |worker| try LW.warm(p, worker);
             for (b.*.truths) |truth| if (truth.leaf_program) |p| for (self.binding.registry.workers) |worker| try LW.warm(p, worker);
         }
+        std.debug.print("GPU_ADMISSION_LEAF_WARM wall_ns={d}\n", .{leaf_timer.read()});
         try self.recursion_classes.warm(self.binding.registry.workers);
     }
     fn warm(raw: *anyopaque, cache: *G.ClassCache) anyerror!void {

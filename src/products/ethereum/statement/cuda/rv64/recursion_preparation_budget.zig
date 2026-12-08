@@ -52,6 +52,10 @@ pub const Scale = struct {
     /// request's `workers` (control: min(16, getCpuCount)).
     pub fn setupWorkers(self: Scale) ?usize {
         if (self.setup_workers) |n| return @min(@max(n, 1), pool_max_workers);
+        // QW1: room for fast_max_slots leases of slotWorkers each. Pool
+        // workers that hold no lease are idle, so this only oversubscribes
+        // while every slot is busy (compiler threads are outside the pool).
+        if (fast("SLOTS")) return @min(pool_max_workers, @max(fast_max_slots * self.slotWorkers(), (self.cpu_milli orelse effectiveCpuMilli() orelse 0) / 1000));
         if (!self.enabled) return null;
         const milli = self.cpu_milli orelse return null;
         // One pool worker per whole CPU, rounded up: helpers block on GPU
@@ -68,6 +72,44 @@ pub const Scale = struct {
 /// Per-preparation lease size without reading cgroup files (hot path).
 pub fn slotWorkersFromEnv() usize {
     return @min(@max(envCount("STWO_RV64_ADMISSION_SLOT_WORKERS") orelse 2, 1), pool_max_workers);
+}
+
+/// STWO_RV64_ADMISSION_FAST=1 enables every admission quick win; each item
+/// can be turned off alone with STWO_RV64_ADMISSION_FAST_<ITEM>=0.
+pub fn fast(comptime item: []const u8) bool {
+    if (!envFlag("STWO_RV64_ADMISSION_FAST")) return false;
+    const v = std.posix.getenv("STWO_RV64_ADMISSION_FAST_" ++ item) orelse return true;
+    return !std.mem.eql(u8, v, "0");
+}
+
+/// QW1 ceiling on preparation slots (control max_slots = 8).
+pub const fast_max_slots: usize = 12;
+
+/// QW1: slots = min(cpu quota, memory headroom, fast_max_slots, pool/lease),
+/// not quota/2. STWO_RV64_ADMISSION_CLASS_RESERVE_GIB overrides the 12 GiB
+/// per-slot memory reserve once a measured per-slot RSS is known.
+pub fn chooseFast(workers: usize, slot_workers: usize, available_bytes: ?u64, cpu_milli: ?u64, reserve_bytes: u64) Limit {
+    const quota: ?usize = if (cpu_milli) |m| @intCast(@max(m / 1000, 1)) else null;
+    const mem: usize = if (available_bytes) |available| @intCast(@min(fast_max_slots, (available -| service_reserve) / @max(reserve_bytes, 1))) else 3;
+    const by_pool = @max(workers / @max(slot_workers, 1), 1);
+    const hw = quota orelse workers;
+    return .{ .slots = @max(1, @min(fast_max_slots, hw, mem, by_pool)), .pool_workers = workers, .cpu_quota = quota, .memory_headroom = available_bytes };
+}
+
+pub fn classReserveBytes() u64 {
+    return (envCount("STWO_RV64_ADMISSION_CLASS_RESERVE_GIB") orelse return class_reserve) * gib;
+}
+
+/// Resident set of this process in bytes (Linux /proc/self/statm), for the
+/// QW1 per-slot RSS measurement.
+pub fn residentBytes() ?u64 {
+    if (builtin.os.tag != .linux) return null;
+    var scratch: [128]u8 = undefined;
+    const text = read("/proc/self/statm", &scratch) orelse return null;
+    var tokens = std.mem.tokenizeScalar(u8, text, ' ');
+    _ = tokens.next() orelse return null;
+    const pages = std.fmt.parseInt(u64, tokens.next() orelse return null, 10) catch return null;
+    return pages * std.heap.pageSize();
 }
 
 /// engine/prover/work_pool.zig MAX_WORKERS: a hard ceiling for one pool.
@@ -145,6 +187,8 @@ fn memoryHeadroom() ?u64 {
 
 pub fn current(workers: usize) Limit {
     const scale = Scale.fromEnv();
+    if (fast("SLOTS") and scale.slots == null)
+        return chooseFast(workers, scale.slotWorkers(), memoryHeadroom(), scale.cpu_milli orelse effectiveCpuMilli(), classReserveBytes());
     if (scale.enabled or scale.slots != null or scale.slot_workers != null)
         return chooseScaled(workers, scale.slotWorkers(), memoryHeadroom(), scale.cpu_milli orelse effectiveCpuMilli(), scale.slots);
     if (builtin.os.tag != .linux) return choose(workers, null, null);
@@ -167,6 +211,14 @@ test "class lookahead respects CPU and host headroom" {
     try std.testing.expectEqual(1, choose(1, 10 * gib, 13).slots);
     try std.testing.expectEqual(3, choose(32, null, null).slots);
     try std.testing.expectEqual(8, choose(64, 256 * gib, 64).slots);
+}
+
+test "fast lookahead uses the whole quota up to twelve slots" {
+    try std.testing.expectEqual(12, chooseFast(24, 2, 400 * gib, 13600, 12 * gib).slots);
+    try std.testing.expectEqual(8, chooseFast(24, 2, 133 * gib, 13600, 12 * gib).slots); // memory
+    try std.testing.expectEqual(11, chooseFast(24, 2, 133 * gib, 13600, 9 * gib).slots);
+    try std.testing.expectEqual(4, chooseFast(24, 2, 400 * gib, 4000, 12 * gib).slots);
+    try std.testing.expectEqual(7, chooseFast(14, 2, 400 * gib, 13600, 12 * gib).slots); // pool bound
 }
 
 test "scaled lookahead follows the CPU quota and override" {

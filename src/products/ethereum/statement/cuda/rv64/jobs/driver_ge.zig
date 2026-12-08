@@ -941,8 +941,13 @@ const Installer = struct {
     fn admit(raw: *anyopaque, block: u64) !*S.Service {
         const self: *Installer = @ptrCast(@alignCast(raw));
         _ = self.source.find(block) catch return error.GpuNativeBlockNotWarmed;
+        // QW6/QW7: the previous epoch's teardown is inside the admission timer.
+        var admit_timer = std.time.Timer.start() catch unreachable;
+        var teardown_ns: u64 = 0;
+        defer std.debug.print("GPU_ADMISSION_ADMIT block={d} teardown_ns={d} install_ns={d}\n", .{ block, teardown_ns, admit_timer.read() -| teardown_ns });
         if (self.active) |epoch| {
             if (epoch.service.shapeOf(block) != null) return epoch.service;
+            defer teardown_ns = admit_timer.read();
             self.serial = try epoch.service.retire();
             self.active = null;
             const keys = keys: {

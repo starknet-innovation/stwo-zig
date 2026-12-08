@@ -23,6 +23,7 @@ const RC = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.recursion_
 const Recipe = CPU.rv64_om31_execution_wrap.ClassSetup;
 const RootCache = @import("jobs/recursion_fixed_roots.zig").RootCache;
 const Setup = @import("native_recursion_recipe.zig");
+const Budget = @import("recursion_preparation_budget.zig");
 
 extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
 extern "c" fn unsetenv([*:0]const u8) c_int;
@@ -379,6 +380,10 @@ pub const Owner = struct {
                 self.execution[i] = Outer.Prover.init(self.a, &self.shared, worker, .{ .enabled = false });
             }
         }
+        var warm_timer = try std.time.Timer.start();
+        const pipelined = Budget.fast("WARM_BATCH");
+        defer std.debug.print("GPU_ADMISSION_WARM classes={d} pipelined={} wall_ns={d}\n", .{ self.classes.count(), pipelined, warm_timer.read() });
+        if (pipelined) return self.warmPipelined(workers, &checked);
         var it = self.classes.valueIterator();
         while (it.next()) |item| {
             const entry = item.*;
@@ -408,6 +413,37 @@ pub const Owner = struct {
             }
             entry.resources_warmed = true;
             entry.node.require_warm = true;
+        }
+    }
+
+    /// QW4: the same Warm jobs, validation choice and order as `warm`, but
+    /// the next job is built and queued while the worker runs the previous
+    /// one; one drain at the end. A packed key is marked resident at submit
+    /// time: the worker runs submissions in order, and any failure aborts the
+    /// whole warm with an error.
+    fn warmPipelined(self: *Owner, workers: []const *W.Worker, checked: *[G.max_devices]std.AutoHashMapUnmanaged([32]u8, void)) !void {
+        var pipe = Pipe(Warm){ .a = self.a };
+        defer pipe.drain();
+        var it = self.classes.valueIterator();
+        while (it.next()) |item| {
+            const entry = item.*;
+            if (entry.program.len == 0) return error.GpuNativeRecursionInstallTopology;
+            for (workers, 0..) |worker, device| {
+                try self.execution[device].?.bindInstalled(entry, device);
+                const packed_key = if (self.setup_only) null else try Warm.validationKey(entry, worker.persistentEpoch());
+                const validation: Outer.NodeClasses.Entry.FixedValidation = if (packed_key) |key|
+                    if (checked[device].contains(key)) .resident else .commit
+                else if (self.setup_only and entry.compressed != null) .request else .commit;
+                try pipe.submit(worker, try Warm.init(self, entry, validation));
+                if (packed_key) |key| if (validation == .commit) try checked[device].put(self.a, key, {});
+                std.debug.print("GPU_M8_GN_RECURSION warm_class={s} device={d} fixed_validation={s}\n", .{ std.fmt.bytesToHex(entry.class_key[0..6], .lower), device, @tagName(validation) });
+            }
+        }
+        try pipe.finish();
+        it = self.classes.valueIterator();
+        while (it.next()) |item| {
+            item.*.resources_warmed = true;
+            item.*.node.require_warm = true;
         }
     }
 
@@ -519,6 +555,13 @@ pub const Owner = struct {
             native_count != input.inventory.first_ids.len or leaf_keys.len != input.inventory.workers.len or
             leaf_keys.len != native_count + input.truths.len or input.truths.len != truth_keys.len)
             return error.GpuNativeRecursionInstallTopology;
+        // QW7: buildClasses wall time (class_install_ns is a sum over slots).
+        Setup.span_origin = std.time.Instant.now() catch null;
+        var wall_timer = try std.time.Timer.start();
+        var adopt_ns: u64 = 0;
+        const rss_start = Budget.residentBytes() orelse 0;
+        var rss_peak = rss_start;
+        defer std.debug.print("GPU_ADMISSION_BUILD_CLASSES nodes={d} wall_ns={d} adopt_ns={d}\n", .{ topo.nodes.len, wall_timer.read(), adopt_ns });
         var env = Env{ .a = self.a };
         defer env.deinit();
         try env.put("STWO_RV64_M8_OUTER_CLASS_PLAN", "1");
@@ -540,7 +583,7 @@ pub const Owner = struct {
         var fixed = Setup.FixedAdmission{ .a = self.a, .prover = &self.execution[0].?, .roots = self.fixed_roots, .capacity = input.capacity };
         defer {
             timing.fixed_commit_ns = fixed.commit_ns;
-            std.debug.print("GPU_RECURSION_FIXED_PIPELINE prepared={d} committed_ns={d}\n", .{ fixed.prepared, fixed.commit_ns });
+            std.debug.print("GPU_RECURSION_FIXED_PIPELINE prepared={d} committed_ns={d} unlocked_hash_ns={d} lock_wait_ns={d}\n", .{ fixed.prepared, fixed.commit_ns, fixed.hash_ns, fixed.lock_wait_ns });
         }
         const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing };
         const nodes = try self.a.alloc(*Outer.NodeClasses.Entry, topo.nodes.len);
@@ -559,7 +602,21 @@ pub const Owner = struct {
             consumed[child] = true;
         };
         for (consumed, 0..) |has_parent, i| if (has_parent == (i == topo.root)) return error.GpuNativeRecursionInstallTopology;
-        const construction_order = try layerOrder(self.a, topo.nodes);
+        const schedule = Budget.fast("SCHEDULE");
+        const construction_order = if (schedule) order: {
+            const costs = try self.a.alloc(u64, topo.nodes.len);
+            defer self.a.free(costs);
+            for (topo.nodes, costs) |node, *cost| {
+                cost.* = 0;
+                if (node.children.len != 0) continue;
+                for (0..node.segments.len + node.truths.len) |member| {
+                    const index = leafOrdinal(node, native_count, member);
+                    const source = LeafSource.get(stage2, truth_factory, leaf_keys[index], index < native_count) catch continue;
+                    cost.* += source.wire_bytes;
+                }
+            }
+            break :order try criticalOrder(self.a, topo.nodes, topo.root, costs);
+        } else try layerOrder(self.a, topo.nodes);
         defer self.a.free(construction_order);
         // Budget host memory independently of the pool (each circuit carries
         // its trace and FIXED columns). No worker touches the class registry.
@@ -572,11 +629,15 @@ pub const Owner = struct {
         defer for (queue) |*item| item.deinit();
         var reordered: usize = 0;
         var ready_wait_ns: u64 = 0;
-        defer std.debug.print("GPU_RECURSION_WAVES max_ready={d} sibling_folds={d} slots={d} quota={?d} headroom_bytes={?d} pool={d} reordered={d} ready_wait_ns={d}\n", .{ timing.max_ready, timing.overlapped_folds, budget.slots, budget.cpu_quota, budget.memory_headroom, budget.pool_workers, reordered, ready_wait_ns });
+        defer std.debug.print("GPU_RECURSION_WAVES max_ready={d} sibling_folds={d} slots={d} quota={?d} headroom_bytes={?d} pool={d} reordered={d} ready_wait_ns={d} fold_first={}\n", .{ timing.max_ready, timing.overlapped_folds, budget.slots, budget.cpu_quota, budget.memory_headroom, budget.pool_workers, reordered, ready_wait_ns, schedule });
+        // QW1: process RSS growth over buildClasses divided by the peak number
+        // of concurrently busy slots approximates the per-slot footprint.
+        defer std.debug.print("GPU_ADMISSION_SLOT_RSS rss_start_bytes={d} rss_peak_bytes={d} per_slot_bytes={d} max_ready={d} class_reserve_bytes={d}\n", .{ rss_start, rss_peak, (rss_peak -| rss_start) / @max(timing.max_ready, 1), timing.max_ready, Budget.classReserveBytes() });
         for (0..construction_order.len) |position| {
             const remaining = construction_order[position..];
-            try startIndependent(queue, topo, remaining, input, native_count, authorities, &timing);
+            try startIndependent(queue, topo, remaining, input, native_count, authorities, &timing, schedule);
             const current = firstCompleted(queue, &epoch, &ready_wait_ns);
+            if (Budget.residentBytes()) |rss| rss_peak = @max(rss_peak, rss);
             // Jobs may complete out of order. Publish internally by original
             // ordinal; only the final, canonical registration pass is ordered.
             const selected = if (current) |item|
@@ -600,6 +661,10 @@ pub const Owner = struct {
             const ordinal = remaining[0];
             const node = topo.nodes[ordinal];
             const next = remaining[1..];
+            // QW7: capture the slot's stamps before the slot is restarted.
+            const span_start = if (current) |item| item.span_start_ns else Setup.spanNow();
+            const span_end = if (current) |item| item.span_end_ns else 0;
+            const span_slot: isize = if (current) |item| @intCast((@intFromPtr(item) - @intFromPtr(queue.ptr)) / @sizeOf(Setup.NodePreparation)) else -1;
             const installed = if (node.children.len == 0) blk: {
                 const recipe = try leafInput(topo, node, input, native_count);
                 var queued = if (current) |item| try item.take(ordinal) else null;
@@ -609,10 +674,10 @@ pub const Owner = struct {
                 if (current) |item| if (item.takeCompleted()) |result| {
                     var owned = result;
                     errdefer owned.deinit(self.a);
-                    try startIndependent(queue, topo, next, input, native_count, authorities, &timing);
+                    try startIndependent(queue, topo, next, input, native_count, authorities, &timing, schedule);
                     break :blk owned;
                 };
-                try startIndependent(queue, topo, next, input, native_count, authorities, &timing);
+                try startIndependent(queue, topo, next, input, native_count, authorities, &timing, schedule);
                 if (queued == null) queued = try recipe.trace(self.a);
                 const graph = &queued.?;
                 break :blk try complete.compile(ordinal, recipe, graph, if (pending) |*work| work else null, &timing);
@@ -635,7 +700,7 @@ pub const Owner = struct {
                 fold_builder.pending_fold = queued;
                 var ready = if (current) |item| item.takeCompleted() else null;
                 errdefer if (ready) |*owned| owned.deinit(self.a);
-                try startIndependent(queue, topo, next, input, native_count, authorities, &timing);
+                try startIndependent(queue, topo, next, input, native_count, authorities, &timing, schedule);
                 const fold = ready orelse try fold_builder.fold(children[0..node.children.len], @intCast(ordinal));
                 for (node.children) |child| {
                     authorities[child].?.deinit(self.a);
@@ -645,11 +710,14 @@ pub const Owner = struct {
             };
             authorities[ordinal] = installed;
             nodes[ordinal] = installed.entry;
-            try startIndependent(queue, topo, next, input, native_count, authorities, &timing);
+            std.debug.print("GPU_RECURSION_NODE_SPAN ordinal={d} kind={s} slot={d} start_ns={d} end_ns={d} adopted_ns={d}\n", .{ ordinal, if (node.children.len == 0) "leaf" else if (ordinal == topo.root) "root" else "fold", span_slot, span_start, if (span_end != 0) span_end else Setup.spanNow(), Setup.spanNow() });
+            try startIndependent(queue, topo, next, input, native_count, authorities, &timing, schedule);
         }
         // Registrations, twiddle ownership, public slots, and proof topology
         // keep their original ordinal irrespective of worker completion order.
+        var adopt_timer = try std.time.Timer.start();
         for (nodes) |entry| try self.adopt(entry);
+        adopt_ns = adopt_timer.read();
         return nodes;
     }
 };
@@ -687,6 +755,68 @@ test "leaf install scheduling groups independent parents while preserving canoni
     try std.testing.expectError(error.GpuNativeRecursionInstallTopology, layerOrder(a, &.{ .{ .children = &.{1} }, .{} }));
 }
 
+/// QW3 (STWO_RV64_ADMISSION_FAST): critical-path-first host order. Leaves
+/// still precede folds (a fold needs adopted children), but leaves on the
+/// longest remaining chain to the root come first, siblings stay together
+/// so their parent becomes ready early, the most expensive sibling group
+/// (by child proof bytes) leads, and inside a group the largest leaf leads.
+/// Canonical ordinals and topology are unchanged; this is a permutation.
+fn criticalOrder(a: std.mem.Allocator, nodes: []const D.RecursionNode, root: usize, cost: []const u64) ![]usize {
+    if (cost.len != nodes.len or root >= nodes.len) return error.GpuNativeRecursionInstallTopology;
+    const order = try a.alloc(usize, nodes.len);
+    errdefer a.free(order);
+    const info = try a.alloc(struct { level: usize = 0, dist: usize = 0, parent: usize = 0, group: u64 = 0 }, nodes.len);
+    defer a.free(info);
+    @memset(info, .{});
+    for (nodes, 0..) |node, ordinal| {
+        order[ordinal] = ordinal;
+        info[ordinal].parent = ordinal;
+        for (node.children) |child| {
+            if (child >= ordinal) return error.GpuNativeRecursionInstallTopology;
+            info[ordinal].level = @max(info[ordinal].level, info[child].level + 1);
+        }
+    }
+    var ordinal = nodes.len;
+    while (ordinal > 0) {
+        ordinal -= 1;
+        var group: u64 = 0;
+        for (nodes[ordinal].children) |child| {
+            info[child].parent = ordinal;
+            info[child].dist = info[ordinal].dist + 1;
+            group +|= cost[child];
+        }
+        for (nodes[ordinal].children) |child| info[child].group = group;
+    }
+    const Ctx = struct {
+        info: @TypeOf(info),
+        cost: []const u64,
+        fn before(c: @This(), x: usize, y: usize) bool {
+            const p = c.info[x];
+            const q = c.info[y];
+            if (p.level != q.level) return p.level < q.level;
+            if (p.dist != q.dist) return p.dist > q.dist;
+            if (p.group != q.group) return p.group > q.group;
+            if (p.parent != q.parent) return p.parent < q.parent;
+            if (c.cost[x] != c.cost[y]) return c.cost[x] > c.cost[y];
+            return x < y;
+        }
+    };
+    std.mem.sort(usize, order, Ctx{ .info = info, .cost = cost }, Ctx.before);
+    return order;
+}
+
+test "critical order keeps siblings together and leads with the costliest group" {
+    const a = std.testing.allocator;
+    const nodes = [_]D.RecursionNode{ .{}, .{}, .{ .children = &.{ 0, 1 } }, .{}, .{}, .{ .children = &.{ 3, 4 } }, .{}, .{ .children = &.{ 2, 5, 6 } } };
+    const order = try criticalOrder(a, &nodes, 7, &.{ 1, 2, 0, 5, 1, 0, 9, 0 });
+    defer a.free(order);
+    // Leaves 3,4 (group 6) then 1,0 (group 3) at depth 2, then 6 at depth 1.
+    try std.testing.expectEqualSlices(usize, &.{ 3, 4, 1, 0, 6, 2, 5, 7 }, order);
+    var seen: [8]bool = @splat(false);
+    for (order) |i| seen[i] = true;
+    for (seen) |x| try std.testing.expect(x);
+}
+
 /// A physical request may have a slow leaf at the front. Complete whichever
 /// ready worker can free its host budget first. The generation check covers
 /// a notification arriving after the scan and before entering the futex.
@@ -710,9 +840,20 @@ fn firstCompleted(queue: []Setup.NodePreparation, epoch: *std.atomic.Value(u32),
 /// Start future ordinals only after all their input authorities exist. Independent
 /// leaves can always overlap. Folds share a wave only once their children have
 /// been adopted; each topology child has exactly one consuming parent.
-fn startIndependent(queue: []Setup.NodePreparation, topo: *const D.Topology, next: []const usize, input: RC.RecipeInputs, native_count: usize, authorities: []?Setup.Installed, timing: *Setup.InstallTiming) !void {
+fn startIndependent(queue: []Setup.NodePreparation, topo: *const D.Topology, next: []const usize, input: RC.RecipeInputs, native_count: usize, authorities: []?Setup.Installed, timing: *Setup.InstallTiming, folds_first: bool) !void {
+    // QW3: a fold whose children are adopted takes a free slot before any
+    // further leaf, so L1/L2 folds finish during the leaf phase.
+    if (folds_first) try startPass(queue, topo, next, input, native_count, authorities, true);
+    try startPass(queue, topo, next, input, native_count, authorities, false);
+    var used: usize = 0;
+    for (queue) |*slot| used += @intFromBool(slot.lease != null);
+    timing.max_ready = @max(timing.max_ready, used);
+}
+
+fn startPass(queue: []Setup.NodePreparation, topo: *const D.Topology, next: []const usize, input: RC.RecipeInputs, native_count: usize, authorities: []?Setup.Installed, folds_only: bool) !void {
     for (next) |i| {
         const node = topo.nodes[i];
+        if (folds_only and node.children.len == 0) continue;
         var free: ?*Setup.NodePreparation = null;
         var exists = false;
         for (queue) |*slot| {
@@ -740,9 +881,6 @@ fn startIndependent(queue: []Setup.NodePreparation, topo: *const D.Topology, nex
         }
         if (slot.lease == null) break;
     }
-    var used: usize = 0;
-    for (queue) |*slot| used += @intFromBool(slot.lease != null);
-    timing.max_ready = @max(timing.max_ready, used);
 }
 
 fn leafInput(topo: *const D.Topology, node: D.RecursionNode, input: RC.RecipeInputs, native_count: usize) !Setup.LeafInput {
@@ -857,6 +995,95 @@ fn leafFor(entry: *const Outer.NodeClasses.Entry, shape: Seed.Shape, wire_bytes:
         .image_words = std.math.cast(u32, (try Seed.Layout.of(shape)).words) orelse return error.GnNodeChildRegion,
         .tail_seeds = entry.tail,
         .output_words = std.math.cast(u32, entry.staged.expected.len) orelse return error.GnNodeChildRegion,
+    };
+}
+
+/// QW4: keep up to `depth` install jobs queued on one worker (its mailbox
+/// takes one while it runs another) and wait for them once. Jobs keep their
+/// submission order. Every queued job is drained, even after an error.
+pub fn Pipe(comptime J: type) type {
+    return struct {
+        const Self = @This();
+        const depth = 3;
+        const Slot = struct {
+            job: J = undefined,
+            live: bool = false,
+            event: std.Thread.ResetEvent = .{},
+            result: anyerror!void = {},
+            fn call(raw: *anyopaque, c: api.Completion) void {
+                const slot: *Slot = @ptrCast(@alignCast(raw));
+                slot.result = c.result;
+                slot.event.set();
+            }
+        };
+        a: std.mem.Allocator,
+        slots: [depth]Slot = @splat(.{}),
+        next: usize = 0,
+
+        fn release(self: *Self, slot: *Slot) void {
+            if (@hasDecl(J, "deinit")) slot.job.deinit(self.a);
+            slot.live = false;
+        }
+
+        fn retire(self: *Self, slot: *Slot) !void {
+            if (!slot.live) return;
+            slot.event.wait();
+            const result = slot.result;
+            self.release(slot);
+            return result;
+        }
+
+        /// Takes ownership of `job` (deinit on every path).
+        pub fn submit(self: *Self, worker: *W.Worker, job: J) !void {
+            var owned = job;
+            const slot = &self.slots[self.next % depth];
+            self.retire(slot) catch |err| {
+                if (@hasDecl(J, "deinit")) owned.deinit(self.a);
+                return err;
+            };
+            slot.* = .{ .job = owned, .live = true };
+            while (true) {
+                worker.submit(api.Job.from(J, &slot.job), .{ .ctx = slot, .done = Slot.call }) catch |err| {
+                    if (err != error.WorkerBusy) {
+                        self.release(slot);
+                        return err;
+                    }
+                    // Oldest other queued job first; else the worker is busy
+                    // with someone else's job.
+                    var waited = false;
+                    for (1..depth) |back| {
+                        const other = &self.slots[(self.next + back) % depth];
+                        if (other.live) {
+                            self.retire(other) catch |e| {
+                                self.release(slot);
+                                return e;
+                            };
+                            waited = true;
+                            break;
+                        }
+                    }
+                    if (!waited) std.Thread.sleep(20 * std.time.ns_per_us);
+                    continue;
+                };
+                break;
+            }
+            self.next += 1;
+        }
+
+        pub fn finish(self: *Self) !void {
+            var first: anyerror!void = {};
+            for (0..depth) |back| {
+                const slot = &self.slots[(self.next + back) % depth];
+                self.retire(slot) catch |err| {
+                    if (first) |_| first = err else |_| {}
+                };
+            }
+            return first;
+        }
+
+        pub fn drain(self: *Self) void {
+            self.finish() catch {};
+        }
     };
 }
 

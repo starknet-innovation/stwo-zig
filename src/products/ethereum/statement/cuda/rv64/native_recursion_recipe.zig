@@ -13,6 +13,16 @@ const Authority = @typeInfo(@FieldType(Outer.PrestageInput, "key")).pointer.chil
 const Q = std.meta.Child(@FieldType(Outer.PrestageInput, "expected"));
 const Context = @typeInfo(@FieldType(Outer.PrestageInput, "graph")).pointer.child;
 const Pools = @import("stwo_prover_engine").work_pool;
+const Budget = @import("recursion_preparation_budget.zig");
+
+/// QW7: one monotonic origin per buildClasses call, so per-node start/end
+/// stamps from slots and the coordinator share a time base.
+pub var span_origin: ?std.time.Instant = null;
+pub fn spanNow() u64 {
+    const origin = span_origin orelse return 0;
+    const now = std.time.Instant.now() catch return 0;
+    return now.since(origin);
+}
 
 const output_count: usize = 8;
 
@@ -137,6 +147,8 @@ pub const NodePreparation = struct {
     private_timing: InstallTiming = .{},
     done: std.atomic.Value(bool) = .init(false),
     completion_epoch: ?*std.atomic.Value(u32) = null,
+    span_start_ns: u64 = 0,
+    span_end_ns: u64 = 0,
 
     pub fn workerCount() usize {
         const pool = Pools.currentScopedPool() orelse return 1;
@@ -157,11 +169,13 @@ pub const NodePreparation = struct {
     fn begin(self: *NodePreparation, ordinal: usize) !void {
         std.debug.assert(self.lease == null and self.result == null and self.fold_graph == null and self.fold_err == null);
         const pool = Pools.currentScopedPool() orelse return;
-        self.lease = pool.acquire(try Pools.WorkerBudget.init(@min(@import("recursion_preparation_budget.zig").slotWorkersFromEnv(), pool.workerCount()))) catch |err| switch (err) {
+        self.lease = pool.acquire(try Pools.WorkerBudget.init(@min(Budget.slotWorkersFromEnv(), pool.workerCount()))) catch |err| switch (err) {
             error.WorkerBudgetUnavailable => return,
             else => return err,
         };
         self.done.store(false, .monotonic);
+        self.span_start_ns = spanNow();
+        self.span_end_ns = 0;
         self.pool = pool;
         self.ordinal = ordinal;
         errdefer self.join();
@@ -174,6 +188,7 @@ pub const NodePreparation = struct {
 
     fn run(self: *NodePreparation) void {
         defer if (self.completion_epoch) |epoch| {
+            self.span_end_ns = spanNow();
             self.done.store(true, .release);
             _ = epoch.fetchAdd(1, .release);
             std.Thread.Futex.wake(epoch, 1);
@@ -404,8 +419,11 @@ pub const FixedAdmission = struct {
     lock: std.Thread.Mutex = .{},
     prepared: usize = 0,
     commit_ns: u64 = 0,
+    hash_ns: u64 = 0,
+    lock_wait_ns: u64 = 0,
 
     fn bind(self: *FixedAdmission, class: [32]u8, pp: *const Columns, overlapped: bool) !Committed {
+        if (Budget.fast("FIXED_UNLOCKED")) return self.bindUnlocked(class, pp, overlapped);
         self.lock.lock();
         defer self.lock.unlock();
         var timer = try std.time.Timer.start();
@@ -418,6 +436,38 @@ pub const FixedAdmission = struct {
             null;
         const hit = if (key) |digest| self.roots.find(digest) else null;
         self.roots.lookup_ns += timer.lap();
+        const root = hit orelse blk: {
+            const committed = try self.prover.fixedRootForInstall(self.a, pp, self.capacity);
+            if (key) |digest| self.roots.remember(digest, committed);
+            self.commit_ns += timer.lap();
+            break :blk committed;
+        };
+        if (overlapped) self.prepared += 1;
+        return .{ .columns = pp, .root = root };
+    }
+
+    /// QW2 (STWO_RV64_ADMISSION_FAST): the same RootCache key and decision
+    /// rule as `bind`, but the SHA-256 column digest (pure, parallel over
+    /// columns on the slot's pool) runs before the lock. The lock covers only
+    /// the class history, find/remember and the single worker-0 commit.
+    fn bindUnlocked(self: *FixedAdmission, class: [32]u8, pp: *const Columns, overlapped: bool) !Committed {
+        const wants = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            break :blk self.roots.wantsDigest(class);
+        };
+        var timer = try std.time.Timer.start();
+        var raw: [pp.columns.len][]const u32 = undefined;
+        for (&raw, pp.columns) |*words, column|
+            words.* = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(column.values));
+        const key = if (wants) try RootCache.inputKey(self.a, Recipe.protocol.domainName(), &raw) else null;
+        const hash_ns = timer.lap();
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.lock_wait_ns += timer.lap();
+        self.hash_ns += hash_ns;
+        const hit = if (key) |digest| self.roots.find(digest) else null;
+        self.roots.lookup_ns += hash_ns + timer.lap();
         const root = hit orelse blk: {
             const committed = try self.prover.fixedRootForInstall(self.a, pp, self.capacity);
             if (key) |digest| self.roots.remember(digest, committed);
