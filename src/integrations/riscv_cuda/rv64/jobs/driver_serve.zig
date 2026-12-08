@@ -132,6 +132,7 @@ pub const Service = struct {
         const rshape_hook = recursion.vtable.shape orelse return error.GpuNativeRecursionShapeHookMissing;
         const shapes = try a.alloc(Shape, blocks.len);
         var made: usize = 0;
+        var shape_timer = std.time.Timer.start() catch unreachable;
         errdefer {
             for (shapes[0..made]) |*s| freeShape(a, s);
             a.free(shapes);
@@ -174,6 +175,7 @@ pub const Service = struct {
         // upper bound. [M] gn-bind rev3 26235156 (4 segments, 2 GPUs): the
         // bound 64 asked 32 x 433M = 13.87G main_resident words per GPU
         // (GpuNativeMemoryPlanExceedsDevice); the shapes need 2 x 433M.
+        std.debug.print("GPU_ADMISSION_SHAPES shapes_ns={d}\n", .{shape_timer.read()});
         var sized = config;
         sized.max_segments = 0;
         sized.max_truths = 0;

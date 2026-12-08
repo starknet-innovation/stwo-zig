@@ -249,12 +249,17 @@ pub const Owner = struct {
             a.free(self.lanes);
         }
         for (self.lanes, workers) |*l, w| l.* = .{ .worker = w };
+        var stamp_timer = std.time.Timer.start() catch unreachable;
+        var stamps: [6]u64 = @splat(0);
+        defer std.debug.print("GPU_ADMISSION_DRIVER_PHASES native_warm_ns={d} recursion_warm_ns={d} resources_ns={d} lanes_ns={d} installed_hooks_ns={d}\n", .{ stamps[0], stamps[1] -| stamps[0], stamps[2] -| stamps[1], stamps[3] -| stamps[2], stamps[4] -| stamps[3] });
         // 1. classes (install time only). Sealed after the `installed` hooks
         // below: graphs that bake arena addresses are captured only once the
         // plan arena exists (warm runs on the worker's pre-plan arena, which
         // installPlanArena frees).
         try native.vtable.warm(native.ctx, &self.classes);
+        stamps[0] = stamp_timer.read();
         try recursion.vtable.warm(recursion.ctx, &self.classes);
+        stamps[1] = stamp_timer.read();
         if (native.vtable.batch_pinned_words) |h| self.config.batch_pinned_words = @max(self.config.batch_pinned_words, try h(native.ctx));
         var peaks = self.classPeaks();
         if (config.prewarm_resources) {
@@ -301,6 +306,7 @@ pub const Owner = struct {
         } else {
             for (workers) |w| _ = try w.releaseUnclaimed();
         }
+        stamps[2] = stamp_timer.read();
         // 2. peer access + per-GPU resources on each worker thread
         var ordinals: [G.max_devices]u32 = undefined;
         for (workers, 0..) |w, d| {
@@ -348,6 +354,7 @@ pub const Owner = struct {
             try self.installLane(l, inputs, d);
         }
         self.config.reclaimable = null;
+        stamps[3] = stamp_timer.read();
         // 3. per-class captures over the installed plan, then seal.
         var info = G.Installed{ .devices = @intCast(workers.len) };
         for (self.lanes, 0..) |l, d| {
@@ -356,6 +363,7 @@ pub const Owner = struct {
         }
         if (native.vtable.installed) |hook| try hook(native.ctx, &self.classes, &info);
         if (recursion.vtable.installed) |hook| try hook(recursion.ctx, &self.classes, &info);
+        stamps[4] = stamp_timer.read();
         self.classes.seal();
         self.installed = true;
     }
