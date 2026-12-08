@@ -219,7 +219,13 @@ pub const Source = struct {
         if (self.guest != null) {
             // Up to three node graphs can prepare concurrently. Their inner
             // assignment and FIXED work share the configured request CPU budget.
-            self.setup_pool = try createPool(a, workers);
+            // Opt-in admission CPU scaling: size the setup pool from the
+            // cgroup quota (STWO_RV64_ADMISSION_CPU_SCALE) or an explicit
+            // STWO_RV64_ADMISSION_SETUP_WORKERS; control keeps `workers`.
+            const scaled = @import("../recursion_preparation_budget.zig").Scale.fromEnv().setupWorkers();
+            const setup_workers = scaled orelse workers;
+            if (scaled != null) std.debug.print("GPU_ADMISSION_SETUP_POOL workers={d} request_workers={d}\n", .{ setup_workers, workers });
+            self.setup_pool = try createPool(a, setup_workers);
             return self;
         }
         var pools: [3]*engine.work_pool.WorkPool = undefined;

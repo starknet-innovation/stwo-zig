@@ -157,7 +157,7 @@ pub const NodePreparation = struct {
     fn begin(self: *NodePreparation, ordinal: usize) !void {
         std.debug.assert(self.lease == null and self.result == null and self.fold_graph == null and self.fold_err == null);
         const pool = Pools.currentScopedPool() orelse return;
-        self.lease = pool.acquire(try Pools.WorkerBudget.init(2)) catch |err| switch (err) {
+        self.lease = pool.acquire(try Pools.WorkerBudget.init(@min(@import("recursion_preparation_budget.zig").slotWorkersFromEnv(), pool.workerCount()))) catch |err| switch (err) {
             error.WorkerBudgetUnavailable => return,
             else => return err,
         };
