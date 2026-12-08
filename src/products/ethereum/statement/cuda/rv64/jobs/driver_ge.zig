@@ -421,6 +421,9 @@ pub const Source = struct {
                 const started = !complete and session.canBeginWindow();
                 if (started) try session.beginWindow();
                 const publication_start = timer.read();
+                if (segments == 0) if (S.admission_started) |started| if (std.time.Instant.now()) |now| {
+                    std.debug.print("GPU_PREGPU_FIRST_SEGMENT block={d} since_admission_ns={d}\n", .{ b.number, now.since(started) });
+                } else |_| {};
                 try feed.segment(.{
                     .segment = segments,
                     .guest_window = .{ .initial = initial, .terminal = state },
@@ -480,7 +483,9 @@ pub const Source = struct {
         var segments: std.ArrayList(G.GuestDiscovery.Segment) = .empty;
         defer segments.deinit(self.a);
         const strict = (try CPU.rv64_native_policy.current()).strictRoster();
-        const early = if (self.setup_pool) |pool| EarlySetup.create(self.a, @min(self.fixed_setup_bytes, 256 << 20), max_segments, &b.image.authority, b.program.identity, &self.metadata, &self.fixed_tables.?.host, pool) catch null else null;
+        const early = if (Budget.pregpu("EARLY_SETUP"))
+            EarlySetup.createQueued(self.a, envUnsigned("STWO_RV64_PREGPU_EARLY_BYTES", 8 << 30) catch (8 << 30), max_segments, &b.image.authority, b.program.identity, &self.metadata, &self.fixed_tables.?.host, envUnsigned("STWO_RV64_PREGPU_EARLY_WORKERS", 6) catch 6) catch null
+        else if (self.setup_pool) |pool| EarlySetup.create(self.a, @min(self.fixed_setup_bytes, 256 << 20), max_segments, &b.image.authority, b.program.identity, &self.metadata, &self.fixed_tables.?.host, pool) catch null else null;
         errdefer if (early) |setup| setup.destroy();
         while (segments.items.len < max_segments) {
             const initial = device.current;

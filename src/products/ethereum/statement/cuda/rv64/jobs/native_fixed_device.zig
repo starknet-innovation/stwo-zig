@@ -13,6 +13,7 @@ const Pools = Engine.work_pool;
 const HostBudget = Engine.host_budget_allocator.SharedHostBudget;
 const FixedSeed = Jobs.native_fixed_seed;
 const Column = @import("stwo_prover_engine").pcs.ColumnEvaluation;
+const Budget = @import("../recursion_preparation_budget.zig");
 
 pub const Tables = struct {
     host: CpuSetup.FixedTables,
@@ -66,6 +67,16 @@ pub const Device = struct {
             if (seal.source_root == null or seal.words > limit) continue;
             try keys.append(a, seal.key);
         }
+        // STWO_RV64_ADMISSION_PREGPU (NATIVE_CARRY): CPU FIXED regions are
+        // keyed by their complete recipe custody (program, suite, physical
+        // declaration) and may survive too, after the truths and tables.
+        if (Budget.pregpu("NATIVE_CARRY")) {
+            var cpu = self.sealed.valueIterator();
+            while (cpu.next()) |seal| {
+                if (seal.source_root != null or seal.words > limit) continue;
+                try keys.append(a, seal.key);
+            }
+        }
         return keys.toOwnedSlice(a);
     }
 
@@ -97,6 +108,10 @@ pub const Device = struct {
         if (stable_regions) {
             if (source_beta != null) {
                 job.require_resident = try self.worker.claimCarried(key, job.regionWords());
+            } else if (Budget.pregpu("NATIVE_CARRY") and try self.worker.claimCarried(key, job.regionWords())) {
+                // The previous epoch's region of this exact recipe: only its
+                // root is read back (the commit is not redone).
+                job.require_resident = true;
             } else {
                 const cache = &self.tables.coefficients;
                 const image = try job.sharedImage(cache);
@@ -152,8 +167,88 @@ pub const EarlySetup = struct {
     used: std.atomic.Value(usize) = .init(0),
     work_ns: u64 = 0,
     join_ns: u64 = 0,
+    /// STWO_RV64_ADMISSION_PREGPU (EARLY_SETUP): every offer is queued and
+    /// prepared by `queue_threads` dedicated threads (no offer is dropped).
+    queue: ?*Queue = null,
 
     const Prepared = struct { declaration: Declaration, setup: CpuSetup };
+    const Queue = struct {
+        mutex: std.Thread.Mutex = .{},
+        cond: std.Thread.Condition = .{},
+        items: std.ArrayListUnmanaged(struct { ordinal: usize, declaration: Declaration }) = .empty,
+        closed: bool = false,
+        threads: []std.Thread = &.{},
+        joined: bool = false,
+        work_ns: std.atomic.Value(u64) = .init(0),
+        /// Per ordinal: offered, and its preparation settled (either way).
+        queued: []bool = &.{},
+        settled: []std.Thread.ResetEvent = &.{},
+    };
+
+    /// Queue mode (see `queue`): `workers` threads, a larger host budget.
+    pub fn createQueued(a: std.mem.Allocator, limit: usize, len: usize, authority: *const ProgramAuthority, identity: [32]u8, metadata: *const Metadata.Cache, tables: *const CpuSetup.FixedTables, workers: usize) !*EarlySetup {
+        const self = try a.create(EarlySetup);
+        errdefer a.destroy(self);
+        const slots = try a.alloc(?Prepared, len);
+        errdefer a.free(slots);
+        @memset(slots, null);
+        const queue = try a.create(Queue);
+        errdefer a.destroy(queue);
+        queue.* = .{};
+        queue.queued = try a.alloc(bool, len);
+        errdefer a.free(queue.queued);
+        @memset(queue.queued, false);
+        queue.settled = try a.alloc(std.Thread.ResetEvent, len);
+        errdefer a.free(queue.settled);
+        @memset(queue.settled, .{});
+        self.* = .{ .a = a, .budget = try HostBudget.createRetainingParent(a, limit), .authority = authority, .metadata = metadata, .tables = tables, .identity = identity, .lease = null, .slots = slots, .queue = queue };
+        errdefer self.budget.destroy();
+        queue.threads = try a.alloc(std.Thread, @max(workers, 1));
+        var made: usize = 0;
+        errdefer {
+            self.closeQueue(made);
+            a.free(queue.threads);
+        }
+        for (queue.threads) |*t| {
+            t.* = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, queueMain, .{self});
+            made += 1;
+        }
+        return self;
+    }
+
+    fn queueMain(self: *EarlySetup) void {
+        const q = self.queue.?;
+        while (true) {
+            q.mutex.lock();
+            while (q.items.items.len == 0 and !q.closed) q.cond.wait(&q.mutex);
+            if (q.items.items.len == 0) {
+                q.mutex.unlock();
+                return;
+            }
+            const item = q.items.orderedRemove(0);
+            q.mutex.unlock();
+            defer q.settled[item.ordinal].set();
+            var timer = std.time.Timer.start() catch continue;
+            const setup = prepareCpu(self.budget.allocator(), self.authority, self.identity, item.declaration, self.metadata, self.tables) catch {
+                _ = q.work_ns.fetchAdd(timer.read(), .monotonic);
+                continue;
+            };
+            self.slots[item.ordinal] = .{ .declaration = item.declaration, .setup = setup };
+            _ = q.work_ns.fetchAdd(timer.read(), .monotonic);
+            _ = @atomicRmw(usize, &self.built, .Add, 1, .monotonic);
+        }
+    }
+
+    fn closeQueue(self: *EarlySetup, threads: usize) void {
+        const q = self.queue.?;
+        q.mutex.lock();
+        q.closed = true;
+        q.cond.broadcast();
+        q.mutex.unlock();
+        if (q.joined) return;
+        for (q.threads[0..threads]) |t| t.join();
+        q.joined = true;
+    }
 
     pub fn create(a: std.mem.Allocator, limit: usize, len: usize, authority: *const ProgramAuthority, identity: [32]u8, metadata: *const Metadata.Cache, tables: *const CpuSetup.FixedTables, pool: *Pools.WorkPool) !*EarlySetup {
         var lease = try pool.acquire(try Pools.WorkerBudget.init(2));
@@ -168,6 +263,17 @@ pub const EarlySetup = struct {
     }
 
     pub fn offer(self: *EarlySetup, ordinal: usize, decl: Declaration) void {
+        if (self.queue) |q| {
+            std.debug.assert(ordinal < self.slots.len and ordinal > 0);
+            q.mutex.lock();
+            defer q.mutex.unlock();
+            if (q.closed) return;
+            if (q.queued[ordinal]) return;
+            q.items.append(self.a, .{ .ordinal = ordinal, .declaration = decl }) catch return;
+            q.queued[ordinal] = true;
+            q.cond.signal();
+            return;
+        }
         std.debug.assert(ordinal < self.slots.len and ordinal > 0 and self.lease != null);
         if (!self.group.isDone()) return;
         self.joinWave();
@@ -192,6 +298,15 @@ pub const EarlySetup = struct {
     }
 
     pub fn finish(self: *EarlySetup) void {
+        if (self.queue) |q| {
+            // No new offers; queued preparations keep running and `take`
+            // waits for its own ordinal (discovery is not held back).
+            q.mutex.lock();
+            q.closed = true;
+            q.cond.broadcast();
+            q.mutex.unlock();
+            return;
+        }
         if (self.lease) |*lease| {
             var timer = std.time.Timer.start() catch null;
             self.joinWave();
@@ -205,6 +320,11 @@ pub const EarlySetup = struct {
     // ordinal once. A different declaration uses the ordinary setup path.
     pub fn take(self: *EarlySetup, ordinal: usize, decl: Declaration) ?CpuSetup {
         std.debug.assert(self.lease == null);
+        if (self.queue) |q| if (q.queued[ordinal]) {
+            var timer = std.time.Timer.start() catch null;
+            q.settled[ordinal].wait();
+            if (timer) |*clock| _ = @atomicRmw(u64, &self.join_ns, .Add, clock.read(), .monotonic);
+        };
         const slot = &(self.slots[ordinal]);
         const value = slot.* orelse return null;
         if (!std.meta.eql(value.declaration, decl)) return null;
@@ -215,6 +335,15 @@ pub const EarlySetup = struct {
 
     pub fn destroy(self: *EarlySetup) void {
         self.finish();
+        if (self.queue) |q| {
+            self.closeQueue(q.threads.len);
+            self.a.free(q.threads);
+            q.items.deinit(self.a);
+            self.a.free(q.queued);
+            self.a.free(q.settled);
+            self.a.destroy(q);
+            self.queue = null;
+        }
         for (self.slots) |*slot| if (slot.*) |*value| value.setup.deinit();
         self.budget.destroy();
         self.a.free(self.slots);
@@ -222,6 +351,7 @@ pub const EarlySetup = struct {
     }
 
     pub fn report(self: *EarlySetup, block: u64) void {
+        if (self.queue) |q| self.work_ns = q.work_ns.load(.monotonic);
         std.debug.print("GPU_GUEST_EARLY_FIXED block={d} prepared={d} reused={d} host_peak_bytes={d} work_ns={d} join_ns={d}\n", .{
             block, self.built, self.used.load(.monotonic), self.budget.snapshot().peak_host_bytes, self.work_ns, self.join_ns,
         });

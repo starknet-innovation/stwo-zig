@@ -31,6 +31,9 @@
 const std = @import("std");
 /// STWO_RV64_ADMISSION_PREGPU (LANES): free lane resources kept across epochs.
 pub const releaseKeptLanes = @import("driver_install.zig").releaseKeptLanes;
+/// Instrumentation: when the current ticket's admission began (the capture
+/// source reports its first published segment against it).
+pub var admission_started: ?std.time.Instant = null;
 const G = @import("gpu_native.zig");
 const W = @import("worker.zig");
 const O = @import("ops.zig");
@@ -471,6 +474,7 @@ pub fn serveSpoolWith(a: std.mem.Allocator, spool_path: []const u8, init_ns: u64
             }
             var out = try spool.proofDir(n.stem, n.block);
             var admission_timer = try std.time.Timer.start();
+            admission_started = std.time.Instant.now() catch null;
             const svc = admission.resolve(admission.ctx, n.block) catch |err| {
                 out.close();
                 try spool.refuse(n.stem, err, null);
