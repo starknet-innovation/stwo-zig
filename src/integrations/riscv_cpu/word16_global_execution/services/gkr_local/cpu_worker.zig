@@ -146,7 +146,10 @@ pub fn publicClaims(request: P.Request, plan: *const Components.Plan, shared: Ma
         .core => |role| if (role == .initial or role == .terminal) {
             const initial = role == .initial;
             const expected = try @import("expected_boundary.zig").claim(if (initial) request.base.memory.initial else request.base.memory.terminal, initial, shared.ram);
-            if (!claims[slot.claim_offset].eql(expected)) return error.WideCpuPublicRamMismatch;
+            if (!claims[slot.claim_offset].eql(expected)) {
+                std.debug.print("RV64_PUBLIC_RAM_MISMATCH side={s} cells={d}\n", .{ if (initial) "initial" else "terminal", (if (initial) request.base.memory.initial else request.base.memory.terminal).len });
+                return error.WideCpuPublicRamMismatch;
+            }
         },
         else => {},
     };

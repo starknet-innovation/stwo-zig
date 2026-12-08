@@ -307,6 +307,10 @@ pub fn verifyAndSealFor(version: @import("chain.zig").Version, a: std.mem.Alloca
         initialized += 1;
     }
     const digest = try manifestDigest(version, execution, entries);
+    if (std.posix.getenv("STWO_RV64_SEAL_DEBUG") != null) {
+        std.debug.print("RV64_SEAL_DEBUG receiver version={s} digest={x}\n", .{ @tagName(version), digest });
+        for (entries, 0..) |entry, k| std.debug.print("RV64_SEAL_DEBUG receiver root{d}={x} local={}\n", .{ k, entry.scope.main, entry.local != null });
+    }
     return .{ .entries = entries, .digest = digest, .shared = drawShared(digest) };
 }
 
