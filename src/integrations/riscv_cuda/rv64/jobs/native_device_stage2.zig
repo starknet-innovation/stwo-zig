@@ -300,7 +300,7 @@ pub const FlatScript = struct {
         defer pool.deinit(a);
         var launches: std.ArrayListUnmanaged(Launch) = .empty;
         errdefer launches.deinit(a);
-        const B = struct {
+        const ChainBuilder = struct {
             a: std.mem.Allocator,
             ops: *std.ArrayListUnmanaged(u32),
             pool: *std.ArrayListUnmanaged(u8),
@@ -331,7 +331,7 @@ pub const FlatScript = struct {
                 self.first = at;
             }
         };
-        var b = B{ .a = a, .ops = &ops, .pool = &pool, .launches = &launches };
+        var b = ChainBuilder{ .a = a, .ops = &ops, .pool = &pool, .launches = &launches };
         for (roster, entries, 0..) |r, e, k| {
             if (r.segment != null and r.truth != null) return error.NativeSealRosterRootAmbiguous;
             // rho_k
