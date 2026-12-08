@@ -435,3 +435,88 @@ test "seed program: partial child construction releases every allocation" {
         }
     }.run, .{});
 }
+
+test "seed program: shape-keyed fold binds child identity and FIXED root per proof" {
+    const t = std.testing;
+    const a = t.allocator;
+    var c0: Synthetic = undefined;
+    try c0.init(a, 1, 128);
+    defer c0.deinit(a);
+    var c1: Synthetic = undefined;
+    try c1.init(a, 2, 128);
+    defer c1.deinit(a);
+    const n_out: u32 = 2;
+    const ids = [2]Schema.Hash{ @splat(0x11), @splat(0x22) };
+    const roots_at: usize = 14 + 1 + 16;
+    const roots = [2]Schema.Hash{ c0.image[roots_at..][0..8].*, c1.image[roots_at..][0..8].* };
+    var blank = [_]Schema.ChildClass{
+        .{ .shape = c0.shape, .wire_words = 128, .n_outputs = n_out, .identity = @splat(0), .fixed_root = @splat(0) },
+        .{ .shape = c1.shape, .wire_words = 128, .n_outputs = n_out, .identity = @splat(0), .fixed_root = @splat(0) },
+    };
+    const tape = try Schema.tapeLength(&blank, 3, a);
+    const n_const = 3;
+    const vars = try a.alloc(u32, tape + n_const);
+    defer a.free(vars);
+    for (vars, 0..) |*v, i| v.* = @intCast(1000 + i);
+    const constants = [_][4]u32{ .{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, .{ 9, 0, 0, 0 } };
+    const profile: Schema.Hash = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const statement = Schema.Statement{ .kind = 1, .domain = 0x1234, .version_word = 2, .n_outputs = 8, .prefix = @splat(3), .identity = @splat(4), .fixed_root = @splat(5), .profile = profile };
+    const shape_program = try Schema.buildFold(a, &blank, 3, vars, &constants, statement);
+    defer shape_program.deinit(a);
+    try t.expect(Schema.childrenBlank(shape_program.words));
+    // The per-binding program the shape program stands in for.
+    var bound_classes = blank;
+    for (&bound_classes, ids, roots) |*c, id, root| {
+        c.identity = id;
+        c.fixed_root = root;
+    }
+    const per_binding = try Schema.buildFold(a, &bound_classes, 3, vars, &constants, statement);
+    defer per_binding.deinit(a);
+    try t.expect(!Schema.childrenBlank(per_binding.words));
+    // Child regions carrying the om31 wire envelope of their authority.
+    var regions: [2][]u32 = undefined;
+    for (&regions, [_][]const u32{ c0.region, c1.region }, ids) |*r, src, id| {
+        r.* = try a.dupe(u32, src);
+        r.*[1] = Schema.wire_magic[0];
+        r.*[2] = Schema.wire_magic[1];
+        @memcpy(r.*[3..11], &profile);
+        @memcpy(r.*[11..19], &id);
+        r.*[19] = n_out;
+        for (r.*[20..][0 .. 4 * n_out], 0..) |*w, i| w.* = @intCast(i + 1);
+    }
+    defer for (regions) |r| a.free(r);
+    const views = [_][]const u32{ regions[0], regions[1] };
+    var outputs: [32]u32 = undefined;
+    var checkpoint: [9]u32 = undefined;
+    const bind: u32 = 0x0306 << 16;
+    // A blank (unbound) program fails closed: it expects the zero identity.
+    try t.expectEqual(bind | @intFromEnum(Schema.BindDetail.identity), Schema.statementHost(shape_program, &views, &outputs, &checkpoint));
+    // Binding the shape program per proof reproduces the per-binding program word for word.
+    const words = try a.dupe(u32, shape_program.words);
+    defer a.free(words);
+    try Schema.bindChildren(words, &ids, &roots);
+    try t.expectEqualSlices(u32, per_binding.words, words);
+    const bound = Schema.Program{ .words = words };
+    try t.expectEqual(@as(u32, 0), Schema.statementHost(bound, &views, &outputs, &checkpoint));
+    var expected_outputs: [32]u32 = undefined;
+    var expected_checkpoint: [9]u32 = undefined;
+    try t.expectEqual(@as(u32, 0), Schema.statementHost(per_binding, &views, &expected_outputs, &expected_checkpoint));
+    try t.expectEqualSlices(u32, &expected_outputs, &outputs);
+    try t.expectEqualSlices(u32, &expected_checkpoint, &checkpoint);
+    // A child proof under another authority identity is refused.
+    regions[1][11] ^= 1;
+    try t.expectEqual(bind | @intFromEnum(Schema.BindDetail.identity), Schema.statementHost(bound, &views, &outputs, &checkpoint));
+    regions[1][11] ^= 1;
+    // A child proof with another FIXED root is refused.
+    regions[0][128 + roots_at] ^= 1;
+    try t.expectEqual(bind | @intFromEnum(Schema.BindDetail.fixed_root), Schema.statementHost(bound, &views, &outputs, &checkpoint));
+    regions[0][128 + roots_at] ^= 1;
+    // Swapped children (same shapes, swapped authorities) are refused.
+    try t.expectEqual(bind | @intFromEnum(Schema.BindDetail.identity), Schema.statementHost(bound, &.{ regions[1], regions[0] }, &outputs, &checkpoint));
+    // A bound program is never silently rebound to other children.
+    const other = [2]Schema.Hash{ @splat(0x33), @splat(0x44) };
+    try t.expectError(error.GnSeedProgramRebind, Schema.bindChildren(words, &other, &roots));
+    // Rebinding to the same children is idempotent.
+    try Schema.bindChildren(words, &ids, &roots);
+    try t.expectEqualSlices(u32, per_binding.words, words);
+}
