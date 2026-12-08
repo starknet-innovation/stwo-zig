@@ -379,7 +379,10 @@ pub const Binding = struct {
         var phase_timer = std.time.Timer.start() catch unreachable;
         var pre_register_ns: u64 = 0;
         var register_ns: u64 = 0;
-        defer std.debug.print("GPU_ADMISSION_INPUTS block={d} pre_register_ns={d} register_ns={d} post_register_ns={d}\n", .{ wb.block, pre_register_ns, register_ns, phase_timer.read() -| pre_register_ns -| register_ns });
+        var keys_ns: u64 = 0;
+        var seal_ns: u64 = 0;
+        var truth_class_ns: u64 = 0;
+        defer std.debug.print("GPU_ADMISSION_INPUTS block={d} pre_register_ns={d} register_ns={d} post_register_ns={d} truth_keys_ns={d} truth_seal_ns={d} truth_class_ns={d}\n", .{ wb.block, pre_register_ns, register_ns, phase_timer.read() -| pre_register_ns -| register_ns, keys_ns, seal_ns, truth_class_ns });
         const inv = self.native.inventories.get(wb.block) orelse return error.GpuNativeInventoryMissing;
         if (self.options.grouped_recursion and inv.fixed_device == null) return error.ServiceGroupRequiresProoflessInstall;
         if (native_keys.len != inv.count()) return error.GpuNativeCaptureSegmentCountChanged;
@@ -402,15 +405,18 @@ pub const Binding = struct {
             try Plan.canonicalTruths(decls, CPU.rv64_native_rungs, classes);
         }
         const suite = CPU.rv64_pcs_suite.Suite.experimentalFold4();
+        const keys_start = phase_timer.read();
         b.keys = if (inv.fixed_device != null) key: {
             if (self.truth_setups) |cache| break :key try cache.acquire(self.a, inv.image, decls);
             break :key try Keys.initProducerTruths(self.a, inv.image, decls, suite, null);
         } else try Keys.initWithSuiteAndCaches(self.a, inv.image, &.{}, decls, true, suite, .{});
+        keys_ns = phase_timer.read() -| keys_start;
         const cpus = try a.alloc(*const NCB.Setup, inv.count());
         for (cpus, 0..) |*setup, i| setup.* = inv.setup(i);
         const expected = try ProductCPU.rv64_ethereum_receiver.expectedFromRequests(inv.image, program.identity, inv.requests, config.max_steps, config.batch_steps, true);
         b.grouped = self.options.grouped_recursion and try groupedTail(b.keys.?.truths, cpus.len);
         const truth_seals: []FixedSeal = if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
+        const seal_start = phase_timer.read();
         if (inv.fixed_device) |device| {
             const keys = try a.alloc(FixedAuthority.ProducerKey, cpus.len);
             for (keys, inv.segs) |*key, seg| key.* = seg.device_key orelse return error.GpuNativeFixedNotWarmed;
@@ -434,6 +440,7 @@ pub const Binding = struct {
             b.fixed = try FixedSet.initWithPreparedCpus(self.a, &inv.fixed_cache, cpus, fixed_cpus, b.keys.?.truths, inv.config);
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .receiver = &b.fixed.? });
         }
+        seal_ns = phase_timer.read() -| seal_start;
         b.native_inputs = try a.alloc(S2.RequestInputs, inv.count());
         const rec = for (self.native.blocks.items) |r| {
             if (r.block == wb.block) break r;
@@ -452,6 +459,7 @@ pub const Binding = struct {
             self.a.destroy(entry.value.class);
         };
         b.truths = try a.alloc(TF.Request, b.keys.?.truths.len);
+        const truth_class_start = phase_timer.read();
         for (b.keys.?.truths, b.truths, 0..) |truth, *out, i| {
             const ordinal = inv.count() + i;
             const authority = if (b.fixed) |*set| set.at(ordinal) else null;
@@ -481,6 +489,7 @@ pub const Binding = struct {
             const class = factory.classes.get(key).?.class;
             std.debug.print("GPU_M8_GN_TRUTH class={s} family={s} log={} calls={} first={} main_words={} inter_words={} comp_words={} compact_per_call={}\n", .{ std.fmt.bytesToHex(key[0..6], .lower), @tagName(truth), class.log, truth.count(), truth.first(), class.mainEvalWords(), class.inter_plan.coefficient_cells, class.composition.coefficientWords(), class.compact_words_per_call });
         }
+        truth_class_ns = phase_timer.read() -| truth_class_start;
         const recipes: ?RC.RecipeInputs = if (inv.fixed_device) |device| .{
             .inventory = &b.inventory.?,
             .cpus = cpus,

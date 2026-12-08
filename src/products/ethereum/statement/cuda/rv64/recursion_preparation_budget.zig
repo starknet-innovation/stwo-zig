@@ -96,8 +96,14 @@ pub fn chooseFast(workers: usize, slot_workers: usize, available_bytes: ?u64, cp
     return .{ .slots = @max(1, @min(fast_max_slots, hw, mem, by_pool)), .pool_workers = workers, .cpu_quota = quota, .memory_headroom = available_bytes };
 }
 
+/// Measured on admission-final-6 (24628590, 25229951, 25229955): process
+/// RSS growth over buildClasses / peak busy slots = 1.9-3.4 GiB, an upper
+/// bound because it includes the adopted classes. QW1 reserves 4 GiB.
+pub const fast_class_reserve: u64 = 4 * gib;
+
 pub fn classReserveBytes() u64 {
-    return (envCount("STWO_RV64_ADMISSION_CLASS_RESERVE_GIB") orelse return class_reserve) * gib;
+    if (envCount("STWO_RV64_ADMISSION_CLASS_RESERVE_GIB")) |n| return n * gib;
+    return if (fast("SLOTS")) fast_class_reserve else class_reserve;
 }
 
 /// Resident set of this process in bytes (Linux /proc/self/statm), for the
