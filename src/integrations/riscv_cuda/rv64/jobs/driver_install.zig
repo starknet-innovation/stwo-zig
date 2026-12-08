@@ -235,6 +235,35 @@ pub fn keepLanes() bool {
     return !std.mem.eql(u8, item, "0");
 }
 
+/// STWO_RV64_M8_MAIN_SPILL=<GiB> (one GPU, admitted roster): when the
+/// request's MAINs leave phase A less than max(<GiB>, phase-A peak), the
+/// main_resident region shrinks to leave it, and segments that do not fit
+/// spill their MAIN to pinned host between Stage1 and Stage2
+/// (driver_memory.spillLayout). Unset/"off": disabled.
+pub fn mainSpillFloorWords() ?u64 {
+    const v = std.posix.getenv("STWO_RV64_M8_MAIN_SPILL") orelse return null;
+    if (v.len == 0 or std.mem.eql(u8, v, "off")) return null;
+    const gib = std.fmt.parseInt(u64, v, 10) catch return null;
+    return gib << 28; // words
+}
+
+/// Pinned host words the spill layout of one admitted roster needs.
+fn rosterSpillWords(a: std.mem.Allocator, cache: *G.ClassCache, roster: []const SlabClass, region: u64) !u64 {
+    var n: usize = 0;
+    for (roster) |r| if (r.id.kind == .native_segment) {
+        n = @max(n, @as(usize, r.id.ordinal) + 1);
+    };
+    const mains = try a.alloc(u64, n);
+    defer a.free(mains);
+    @memset(mains, 0);
+    for (roster) |r| if (r.id.kind == .native_segment) {
+        mains[r.id.ordinal] = (try cache.get(r.key orelse return error.GpuNativeClassNotWarmed)).main_resident_words;
+    };
+    var layout = try M.spillLayout(a, region, mains);
+    defer layout.deinit(a);
+    return layout.host_words;
+}
+
 /// Fresh slab words with STWO_RV64_PREGPU_SLAB_HEADROOM_PCT (default 25) headroom.
 fn slabHeadroom(words: u64) u64 {
     const pct: u64 = if (std.posix.getenv("STWO_RV64_PREGPU_SLAB_HEADROOM_PCT")) |v| (std.fmt.parseInt(u64, v, 10) catch 25) else 25;
@@ -309,6 +338,9 @@ const Lane = struct {
     plan: M.Planned = undefined,
     main: api.DeviceBuffer = undefined,
     retain_main_nodes: bool = false,
+    /// MAIN spill: pinned host words for spilled segment MAINs (0 = no spill).
+    spill_host_words: u64 = 0,
+    spill_host: []u32 = &.{},
     slab: [2]api.DeviceBuffer = undefined,
     mirror: [2][]u32 = .{ &.{}, &.{} },
     done_event: [2]?*anyopaque = .{ null, null },
@@ -443,6 +475,16 @@ pub const Owner = struct {
             const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) config.deferred_persistent_words else 0);
             const capacity = try self.laneCapacity(l.worker, d);
             var inputs = M.Inputs{ .device = @intCast(d), .capacity_words = capacity, .class_cache_words = class_words, .graph_exec_words = config.graph_exec_words, .main_resident_words = main_words, .phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]), .phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]), .slab_words = self.config.slab_words, .reserve_words = config.reserve_words, .arena_cap_words = config.arena_cap_words };
+            l.spill_host_words = 0;
+            if (roster_main) |roster| if (mainSpillFloorWords()) |floor| {
+                if (try M.spillMainWords(inputs, floor)) |region| {
+                    var host: u64 = 0;
+                    for (config.slab_rosters) |r| host = @max(host, try rosterSpillWords(a, &self.classes, r, region));
+                    std.debug.print("GPU_M8_MAIN_SPILL_PLAN device={d} required_words={d} region_words={d} arena_floor_words={d} host_words={d}\n", .{ d, roster.required, region, floor, host });
+                    inputs.main_resident_words = region;
+                    l.spill_host_words = host;
+                }
+            };
             l.plan = self.planLane(l.worker, inputs, d) catch |first| retry: {
                 const err = switch (first) {
                     error.GpuNativeMemoryPlanExceedsDevice, error.GpuNativeMemoryPlanNoArena, error.GpuNativeMemoryPlanPhaseA, error.GpuNativeMemoryPlanPhaseB => if (config.deferred_recursion and self.resources_warmed and !self.deferred_primed) degrade: {
@@ -463,14 +505,14 @@ pub const Owner = struct {
                 std.log.warn("M8 GPU-native memory plan device {d}: {s} (initial capacity {d} words; class cache {d}, main_resident {d}, phase A/B peaks {d}/{d}, slab 2x{d}, graph {d}, reserve {d})", .{ d, @errorName(err), capacity, class_words, main_words, inputs.phase_a_peak_words, inputs.phase_b_peak_words, self.config.slab_words, config.graph_exec_words, config.reserve_words });
                 return err;
             };
-            if (roster_main) |roster| {
+            if (roster_main) |roster| if (l.spill_host_words == 0) {
                 if (try M.withMainNodes(inputs, l.plan, roster.preferred)) |enhanced| {
                     l.plan = enhanced;
                     l.retain_main_nodes = true;
                     inputs.main_resident_words = roster.preferred;
                     std.log.info("GPU main nodes resident words={d}", .{roster.preferred - roster.required});
                 }
-            }
+            };
             attempted += 1;
             try self.installLane(l, inputs, d);
         }
@@ -791,6 +833,13 @@ pub const Owner = struct {
                 try O.check(self.peer_ops.event_create_timed(&l.start_event[p]));
                 try O.check(self.peer_ops.event_create_timed(&l.end_event[p]));
             }
+            if (l.spill_host_words != 0) {
+                var host: ?*anyopaque = null;
+                var spill_timer = std.time.Timer.start() catch unreachable;
+                try O.check(wt.host_alloc(@intCast(l.spill_host_words * 4), &host));
+                l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..@intCast(l.spill_host_words)];
+                std.debug.print("GPU_M8_MAIN_SPILL_HOST device={d} words={d} alloc_ns={d}\n", .{ s.device, l.spill_host_words, spill_timer.read() });
+            }
             if (adopted) std.debug.print("GPU_PREGPU_LANE_KEPT device={d} half_words={d} plan_slab_words={d}\n", .{ s.device, half, l.plan.slab_words });
             marks[3] = lane_timer.read();
             try w.reserveBatches(self.config.max_jobs_per_device, self.config.batch_pinned_words);
@@ -845,6 +894,10 @@ pub const Owner = struct {
                 l.done_event = .{ null, null };
                 l.start_event = .{ null, null };
                 l.end_event = .{ null, null };
+            }
+            if (l.spill_host.len != 0) {
+                try O.check(wt.host_free(l.spill_host.ptr));
+                l.spill_host = &.{};
             }
             if (l.slab_allocated) {
                 l.slab_allocated = false;
