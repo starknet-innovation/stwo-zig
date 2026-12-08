@@ -31,6 +31,7 @@ const ProducerFixed = CPU.rv64_gkr_fixed_authority_set.Producer;
 const FixedAuthority = CPU.rv64_gkr_fixed_authority;
 const FixedSeal = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.native_fixed_seed.Sealed;
 const Execution = CPU.rv64_gkr_execution;
+const Budget = @import("recursion_preparation_budget.zig");
 const Front = @import("ethereum_frontend_component").rv64_air;
 const M = core.fields.m31.M31;
 
@@ -63,6 +64,38 @@ pub const TruthSetups = struct {
         };
     }
 };
+
+/// STWO_RV64_ADMISSION_PREGPU (TRUTH_CACHE): truth classes survive their
+/// block epoch, keyed by the complete truth class key (K.classKey: truth kind,
+/// witness geometry, PCS config and the device FIXED root). A later block
+/// whose truth has the same key adopts the class (its truth authority is
+/// rebound to the current block's) instead of rebuilding it.
+const TruthStore = struct {
+    mutex: std.Thread.Mutex = .{},
+    classes: std.AutoHashMapUnmanaged(G.ClassKey, *K.Class) = .empty,
+    const capacity = 64;
+};
+var truth_store: TruthStore = .{};
+
+fn takeStoredTruth(key: G.ClassKey) ?*K.Class {
+    truth_store.mutex.lock();
+    defer truth_store.mutex.unlock();
+    const entry = truth_store.classes.fetchRemove(key) orelse return null;
+    return entry.value;
+}
+
+/// Service teardown: free every stored truth class.
+pub fn releaseTruthStore(a: std.mem.Allocator) void {
+    truth_store.mutex.lock();
+    defer truth_store.mutex.unlock();
+    var it = truth_store.classes.valueIterator();
+    while (it.next()) |c| {
+        c.*.deinit();
+        a.destroy(c.*);
+    }
+    truth_store.classes.deinit(a);
+    truth_store.classes = .empty;
+}
 
 pub const Options = struct {
     uniform: bool = false,
@@ -464,6 +497,22 @@ pub const Binding = struct {
     }
     pub fn deinit(self: *Binding) void {
         if (self.early_truth) |e| self.discardEarlyTruth(e);
+        if (Budget.pregpu("TRUTH_CACHE")) if (self.binding.truth) |*factory| {
+            // Every request of this epoch has drained: hand the classes to
+            // the store instead of the factory teardown.
+            truth_store.mutex.lock();
+            defer truth_store.mutex.unlock();
+            var keys: std.ArrayListUnmanaged(G.ClassKey) = .empty;
+            defer keys.deinit(self.a);
+            var it = factory.classes.keyIterator();
+            while (it.next()) |k| keys.append(self.a, k.*) catch break;
+            for (keys.items) |k| {
+                if (truth_store.classes.count() >= TruthStore.capacity or truth_store.classes.contains(k)) continue;
+                truth_store.classes.ensureUnusedCapacity(self.a, 1) catch break;
+                const entry = factory.classes.fetchRemove(k) orelse continue;
+                truth_store.classes.putAssumeCapacity(k, entry.value.class);
+            }
+        };
         if (self.deferred) |d| {
             if (!d.joined) d.thread.join();
             self.a.destroy(d);
@@ -756,6 +805,19 @@ pub const Binding = struct {
     fn truthClass(self: *Binding, inv: *const NCB.Inventory, truth: anytype, fixed_root: [32]u8, sealed: ?FixedSeal, authority: ?*const FixedAuthority.Binding, factory: *TF.Factory, added: *std.ArrayListUnmanaged(G.ClassKey)) !G.ClassKey {
         const key = try K.classKey(truth, inv.config, fixed_root);
         if (factory.classes.contains(key)) return key;
+        if (Budget.pregpu("TRUTH_CACHE")) if (takeStoredTruth(key)) |stored| {
+            errdefer {
+                stored.deinit();
+                self.a.destroy(stored);
+            }
+            if (!std.mem.eql(u8, &stored.key, &key) or !std.mem.eql(u8, &stored.fixed_root, &fixed_root)) return error.GpuNativeTruthClassStoreMismatch;
+            if (sealed) |seal| if (stored.source_fixed_root == null or !std.mem.eql(u8, &stored.source_fixed_root.?, &(seal.source_root orelse return error.GpuNativeFixedNotWarmed))) return error.GpuNativeTruthClassStoreMismatch;
+            stored.truth = truth;
+            try factory.addClass(stored, 0);
+            added.appendAssumeCapacity(key);
+            std.debug.print("GPU_PREGPU_TRUTH_CACHE hit class={s}\n", .{std.fmt.bytesToHex(key[0..6], .lower)});
+            return key;
+        };
         const columns = if (authority) |binding| binding.lease.key.tree.coefficients orelse return error.DeviceGkrCoefficientsRequired else &.{};
         const fixed = try self.a.alloc(K.FixedColumn, columns.len);
         defer self.a.free(fixed);
