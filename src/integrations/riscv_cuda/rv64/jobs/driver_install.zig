@@ -155,6 +155,17 @@ pub const Config = struct {
     /// Fixed part of the request pseudo-proof's stage-one region (bytes),
     /// added when any native class declares `stage_one_bytes`.
     stage_one_base_bytes: usize = G.stage_one_base_bytes,
+    /// Admission overlap (STWO_RV64_ADMISSION_OVERLAP2, one GPU): no
+    /// recursion class exists at install. The plan reserves
+    /// `deferred_persistent_words` in the class-cache region for their
+    /// persistent resources and `deferred_pinned_words` per batch parity;
+    /// `Owner.lateRecursion` warms them and fails closed past either bound.
+    deferred_recursion: bool = false,
+    deferred_persistent_words: u64 = 0,
+    deferred_pinned_words: usize = 0,
+    /// Extra checks of every deferred recursion class (the slab's status
+    /// words are laid out before the classes exist).
+    deferred_node_checks: []const G.Check = &.{},
 
     pub const Reclaimable = @import("resources.zig").Reclaimable;
     /// Optional serial install-job peak, queried after class registration.
@@ -263,6 +274,10 @@ pub const Owner = struct {
         try recursion.vtable.warm(recursion.ctx, &self.classes);
         stamps[1] = stamp_timer.read();
         if (native.vtable.batch_pinned_words) |h| self.config.batch_pinned_words = @max(self.config.batch_pinned_words, try h(native.ctx));
+        if (config.deferred_recursion) {
+            if (workers.len != 1) return error.GpuNativeDeferredRecursionMultiGpu;
+            self.config.batch_pinned_words = try std.math.add(usize, self.config.batch_pinned_words, config.deferred_pinned_words);
+        }
         var peaks = self.classPeaks();
         if (config.prewarm_resources) {
             const nr = native.vtable.resources orelse return error.GpuNativeResourceWarmHookMissing;
@@ -337,7 +352,7 @@ pub const Owner = struct {
         errdefer for (self.lanes[0..attempted]) |*l| self.releaseLane(l);
         for (self.lanes, 0..) |*l, d| {
             const main_words = if (config.main_resident_words != 0) config.main_resident_words else if (roster_main) |roster| roster.required else (std.math.mul(u64, largest_main, per_gpu_segments) catch return error.ResourceSizeOverflow);
-            const class_words = try self.classCacheWords(@intCast(d));
+            const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) config.deferred_persistent_words else 0);
             const capacity = try self.laneCapacity(l.worker, d);
             var inputs = M.Inputs{ .device = @intCast(d), .capacity_words = capacity, .class_cache_words = class_words, .graph_exec_words = config.graph_exec_words, .main_resident_words = main_words, .phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]), .phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]), .slab_words = self.config.slab_words, .reserve_words = config.reserve_words, .arena_cap_words = config.arena_cap_words };
             l.plan = self.planLane(l.worker, inputs, d) catch |err| {
@@ -368,6 +383,45 @@ pub const Owner = struct {
         stamps[4] = stamp_timer.read();
         self.classes.seal();
         self.installed = true;
+    }
+
+    /// Admission overlap: the deferred recursion classes join the sealed
+    /// cache between a request's two batches. Fails closed when they exceed
+    /// what the install plan reserved for them (persistent words, phase-B
+    /// arena, pinned batch words are checked by the batch itself).
+    pub fn lateRecursion(self: *Owner) !void {
+        if (!self.config.deferred_recursion) return error.GpuNativeDeferredRecursionNotInstalled;
+        const late = self.recursion.vtable.late orelse return error.GpuNativeDeferredRecursionUnsupported;
+        const Census = struct {
+            words: u64 = 0,
+            fn run(raw: *anyopaque, worker: *W.Worker) anyerror!void {
+                const census: *@This() = @ptrCast(@alignCast(raw));
+                census.words = worker.persistentWords();
+            }
+        };
+        const lane = &self.lanes[0];
+        var before = Census{};
+        try lane.worker.call(.{ .ctx = &before, .run = Census.run });
+        var timer = std.time.Timer.start() catch unreachable;
+        self.classes.reopen();
+        defer self.classes.seal();
+        try late(self.recursion.ctx, &self.classes);
+        const late_ns = timer.read();
+        var after = Census{};
+        try lane.worker.call(.{ .ctx = &after, .run = Census.run });
+        const grown = after.words -| before.words;
+        var peak: u64 = 0;
+        {
+            self.classes.mutex.lock();
+            defer self.classes.mutex.unlock();
+            var it = self.classes.map.valueIterator();
+            while (it.next()) |e| if (e.*.phase_b) {
+                peak = @max(peak, e.*.arena_peak_words);
+            };
+        }
+        std.debug.print("GPU_OVERLAP2_LATE late_ns={d} persistent_before={d} persistent_after={d} reserve={d} phase_b_peak={d} phase_b_words={d} classes={d}\n", .{ late_ns, before.words, after.words, self.config.deferred_persistent_words, peak, lane.plan.phase_b_words, self.classes.count() });
+        if (grown > self.config.deferred_persistent_words) return error.GpuNativeDeferredRecursionExceedsReserve;
+        if (peak > lane.plan.phase_b_words) return error.GpuNativeMemoryPlanPhaseB;
     }
 
     fn planLane(self: *Owner, worker: *W.Worker, input: M.Inputs, device: usize) !M.Planned {

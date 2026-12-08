@@ -70,6 +70,11 @@ pub const InputsHooks = struct {
     installed: ?*const fn (*anyopaque) anyerror!void = null,
     warm: ?*const fn (*anyopaque, *G.ClassCache) anyerror!void = null,
     publish: ?*const fn (*anyopaque, *const G.RequestContext, G.Publication) anyerror!void = null,
+    /// Admission overlap: join the deferred class build (before the
+    /// recursion registry is read), then relayout/warm after its classes
+    /// entered the cache.
+    await_classes: ?*const fn (*anyopaque) anyerror!void = null,
+    late: ?*const fn (*anyopaque, *G.ClassCache) anyerror!void = null,
 };
 
 pub const Options = struct {
@@ -111,6 +116,9 @@ pub const Binding = struct {
     native_resources_ready: bool = false,
     recursion_resources_ready: bool = false,
     proofless_setup: bool = false,
+    /// Admission overlap: the recursion registry is filled by a concurrent
+    /// class build; install warms it only through `late` (rLate).
+    deferred_recursion: bool = false,
     resolution: Resolution = .{},
     /// The composed vtables (copies of the streams' entries + fallbacks).
     native_vt: G.NativeFactory.VTable = undefined,
@@ -242,7 +250,7 @@ pub const Binding = struct {
             self.native_vt.publish = nPublish;
             r.native_publish = .fallback;
         }
-        self.recursion_vt = .{ .warm = rWarm, .resources = rResources, .installed = rInstalled, .class_of = rClassOf, .truth = rTruth, .node = rNode };
+        self.recursion_vt = .{ .warm = rWarm, .resources = rResources, .installed = rInstalled, .class_of = rClassOf, .truth = rTruth, .node = rNode, .late = rLate };
         if (self.truth != null) {
             self.recursion_vt.truth_stage2 = rTruth2;
             r.truth = .stream;
@@ -426,7 +434,7 @@ pub const Binding = struct {
     fn rWarm(raw: *anyopaque, cache: *G.ClassCache) anyerror!void {
         const self = of(raw);
         const r = self.inner_recursion;
-        try r.vtable.warm(r.ctx, cache);
+        if (!self.deferred_recursion) try r.vtable.warm(r.ctx, cache);
         if (self.truth) |*t| {
             t.geometry_budget = self.proofless_setup;
             try t.warm(cache);
@@ -447,6 +455,18 @@ pub const Binding = struct {
         // programs, FIXED roots and geometry without capturing an arena.
         try rInstalled(raw, cache, &.{ .devices = devices });
         if (of(raw).truth) |*truth| try truth.measureWarmPeaks(cache);
+    }
+    /// Admission overlap: the deferred recursion classes join the cache.
+    /// The inner registry warm is idempotent for classes already present.
+    fn rLate(raw: *anyopaque, cache: *G.ClassCache) anyerror!void {
+        const self = of(raw);
+        const h = self.inputs_hooks orelse return error.GpuNativeDeferredRecursionUnsupported;
+        const wait = h.await_classes orelse return error.GpuNativeDeferredRecursionUnsupported;
+        const late = h.late orelse return error.GpuNativeDeferredRecursionUnsupported;
+        try wait(h.ctx);
+        const r = self.inner_recursion;
+        try r.vtable.warm(r.ctx, cache);
+        try late(h.ctx, cache);
     }
     fn rClassOf(raw: *anyopaque, id: G.ProofId, children: []const G.ClassKey) anyerror!G.ClassKey {
         const self = of(raw);

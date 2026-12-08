@@ -780,6 +780,12 @@ pub const RecursionFactory = struct {
         /// Host, after the request's single wait and native's publish: write
         /// truth-N.bin and recursion-om31/ (leaf/fold/root proofs, tree.json).
         publish: ?*const fn (*anyopaque, *const RequestContext, Publication) anyerror!void = null,
+        /// Admission overlap (STWO_RV64_ADMISSION_OVERLAP2): the recursion
+        /// classes were built while the request's native/truth jobs ran. Wait
+        /// for them, warm them into the reopened cache and stage their
+        /// persistent resources. Called once per deferred request, between
+        /// its two batches, with no other request in flight.
+        late: ?*const fn (*anyopaque, *ClassCache) anyerror!void = null,
     };
 };
 

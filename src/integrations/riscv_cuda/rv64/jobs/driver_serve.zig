@@ -272,7 +272,7 @@ pub const Service = struct {
             stream.detach();
             return err;
         };
-        const req = R.Request{ .slab_classes = shape.slab_classes, .id = self.next_id, .segment_rows = shape.rows, .truths = shape.truths, .recursion = shape.topology.nodes, .root = shape.topology.root, .capture = stream, .block = block, .out = out };
+        const req = R.Request{ .slab_classes = shape.slab_classes, .id = self.next_id, .segment_rows = shape.rows, .truths = shape.truths, .recursion = shape.topology.nodes, .root = shape.topology.root, .capture = stream, .block = block, .out = out, .deferred_recursion = self.driver.resources.config.deferred_recursion };
         self.next_id += 1;
         // A failed begin detached the capture (cancelled; it reported done):
         // join its thread.

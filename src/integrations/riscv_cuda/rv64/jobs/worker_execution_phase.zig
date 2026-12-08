@@ -248,10 +248,11 @@ pub fn runBatch(self: *Worker, b: *Records.Batch) void {
     self.warm_persistent_only = b.require_warm_persistent;
     defer self.warm_persistent_only = false;
     const slots = self.batch_slots[b.parity];
-    if (b.jobs.len > slots.len) return failBatch(b, error.BatchExceedsReservedSlots, 0);
-    b.pinned_used = 0;
+    if (b.slot_base > slots.len or b.jobs.len > slots.len - b.slot_base) return failBatch(b, error.BatchExceedsReservedSlots, 0);
+    if (b.pinned_base > self.batch_pinned[b.parity].len) return failBatch(b, error.JobFootprintExceedsBatchPinned, 0);
+    b.pinned_used = b.pinned_base;
     b.memory_serializations = 0;
-    b.slots = slots[0..b.jobs.len];
+    b.slots = slots[b.slot_base..][0..b.jobs.len];
     setPhase(self, false);
     if (b.preamble) |h| h.run(h.ctx, self) catch |err| return failBatch(b, err, 0);
     var staged: ?*Records.Slot = null;

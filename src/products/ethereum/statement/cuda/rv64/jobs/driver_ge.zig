@@ -813,6 +813,16 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         workers[made] = try W.Worker.create(a, &libs.ops, .{ .device = d, .arena_words = 1 << 16, .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 });
         made += 1;
     }
+    // STWO_RV64_ADMISSION_OVERLAP2=1 (one GPU, device geometry): recursion
+    // classes are built beside the request's native/truth jobs. Their FIXED
+    // commitments run on a setup worker (own streams and arena on GPU 0),
+    // sized here, before any memory plan measures the device.
+    const overlap2 = (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1 and setup_mode == .device_geometry and made == 1;
+    if (!overlap2 and (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1) std.debug.print("GPU_OVERLAP2 disabled setup_mode={s} devices={d}\n", .{ @tagName(setup_mode), made });
+    const setup_words: u64 = std.mem.alignForward(u64, try envUnsigned("STWO_RV64_OVERLAP2_SETUP_WORDS", 1 << 30), W.Arena.granule);
+    const setup_worker: ?*W.Worker = if (overlap2) try W.Worker.create(a, &libs.ops, .{ .device = config.devices[0], .arena_words = @intCast(setup_words), .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 }) else null;
+    defer if (setup_worker) |w| w.destroy();
+    if (overlap2) std.debug.print("GPU_OVERLAP2 enabled setup_arena_words={d} persistent_reserve_words={d} pinned_reserve_words={d}\n", .{ setup_words, try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 1 << 30), try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 64 << 20) });
     const Chain = CPU.rv64_gkr_chain;
     const version = try Chain.version();
     const identity: [32]u8 = Chain.versionIdentity(version) catch |err| blk: {
@@ -881,6 +891,10 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         .spool = spool,
         .mode = setup_mode,
         .truth_setups = if (truth_setups) |*setups| setups else null,
+        .setup_worker = setup_worker,
+        .setup_words = setup_words,
+        .deferred_persistent_words = if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 1 << 30) else 0,
+        .deferred_pinned_words = if (overlap2) @intCast(try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 64 << 20)) else 0,
     };
     defer if (installer.active) |epoch| epoch.deinit(source, a);
     if (source.guest != null) {
@@ -943,6 +957,11 @@ const Installer = struct {
     truth_setups: ?*RequestInputs.TruthSetups,
     active: ?*Epoch = null,
     serial: S.Service.Serial = .{},
+    /// STWO_RV64_ADMISSION_OVERLAP2 (null: off).
+    setup_worker: ?*W.Worker = null,
+    setup_words: u64 = 0,
+    deferred_persistent_words: u64 = 0,
+    deferred_pinned_words: usize = 0,
 
     fn admit(raw: *anyopaque, block: u64) !*S.Service {
         const self: *Installer = @ptrCast(@alignCast(raw));
@@ -1011,6 +1030,15 @@ const Installer = struct {
         phase_marks[1] = phase_timer.read();
         const binding = try B.Binding.init(a, self.libs, self.workers, .{ .identity = self.identity }, .{});
         binding.proofless_setup = device_execution;
+        const deferred = self.setup_worker != null and device_execution;
+        binding.deferred_recursion = deferred;
+        if (deferred) {
+            config.deferred_recursion = true;
+            config.deferred_persistent_words = self.deferred_persistent_words;
+            config.deferred_pinned_words = self.deferred_pinned_words;
+            // Packed classes carry the request-side class_unpack check.
+            config.deferred_node_checks = if (config.prewarm_resources) &.{.class_unpack} else &.{};
+        }
         epoch.binding = binding;
         errdefer binding.deinit();
         epoch.fixed_device = if (device_execution) .{
@@ -1038,6 +1066,12 @@ const Installer = struct {
         self.source.guest_binding = &epoch.capture;
         errdefer self.source.guest_binding = null;
         epoch.inputs = .{ .a = a, .native = &epoch.builder, .binding = binding, .base = &self.libs.base, .options = self.source.inputs_options, .recursion_classes = epoch.recursion, .truth_setups = self.truth_setups, .profile = self.source.profile };
+        if (deferred) {
+            epoch.inputs.overlap2 = true;
+            epoch.inputs.setup_worker = self.setup_worker;
+            epoch.inputs.setup_capacity = .{ .words = self.setup_words + (256 << 20) };
+            epoch.inputs.setup_pool = self.source.setup_pool;
+        }
         errdefer epoch.inputs.deinit();
         if (device_execution) config.resource_peak = .{ .ctx = &epoch.inputs, .words = RequestInputs.Binding.resourcePeak };
         binding.fallback.ctx = &epoch.inputs;

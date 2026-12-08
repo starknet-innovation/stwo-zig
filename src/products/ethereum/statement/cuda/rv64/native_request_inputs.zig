@@ -111,6 +111,10 @@ pub const Block = struct {
     inventory: ?Execution.Inventory = null,
     native_inputs: []S2.RequestInputs = &.{},
     truths: []TF.Request = &.{},
+    /// Admission overlap: the early leaf geometry the leaf programs were
+    /// built from (native segments, then truths); the built classes must
+    /// reproduce it exactly (Binding.late).
+    early_leaves: []RC.Leaf = &.{},
     fn deinit(self: *Block) void {
         if (self.inventory) |*i| i.deinit();
         if (self.fixed) |*f| f.deinit();
@@ -133,6 +137,27 @@ pub const Binding = struct {
     blocks: std.AutoHashMapUnmanaged(u64, *Block) = .empty,
     mutex: std.Thread.Mutex = .{},
     requests: std.AutoHashMapUnmanaged(u64, *Live) = .empty,
+    /// STWO_RV64_ADMISSION_OVERLAP2: register (buildClasses) runs on its own
+    /// thread from `prepare` while the driver installs and runs the native
+    /// and truth jobs; FIXED commits use `setup_worker`.
+    overlap2: bool = false,
+    setup_worker: ?std.meta.Child(@FieldType(RC.RecipeInputs, "fixed_worker")) = null,
+    setup_capacity: ?@FieldType(RC.RecipeInputs, "capacity") = null,
+    setup_pool: ?*@import("stwo_prover_engine").work_pool.WorkPool = null,
+    deferred: ?*Deferred = null,
+    const Deferred = struct {
+        thread: std.Thread = undefined,
+        joined: bool = false,
+        result: anyerror!void = {},
+        block: u64,
+        b: *Block,
+        native_keys: []const G.ClassKey,
+        factory: *TF.Factory,
+        recipes: ?RC.RecipeInputs,
+        early: []EarlyLeaf,
+        started: std.time.Instant,
+        build_ns: u64 = 0,
+    };
     const Live = struct {
         arena: std.heap.ArenaAllocator,
         block: *Block,
@@ -141,7 +166,7 @@ pub const Binding = struct {
         output: ?[43]u8 = null,
     };
     pub fn hooks(self: *Binding) B.InputsHooks {
-        return .{ .ctx = self, .begin = begin, .planned = planned, .captured = captured, .ended = ended, .pinned = pinned, .installed = installed, .warm = warm, .publish = publish };
+        return .{ .ctx = self, .begin = begin, .planned = planned, .captured = captured, .ended = ended, .pinned = pinned, .installed = installed, .warm = warm, .publish = publish, .await_classes = awaitClasses, .late = late };
     }
     fn of(raw: *anyopaque) *Binding {
         return @ptrCast(@alignCast(raw));
@@ -156,7 +181,9 @@ pub const Binding = struct {
     }
     pub fn resourcePeak(raw: *anyopaque) anyerror!?usize {
         const self = of(raw);
-        const recursion = (try self.recursion_classes.resourcePeak()) orelse return null;
+        // Deferred: the classes are still being built (their Warm jobs run
+        // later on the installed plan arena).
+        const recursion = if (self.deferred != null) 0 else (try self.recursion_classes.resourcePeak()) orelse return null;
         const truth = if (self.binding.truth) |*factory| (try factory.resourcePeak()) orelse return null else 0;
         return @max(recursion, truth, try self.binding.registry.resourcePeak(), try self.binding.stage2.resourcePeak());
     }
@@ -179,11 +206,50 @@ pub const Binding = struct {
             for (b.*.truths) |truth| if (truth.leaf_program) |p| for (self.binding.registry.workers) |worker| try LW.warm(p, worker);
         }
         std.debug.print("GPU_ADMISSION_LEAF_WARM wall_ns={d}\n", .{leaf_timer.read()});
+        if (self.deferred != null) return;
         try self.recursion_classes.warm(self.binding.registry.workers);
+    }
+
+    /// Admission overlap: join the deferred class build. Its result carries
+    /// the early-vs-built framing equality check (fail closed).
+    fn awaitClasses(raw: *anyopaque) anyerror!void {
+        const self = of(raw);
+        const d = self.deferred orelse return error.GpuNativeDeferredRecursionMissing;
+        var timer = try std.time.Timer.start();
+        if (!d.joined) {
+            d.thread.join();
+            d.joined = true;
+        }
+        const now = std.time.Instant.now() catch d.started;
+        std.debug.print("GPU_OVERLAP2_CLASSES block={d} build_ns={d} since_start_ns={d} join_wait_ns={d} ok={}\n", .{ d.block, d.build_ns, now.since(d.started), timer.read(), if (d.result) |_| true else |_| false });
+        return d.result;
+    }
+
+    /// Admission overlap, after the recursion classes entered the cache:
+    /// the relayout the phase-A warm skipped, the leaf geometry the leaf
+    /// programs were built from must equal the built classes', then the
+    /// classes' persistent resources (FIXED, images, programs) on worker 0.
+    fn late(raw: *anyopaque, cache: *G.ClassCache) anyerror!void {
+        const self = of(raw);
+        const d = self.deferred orelse return error.GpuNativeDeferredRecursionMissing;
+        if (!d.joined) return error.GpuNativeDeferredRecursionMissing;
+        try d.result;
+        try self.recursion_classes.relayout(cache);
+        var it = self.blocks.iterator();
+        while (it.next()) |kv| for (kv.value_ptr.*.early_leaves, 0..) |early, i| {
+            const built = try self.recursion_classes.leaf(kv.key_ptr.*, i);
+            if (!std.meta.eql(early, built)) {
+                std.debug.print("GPU_OVERLAP2_LEAF_MISMATCH block={d} leaf={d} early={any} built={any}\n", .{ kv.key_ptr.*, i, early, built });
+                return error.AdmissionOverlapFramingMismatch;
+            }
+        };
+        var timer = try std.time.Timer.start();
+        try self.recursion_classes.warm(self.binding.registry.workers);
+        std.debug.print("GPU_OVERLAP2_WARM block={d} warm_ns={d}\n", .{ d.block, timer.read() });
     }
     fn warm(raw: *anyopaque, cache: *G.ClassCache) anyerror!void {
         const self = of(raw);
-        try self.recursion_classes.relayout(cache);
+        if (self.deferred == null) try self.recursion_classes.relayout(cache);
         var it = self.blocks.iterator();
         while (it.next()) |kv| {
             const number = kv.key_ptr.*;
@@ -211,7 +277,7 @@ pub const Binding = struct {
                 const zero_claims = try a.alloc(core.fields.om31.OM31, fr.claim_count);
                 @memset(zero_claims, core.fields.om31.OM31.zero());
                 const words = try CPU.rv64_om31_cpu_leaf.expectedWords(a, inv.setup(i), inv.requests[i], b.inventory.?.first_ids[i], b.inventory.?.workers[i], @splat(0), @splat(0), @splat(0), zero_claims);
-                const leaf = try self.recursion_classes.leaf(number, i);
+                const leaf = if (self.deferred != null) try earlyGeometry(cache, b, key, i) else try self.recursion_classes.leaf(number, i);
                 const program = try a.create(LF.Program);
                 const spec = LB.Cpu{
                     .geometry = .{ .wire_words = leaf.wire_words, .image_words = leaf.image_words, .tail_seeds = leaf.tail_seeds },
@@ -222,14 +288,14 @@ pub const Binding = struct {
                     .claims = fr.claim_count,
                 };
                 program.* = spec.build(a, null) catch |err| switch (err) {
-                    error.NativeLeafExactCountsRequired => try spec.build(a, try self.recursion_classes.coefficients(number, i, &b.inventory.?)),
+                    error.NativeLeafExactCountsRequired => if (self.deferred != null) return err else try spec.build(a, try self.recursion_classes.coefficients(number, i, &b.inventory.?)),
                     else => return err,
                 };
                 input.leaf_program = program;
                 try cacheLeaf(cache, program);
             }
             for (b.truths, 0..) |*truth, i| {
-                const leaf = try self.recursion_classes.leaf(number, rec.keys.len + i);
+                const leaf = if (self.deferred != null) try earlyGeometry(cache, b, truth.class, rec.keys.len + i) else try self.recursion_classes.leaf(number, rec.keys.len + i);
                 const c = self.binding.truth.?.classes.get(truth.class).?.class;
                 const expected = b.inventory.?.workers[rec.keys.len + i];
                 const program = try a.create(LF.Program);
@@ -238,6 +304,18 @@ pub const Binding = struct {
                 try cacheLeaf(cache, program);
             }
         }
+    }
+    /// The leaf geometry `relayout` will assign once the classes exist: the
+    /// region of the child class's (final) encoded bound, minus the early
+    /// suffix. Recorded on the block for Binding.late's equality check.
+    fn earlyGeometry(cache: *G.ClassCache, b: *Block, key: G.ClassKey, index: usize) !RC.Leaf {
+        if (index >= b.early_leaves.len) return error.GpuNativeRecursionInstallTopology;
+        const entry = try cache.get(key);
+        const region = try @import("native_recursion_recipe.zig").regionWordsForBytes(entry.max_encoded_bytes);
+        const leaf = &b.early_leaves[index];
+        if (region <= leaf.suffixWords()) return error.GnNodeChildRegion;
+        leaf.wire_words = @intCast(region - leaf.suffixWords());
+        return leaf.*;
     }
     fn cacheLeaf(cache: *G.ClassCache, program: *LF.Program) !void {
         const Builder = struct {
@@ -267,7 +345,9 @@ pub const Binding = struct {
                 words = std.math.add(usize, words, TJ.stage1Footprint(c, t.calls, 0).pinned_words) catch return error.ResourceSizeOverflow;
                 words = std.math.add(usize, words, TJ.stage2RequestFootprint(c, t.calls, @intCast(c.pcs.outputWords()), @intCast(c.pcs.ingressWords())).pinned_words) catch return error.ResourceSizeOverflow;
             }
-            words = std.math.add(usize, words, try self.recursion_classes.requestPinnedWords(record.block)) catch return error.ResourceSizeOverflow;
+            // Deferred: the driver adds its pinned reserve for the recursion
+            // nodes (their classes do not exist yet).
+            if (self.deferred == null) words = std.math.add(usize, words, try self.recursion_classes.requestPinnedWords(record.block)) catch return error.ResourceSizeOverflow;
             max = @max(max, words);
         }
         return max;
@@ -360,6 +440,11 @@ pub const Binding = struct {
         }
     }
     pub fn deinit(self: *Binding) void {
+        if (self.deferred) |d| {
+            if (!d.joined) d.thread.join();
+            self.a.destroy(d);
+            self.deferred = null;
+        }
         var requests = self.requests.valueIterator();
         while (requests.next()) |r| {
             r.*.arena.deinit();
@@ -550,7 +635,7 @@ pub const Binding = struct {
         // (fail closed otherwise). This is the framing input an overlapped
         // native Stage2 would read before buildClasses finishes.
         const early_start = phase_timer.read();
-        const early: ?[]EarlyLeaf = if (admissionOverlap()) try self.earlyLeaves(a, b, inv, native_keys, factory) else null;
+        const early: ?[]EarlyLeaf = if (admissionOverlap() or self.overlap2) try self.earlyLeaves(a, b, inv, native_keys, factory) else null;
         early_ns = phase_timer.read() -| early_start;
         if (early) |leaves| {
             for (native_keys, leaves[0..native_keys.len]) |key, leaf| {
@@ -563,11 +648,53 @@ pub const Binding = struct {
             }
         }
         pre_register_ns = phase_timer.read();
-        try self.recursion_classes.register(wb.block, &self.binding.recursion, native_keys, &self.binding.stage2, b.truths, factory, recipes);
+        if (self.overlap2) {
+            // Phase B runs beside the GPU: buildClasses on its own thread.
+            const leaves = early orelse return error.GpuNativeDeferredRecursionMissing;
+            if (self.deferred != null) return error.GpuNativeDeferredRecursionBusy;
+            b.early_leaves = try a.alloc(RC.Leaf, leaves.len);
+            for (b.early_leaves, leaves) |*out, e| out.* = .{ .wire_words = 0, .image_words = e.image_words, .tail_seeds = e.tail_seeds, .output_words = e.output_words };
+            var deferred_recipes = recipes;
+            if (deferred_recipes) |*r| {
+                r.fixed_worker = self.setup_worker orelse return error.GpuNativeDeferredRecursionMissing;
+                r.fixed_capacity = self.setup_capacity orelse return error.GpuNativeDeferredRecursionMissing;
+            }
+            const d = try self.a.create(Deferred);
+            errdefer self.a.destroy(d);
+            d.* = .{ .block = wb.block, .b = b, .native_keys = try a.dupe(G.ClassKey, native_keys), .factory = factory, .recipes = deferred_recipes, .early = leaves, .started = try std.time.Instant.now() };
+            try self.blocks.put(self.a, wb.block, b);
+            errdefer _ = self.blocks.remove(wb.block);
+            d.thread = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, deferredRegister, .{ self, d });
+            self.deferred = d;
+            std.debug.print("GPU_M8_GN_INPUTS installed block={d} native={d} truths={d} deferred_recursion=1\n", .{ wb.block, inv.count(), b.truths.len });
+            return b;
+        }
+        try self.finishRegister(wb.block, b, native_keys, factory, recipes, early, early_ns);
         register_ns = phase_timer.read() -| pre_register_ns;
+        try self.blocks.put(self.a, wb.block, b);
+        std.debug.print("GPU_M8_GN_INPUTS installed block={d} native={d} truths={d}\n", .{ wb.block, inv.count(), b.truths.len });
+        return b;
+    }
+
+    fn deferredRegister(self: *Binding, d: *Deferred) void {
+        var timer = std.time.Timer.start() catch unreachable;
+        defer d.build_ns = timer.read();
+        var scope = if (self.setup_pool) |pool| @import("stwo_prover_engine").work_pool.ScopedPoolBinding.init(pool) catch |err| {
+            d.result = err;
+            return;
+        } else null;
+        defer if (scope) |*binding| binding.deinit();
+        d.result = self.finishRegister(d.block, d.b, d.native_keys, d.factory, d.recipes, d.early, 0);
+        if (d.result) |_| {} else |err| std.debug.print("GPU_OVERLAP2_BUILD_FAILED block={d} error={s}\n", .{ d.block, @errorName(err) });
+    }
+
+    /// register (buildClasses) and the leaf framing it implies. Under early
+    /// framing every built leaf must reproduce the early value exactly.
+    fn finishRegister(self: *Binding, block: u64, b: *Block, native_keys: []const G.ClassKey, factory: *TF.Factory, recipes: ?RC.RecipeInputs, early: ?[]EarlyLeaf, early_ns: u64) !void {
+        try self.recursion_classes.register(block, &self.binding.recursion, native_keys, &self.binding.stage2, b.truths, factory, recipes);
         var early_mismatches: usize = 0;
         for (native_keys, 0..) |key, i| {
-            const suffix = try self.recursion_classes.leaf(wb.block, i);
+            const suffix = try self.recursion_classes.leaf(block, i);
             const pool = self.binding.stage2.classes.get(S2.framingKey(key)) orelse return error.GpuNativeClassNotWarmed;
             for (pool.instances.items) |framing| {
                 if (framing.program.pcs_words != suffix.image_words) return error.GpuNativeLeafImageShape;
@@ -575,7 +702,7 @@ pub const Binding = struct {
                 if (early) |leaves| {
                     if (!leaves[i].matches(suffix, diagnostic_words)) {
                         early_mismatches += 1;
-                        std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=cpu early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic={d}\n", .{ wb.block, i, leaves[i].image_words, leaves[i].tail_seeds, leaves[i].output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words, diagnostic_words });
+                        std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=cpu early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic={d}\n", .{ block, i, leaves[i].image_words, leaves[i].tail_seeds, leaves[i].output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words, diagnostic_words });
                         break;
                     }
                     // The early value was already applied; the built leaf
@@ -587,14 +714,14 @@ pub const Binding = struct {
             }
         }
         for (b.truths, 0..) |truth, i| {
-            const suffix = try self.recursion_classes.leaf(wb.block, native_keys.len + i);
+            const suffix = try self.recursion_classes.leaf(block, native_keys.len + i);
             const entry = factory.classes.getPtr(truth.class).?;
             if (entry.class.pcs.outputWords() != suffix.image_words) return error.GpuNativeLeafImageShape;
             if (early) |leaves| {
                 const leaf = leaves[native_keys.len + i];
                 if (!leaf.matches(suffix, 0)) {
                     early_mismatches += 1;
-                    std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=truth early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic=0\n", .{ wb.block, native_keys.len + i, leaf.image_words, leaf.tail_seeds, leaf.output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words });
+                    std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING_MISMATCH block={d} leaf={d} kind=truth early_image={d} early_tail={d} early_outputs={d} built_image={d} built_tail={d} built_outputs={d} diagnostic=0\n", .{ block, native_keys.len + i, leaf.image_words, leaf.tail_seeds, leaf.output_words, suffix.image_words, suffix.tail_seeds, suffix.output_words });
                     continue;
                 }
                 if (entry.max_encoded_bytes < entry.class.encode.max_encoded_bytes + 4 * suffix.suffixWords()) return error.AdmissionOverlapFramingMismatch;
@@ -603,12 +730,9 @@ pub const Binding = struct {
             entry.max_encoded_bytes = @max(entry.max_encoded_bytes, entry.class.encode.max_encoded_bytes + 4 * suffix.suffixWords());
         }
         if (early) |leaves| {
-            std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING block={d} leaves={d} matched={d} mismatched={d} early_ns={d}\n", .{ wb.block, leaves.len, leaves.len - early_mismatches, early_mismatches, early_ns });
+            std.debug.print("GPU_ADMISSION_OVERLAP_FRAMING block={d} leaves={d} matched={d} mismatched={d} early_ns={d}\n", .{ block, leaves.len, leaves.len - early_mismatches, early_mismatches, early_ns });
             if (early_mismatches != 0) return error.AdmissionOverlapFramingMismatch;
         }
-        try self.blocks.put(self.a, wb.block, b);
-        std.debug.print("GPU_M8_GN_INPUTS installed block={d} native={d} truths={d}\n", .{ wb.block, inv.count(), b.truths.len });
-        return b;
     }
 };
 

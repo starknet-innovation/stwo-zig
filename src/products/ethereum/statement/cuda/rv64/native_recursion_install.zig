@@ -635,7 +635,12 @@ pub const Owner = struct {
         defer std.debug.print("GPU_RECURSION_INSTALL preprocessed_ns={d} fixed_commit_ns={d} assignment_plan_ns={d} assignment_wait_ns={d} class_install_ns={d} overlapped_assignments={d} leaf_trace_ns={d} leaf_wait_ns={d} overlapped_leaves={d}\n", .{
             timing.preprocessed_ns, timing.fixed_commit_ns, timing.assignment_plan_ns, timing.assignment_wait_ns, timing.class_install_ns, timing.overlapped_assignments, timing.leaf_trace_ns, timing.leaf_wait_ns, timing.overlapped_leaves,
         });
-        var fixed = Setup.FixedAdmission{ .a = self.a, .prover = &self.execution[0].?, .roots = self.fixed_roots, .capacity = input.capacity };
+        // Admission overlap: a separate prover on the setup worker commits
+        // FIXED (only the 32-byte roots leave it), so worker 0 can run the
+        // request's native/truth batch meanwhile.
+        var setup_prover: ?Outer.Prover = if (input.fixed_worker) |w| Outer.Prover.init(self.a, &self.shared, w, .{ .enabled = false }) else null;
+        defer if (setup_prover) |*p| p.deinit();
+        var fixed = Setup.FixedAdmission{ .a = self.a, .prover = if (setup_prover) |*p| p else &self.execution[0].?, .roots = self.fixed_roots, .capacity = if (input.fixed_worker != null) input.fixed_capacity orelse return error.GpuNativeRecursionSetupMissing else input.capacity };
         defer {
             timing.fixed_commit_ns = fixed.commit_ns;
             std.debug.print("GPU_RECURSION_FIXED_PIPELINE prepared={d} committed_ns={d} unlocked_hash_ns={d} lock_wait_ns={d}\n", .{ fixed.prepared, fixed.commit_ns, fixed.hash_ns, fixed.lock_wait_ns });
