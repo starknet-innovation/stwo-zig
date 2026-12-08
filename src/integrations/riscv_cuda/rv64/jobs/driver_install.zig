@@ -743,7 +743,7 @@ pub const Owner = struct {
             const wt = &self.ops.wait;
             var lane_timer = std.time.Timer.start() catch unreachable;
             var marks: [6]u64 = @splat(0);
-            defer std.debug.print("GPU_PREGPU_LANE device={d} arena_ns={d} slab_ns={d} timing_ns={d} mirrors_ns={d} batches_ns={d} fill_ns={d} phase_a_words={d} phase_b_words={d} slab_words={d}\n", .{ s.device, marks[0], marks[1] -| marks[0], marks[2] -| marks[1], marks[3] -| marks[2], marks[4] -| marks[3], lane_timer.read() -| marks[4], l.plan.phase_a_words, l.plan.phase_b_words, l.plan.slab_words });
+            defer std.debug.print("GPU_PREGPU_LANE device={d} arena_ns={d} slab_ns={d} timing_ns={d} mirrors_ns={d} batches_ns={d} fill_ns={d} phase_a_words={d} phase_b_words={d} slab_words={d} batch_pinned_words={d}\n", .{ s.device, marks[0], marks[1] -| marks[0], marks[2] -| marks[1], marks[3] -| marks[2], marks[4] -| marks[3], lane_timer.read() -| marks[4], l.plan.phase_a_words, l.plan.phase_b_words, l.plan.slab_words, self.config.batch_pinned_words });
             // lint:install-begin — every device/pinned allocation and event of a request.
             l.main = try w.installPlanArena(@intCast(l.plan.phase_a_words), @intCast(l.plan.phase_b_words));
             self.install_allocations += 1;

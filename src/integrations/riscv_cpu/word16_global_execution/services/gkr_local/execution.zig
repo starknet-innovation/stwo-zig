@@ -59,9 +59,11 @@ pub const Inventory = struct {
 
     pub fn initBound(envelope: Scope.Envelope, a: std.mem.Allocator, setups: []const *const R.CpuSetup, truths: []const R.Truth, requests: []const P.Request, expected: P.Expected, config: Config, fixed: FixedSets.Headers) !Inventory {
         if (try Scope.Envelope.forRequest(expected.admission.max_prefix_steps, @import("worker_protocol.zig").candidateProfile(config)) != envelope) return error.InvalidLocalGkrGeometry;
+        var require_timer = std.time.Timer.start() catch unreachable;
         switch (fixed) {
             inline else => |keys| try keys.require(setups, truths, config),
         }
+        if (pregpuTiming()) std.debug.print("GPU_PREGPU_BOUND require_ns={d}\n", .{require_timer.read()});
         return initFramed(envelope, a, setups, truths, requests, expected, config, fixed);
     }
 
@@ -76,7 +78,10 @@ pub const Inventory = struct {
         }
         for (requests) |request| try Scope.request(request);
         for (truths) |truth| try Scope.truth(truth);
+        var marks: [5]u64 = @splat(0);
+        var timer = std.time.Timer.start() catch unreachable;
         _ = try P.admitFor(envelope.projection(), a, setups, truths, requests, expected);
+        marks[0] = timer.read();
         var bounds: ?@import("source_bounds.zig").Report = null;
         errdefer if (bounds) |*report| report.deinit();
         if (fixed != null) {
@@ -96,6 +101,7 @@ pub const Inventory = struct {
                 try Candidate.requireProfileAlgebraicRomBudget(.d2_native_b4_q54_p20_fold4, Candidate.Facts.caps(), Candidate.MAX_AUDITED_LOG_WORK);
             }
         }
+        marks[1] = timer.read();
         const count = try std.math.add(usize, setups.len, truths.len);
         const workers = try a.alloc(Manifest.ExpectedWorker, count);
         errdefer a.free(workers);
@@ -114,6 +120,7 @@ pub const Inventory = struct {
             done += 1;
             for (&next, request.calls) |*id, calls| id.* = try std.math.add(u64, id.*, calls);
         }
+        marks[2] = timer.read();
         const base_identity = executionIdentity(config, expected);
         const identity = if (fixed) |authority| (if ((try @import("../../../word16_execution/native_policy.zig").current()) == .m6_v2_gkr) try FixedSets.gkrExecutionIdentityFor(envelope, base_identity, config) else authority.executionIdentityFor(envelope, base_identity, config)) else base_identity;
         for (truths, 0..) |truth, i| {
@@ -138,11 +145,19 @@ pub const Inventory = struct {
                 .mass = if (extendedTruth(truth)) try V3.truthMass(truth) else try Truth.truthMass(truth),
             };
         }
+        marks[3] = timer.read();
         try Manifest.validateRoster(workers);
         if (try @import("chain.zig").enabled()) try @import("chain.zig").assignHeaders(setups, truths, requests, first_ids, workers, fixed);
+        marks[4] = timer.read();
+        if (pregpuTiming()) std.debug.print("GPU_PREGPU_BOUND admit_ns={d} bounds_ns={d} cpus_ns={d} truths_ns={d} chain_ns={d}\n", .{ marks[0], marks[1] -| marks[0], marks[2] -| marks[1], marks[3] -| marks[2], marks[4] -| marks[3] });
         return .{ .allocator = a, .execution_identity = identity, .bounds = bounds, .workers = workers, .instances = instances, .first_ids = first_ids };
     }
 };
+/// STWO_RV64_ADMISSION_PREGPU timing lines only; no behaviour change.
+fn pregpuTiming() bool {
+    const on = std.posix.getenv("STWO_RV64_ADMISSION_PREGPU") orelse return false;
+    return on.len != 0 and !std.mem.eql(u8, on, "0");
+}
 /// Initial profile supports the two qualified fold schedules and the fixed
 /// trees' blowup. Numeric parameters are receiver inputs, never proof hydration.
 /// One worker's exact source-local expectation. Whole Inventory and early

@@ -832,6 +832,8 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     // STWO_RV64_ADMISSION_PREGPU: reserve the request batch slots and their
     // pinned staging (the first install's 0.5 s pinned allocation) at service
     // start, before readiness. Installs grow them only when a plan needs more.
+    // The default margin (512M words) covers the block-dependent request
+    // staging measured on big blocks (GPU_PREGPU_LANE batch_pinned_words).
     if (Budget.pregpu("BATCHES")) {
         const Reserve = struct {
             jobs: usize,
@@ -842,7 +844,7 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
             }
         };
         const defaults = R.Config{ .capacity_words = &.{}, .max_segments = 0, .slab_words = 0 };
-        const pinned: usize = @intCast(@max(defaults.batch_pinned_words, default_batch_pinned_bytes / 4) + (if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20) else 0) + try envUnsigned("STWO_RV64_PREGPU_BATCH_MARGIN_WORDS", 0));
+        const pinned: usize = @intCast(@max(defaults.batch_pinned_words, default_batch_pinned_bytes / 4) + (if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20) else 0) + try envUnsigned("STWO_RV64_PREGPU_BATCH_MARGIN_WORDS", 512 << 20));
         var reserve = Reserve{ .jobs = defaults.max_jobs_per_device, .words = pinned };
         var reserve_timer = try std.time.Timer.start();
         for (workers[0..made]) |w| try w.call(.{ .ctx = &reserve, .run = Reserve.run });
