@@ -365,6 +365,10 @@ pub const Binding = struct {
     }
     fn prepare(self: *Binding, wb: G.WarmBlock, native_keys: []const G.ClassKey) !*Block {
         if (self.blocks.get(wb.block)) |known| return known;
+        var phase_timer = std.time.Timer.start() catch unreachable;
+        var pre_register_ns: u64 = 0;
+        var register_ns: u64 = 0;
+        defer std.debug.print("GPU_ADMISSION_INPUTS block={d} pre_register_ns={d} register_ns={d} post_register_ns={d}\n", .{ wb.block, pre_register_ns, register_ns, phase_timer.read() -| pre_register_ns -| register_ns });
         const inv = self.native.inventories.get(wb.block) orelse return error.GpuNativeInventoryMissing;
         if (self.options.grouped_recursion and inv.fixed_device == null) return error.ServiceGroupRequiresProoflessInstall;
         if (native_keys.len != inv.count()) return error.GpuNativeCaptureSegmentCountChanged;
@@ -477,7 +481,9 @@ pub const Binding = struct {
             .capacity = device.capacity,
             .grouped_recursion = b.grouped,
         } else null;
+        pre_register_ns = phase_timer.read();
         try self.recursion_classes.register(wb.block, &self.binding.recursion, native_keys, &self.binding.stage2, b.truths, factory, recipes);
+        register_ns = phase_timer.read() -| pre_register_ns;
         for (native_keys, 0..) |key, i| {
             const suffix = try self.recursion_classes.leaf(wb.block, i);
             const pool = self.binding.stage2.classes.get(S2.framingKey(key)) orelse return error.GpuNativeClassNotWarmed;
