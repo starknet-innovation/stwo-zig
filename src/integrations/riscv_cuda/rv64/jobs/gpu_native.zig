@@ -296,6 +296,11 @@ pub const Exchange = struct {
     /// Capacity of each segment's length-prefixed local child wire. Zero
     /// preserves the previous exchange layout.
     child_wire_words: usize = 0,
+    /// Chained native policies (m5-chain-v1 / m6-native-v2-strict): 64 tail
+    /// words the seal's multi-launch chi chain uses as rho / m scratch
+    /// (`chainScratch`). false: layout unchanged.
+    chain_scratch: bool = false,
+    pub const chain_scratch_words: usize = 64;
 
     fn capS(self: Exchange) usize {
         return if (self.capacity_segments == 0) self.segments else self.capacity_segments;
@@ -355,7 +360,16 @@ pub const Exchange = struct {
         return self.capT() * 8;
     }
     pub fn words(self: Exchange) usize {
+        return self.chainScratchBase() + (if (self.chain_scratch) chain_scratch_words else 0);
+    }
+    fn chainScratchBase(self: Exchange) usize {
         return std.mem.alignForward(usize, self.flagCapacity(), 8) + self.rootWords() + self.claimWords() + self.partialWords() + seal_words + self.capT() * 8 + self.capR() * 8 + self.capS() * self.child_wire_words;
+    }
+    /// Word offset of the chain scratch region (4 x 16 words: rho, m even,
+    /// m odd, verdict/discard). Device-private to the seal GPU: no flag.
+    pub fn chainScratch(self: Exchange) !usize {
+        if (!self.chain_scratch) return error.GpuNativeExchangeSlot;
+        return self.chainScratchBase();
     }
     fn dataBase(self: Exchange) usize {
         return std.mem.alignForward(usize, self.flagCapacity(), 8);

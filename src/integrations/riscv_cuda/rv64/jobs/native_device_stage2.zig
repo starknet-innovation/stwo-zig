@@ -263,9 +263,131 @@ pub const FlatScript = struct {
     /// Constant bytes (little-endian words; `pool_bytes` valid).
     pool: []u32,
     pool_bytes: u32,
+    /// Chained policies only (`buildChained`): the script is a sequence of
+    /// flat-kernel launches over sub-ranges of `ops` (shared `pool`). Empty:
+    /// one launch of every op into the seal slot (the flat v1 digest).
+    launches: []Launch = &.{},
+    pub const Launch = struct {
+        /// First op triple and triple count.
+        first: u32,
+        count: u32,
+        /// Exchange word offset of the 16-word output; null: the seal slot.
+        out: ?u32,
+        /// true: the request's global_seal word; false: the scratch word.
+        verdict: bool,
+    };
     pub fn deinit(self: *FlatScript) void {
         self.a.free(self.ops);
         self.a.free(self.pool);
+        self.a.free(self.launches);
+    }
+    /// Chained manifest digest (manifest.chainDigestFor) as flat launches:
+    ///   per roster entry k, rho_k = H(rho || main || present || local
+    ///   receipt || marginals) -> scratch R, then m_k = H(seg || m_{k-1} ||
+    ///   k, family, rung || vkhash, stmt, s_in, s_out || rho_k) -> scratch
+    ///   M[k % 2]; chi = H(chi || execution || m_last) -> seal slot. A last
+    ///   launch re-reads every slot flag and marginal (canonical check) with
+    ///   the real global_seal verdict, so the request still fails closed on
+    ///   an unlanded slot or non-canonical marginal.
+    pub fn buildChained(a: std.mem.Allocator, c: SealConstants, roster: []const RosterEntry, entries: []const FlatEntry, exchange: G.Exchange) !FlatScript {
+        if (entries.len == 0 or entries.len != roster.len) return error.NativeSealFlatRoster;
+        const base: u32 = @intCast(try exchange.chainScratch());
+        const R_at = base;
+        const M_at = [2]u32{ base + 16, base + 32 };
+        var ops: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer ops.deinit(a);
+        var pool: std.ArrayListUnmanaged(u8) = .empty;
+        defer pool.deinit(a);
+        var launches: std.ArrayListUnmanaged(Launch) = .empty;
+        errdefer launches.deinit(a);
+        const B = struct {
+            a: std.mem.Allocator,
+            ops: *std.ArrayListUnmanaged(u32),
+            pool: *std.ArrayListUnmanaged(u8),
+            launches: *std.ArrayListUnmanaged(Launch),
+            first: u32 = 0,
+            fn bytes(self: *@This(), v: []const u8) !void {
+                const at: u32 = @intCast(self.pool.items.len);
+                try self.pool.appendSlice(self.a, v);
+                try self.ops.appendSlice(self.a, &.{ @intFromEnum(FlatOp.bytes), at, @intCast(v.len) });
+            }
+            fn word(self: *@This(), v: u32) !void {
+                var e: [4]u8 = undefined;
+                std.mem.writeInt(u32, &e, v, .little);
+                try self.bytes(&e);
+            }
+            fn words8(self: *@This(), v: [8]u32) !void {
+                for (v) |w| try self.word(w);
+            }
+            fn read(self: *@This(), op: FlatOp, offset: usize, n: usize) !void {
+                try self.ops.appendSlice(self.a, &.{ @intFromEnum(op), @intCast(offset), @intCast(n) });
+            }
+            fn flag(self: *@This(), slot: G.Exchange.Slot) !void {
+                try self.ops.appendSlice(self.a, &.{ @intFromEnum(FlatOp.flag), @intCast(slot.flag), 0 });
+            }
+            fn end(self: *@This(), out: ?u32, verdict: bool) !void {
+                const at: u32 = @intCast(self.ops.items.len / 3);
+                try self.launches.append(self.a, .{ .first = self.first, .count = at - self.first, .out = out, .verdict = verdict });
+                self.first = at;
+            }
+        };
+        var b = B{ .a = a, .ops = &ops, .pool = &pool, .launches = &launches };
+        for (roster, entries, 0..) |r, e, k| {
+            if (r.segment != null and r.truth != null) return error.NativeSealRosterRootAmbiguous;
+            // rho_k
+            try b.words8(c.rho_tag);
+            if (r.segment) |sg| try b.read(.words, (try exchange.root(sg)).offset, 8) else if (r.truth) |t| try b.read(.words, (try exchange.truthRoot(t)).offset, 8) else try b.bytes(&r.root);
+            try b.word(@intFromBool(e.local_instances != null));
+            if (e.local_instances) |n| {
+                const sg = e.segment orelse return error.NativeSealFlatLocalWithoutSegment;
+                try b.read(.words, (try exchange.receipt(sg)).offset, 8);
+                try b.word(n);
+                const claims = try exchange.claims(sg);
+                if (claims.words < 16 * @as(usize, n)) return error.NativeSealFlatClaimsShape;
+                for (0..n) |i| {
+                    try b.word(2);
+                    try b.read(.felts, claims.offset + 16 * i, 2);
+                }
+            } else {
+                try b.bytes(&@as([32]u8, @splat(0)));
+                try b.word(0);
+            }
+            try b.end(R_at, false);
+            // m_k
+            try b.words8(c.seg_tag);
+            if (k == 0) try b.words8(c.m0) else try b.read(.words, M_at[(k - 1) % 2], 8);
+            try b.word(@intCast(k));
+            try b.word(r.family);
+            try b.word(r.rung);
+            try b.bytes(&r.vkhash);
+            try b.bytes(&r.stmt);
+            try b.bytes(&r.s_in);
+            try b.bytes(&r.s_out);
+            try b.read(.words, R_at, 8);
+            try b.end(M_at[k % 2], false);
+        }
+        // chi -> seal slot
+        try b.words8(c.chi_tag);
+        try b.words8(c.execution);
+        try b.read(.words, M_at[(entries.len - 1) % 2], 8);
+        try b.end(null, false);
+        // fail-closed check: every slot flag and canonical marginal
+        for (roster, entries) |r, e| {
+            if (r.segment) |sg| try b.flag(try exchange.root(sg)) else if (r.truth) |t| try b.flag(try exchange.truthRoot(t));
+            if (e.local_instances) |n| {
+                const sg = e.segment orelse return error.NativeSealFlatLocalWithoutSegment;
+                try b.flag(try exchange.receipt(sg));
+                const claims = try exchange.claims(sg);
+                try b.flag(claims);
+                for (0..n) |i| try b.read(.felts, claims.offset + 16 * i, 2);
+            }
+        }
+        try b.end(R_at, true);
+        const words = try a.alloc(u32, @max(1, (pool.items.len + 3) / 4));
+        errdefer a.free(words);
+        @memset(words, 0);
+        @memcpy(std.mem.sliceAsBytes(words)[0..pool.items.len], pool.items);
+        return .{ .a = a, .ops = try ops.toOwnedSlice(a), .pool = words, .pool_bytes = @intCast(pool.items.len), .launches = try launches.toOwnedSlice(a) };
     }
     pub fn build(a: std.mem.Allocator, profile: []const u8, execution: [32]u8, entries: []const FlatEntry, exchange: G.Exchange) !FlatScript {
         var ops: std.ArrayListUnmanaged(u32) = .empty;
@@ -463,7 +585,18 @@ pub const SealJob = struct {
         const x = try replica(ctx, self.device);
         const seal = ctx.exchange.seal();
         const verdict = try ctx.layout.segments[self.device].statusBuffer(ctx.segments[self.device], .{ .kind = .request, .ordinal = 0 }, .global_seal);
-        try sealFlat(try self.sym.flatFn(), e.ctx(), self.staged_ops orelse return error.NativeSealNotStaged, try self.staged_pool.?.slice(0, f.pool.len), f.pool_bytes, x, self.constants.tag, try x.slice(seal.offset, seal.words), verdict, f.ops);
+        const ops = self.staged_ops orelse return error.NativeSealNotStaged;
+        const pool = try self.staged_pool.?.slice(0, f.pool.len);
+        if (f.launches.len == 0) {
+            try sealFlat(try self.sym.flatFn(), e.ctx(), ops, pool, f.pool_bytes, x, self.constants.tag, try x.slice(seal.offset, seal.words), verdict, f.ops);
+        } else {
+            // Chained policy: stream-ordered launches (FlatScript.buildChained).
+            const scratch_verdict = try x.slice(try ctx.exchange.chainScratch() + 48, 1);
+            for (f.launches) |l| {
+                const out = if (l.out) |at| try x.slice(at, 16) else try x.slice(seal.offset, seal.words);
+                try sealFlat(try self.sym.flatFn(), e.ctx(), try ops.slice(3 * l.first, 3 * l.count), pool, f.pool_bytes, x, self.constants.tag, out, if (l.verdict) verdict else scratch_verdict, f.ops[3 * l.first ..][0 .. 3 * l.count]);
+            }
+        }
         try ctx.peer.publish(self.device, seal);
     }
     pub fn finish(_: *SealJob, _: api.SlabView) !void {}
