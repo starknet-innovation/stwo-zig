@@ -254,4 +254,9 @@ pub const Batch = struct {
     pinned_used: usize = 0,
     slots_used: usize = 0,
     slots: []Slot = &.{},
+    /// Continuation batch of the same request parity (admission overlap):
+    /// its slots and pinned staging start after the first batch's, so the
+    /// first batch's in-flight uploads and phase-3 slots stay untouched.
+    slot_base: usize = 0,
+    pinned_base: usize = 0,
 };

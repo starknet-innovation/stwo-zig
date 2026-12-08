@@ -364,6 +364,15 @@ pub const Builder = struct {
     /// GPU-native request binding borrows these admitted public inputs.
     retain_inventories: bool = false,
     inventories: std.AutoHashMapUnmanaged(u64, *Inventory) = .empty,
+    /// Told when a block's inventory exists
+    /// (before its class builds); `cancel` joins whatever `ready` started
+    /// before a failed build frees the inventory.
+    inventory_hook: ?InventoryHook = null,
+    pub const InventoryHook = struct {
+        ctx: *anyopaque,
+        ready: *const fn (*anyopaque, u64, *Inventory, *const RequestConfig) void,
+        cancel: *const fn (*anyopaque, u64) void,
+    };
 
     pub fn deinit(self: *Builder) void {
         if (self.early) |early| early.destroy();
@@ -448,6 +457,8 @@ pub const Builder = struct {
             inv.early = early;
             self.early = null;
         }
+        if (self.inventory_hook) |hook| hook.ready(hook.ctx, wb.block, inv, @ptrCast(@alignCast(wb.capture.config)));
+        errdefer if (self.inventory_hook) |hook| hook.cancel(hook.ctx, wb.block);
         const inventory_ns = timer.read();
         const n = inv.count();
         const keys = try self.a.alloc(G.ClassKey, n);

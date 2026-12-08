@@ -33,6 +33,12 @@ pub const RecipeInputs = struct {
     worker: *W,
     capacity: @import("api.zig").SetupCapacity,
     grouped_recursion: bool = false,
+    /// Admission overlap: FIXED commitments run on this worker (its own
+    /// streams and arena on the same GPU) within `fixed_capacity`, so the
+    /// class build never queues behind, or contends for the arena of, the
+    /// request batch running on `worker`.
+    fixed_worker: ?*W = null,
+    fixed_capacity: ?@import("api.zig").SetupCapacity = null,
 };
 
 pub const Classes = struct {

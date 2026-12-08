@@ -122,6 +122,8 @@ pub const Config = struct {
     /// False only for a protocol whose seal consumes the full manifest
     /// directly. Every root/claim/receipt/truth/child/seal flag stays required.
     exchange_partials: bool = true,
+    /// Chained native policy: reserve the seal's chi-chain scratch words.
+    exchange_chain_scratch: bool = false,
     max_jobs_per_device: usize = 256,
     /// Pinned pool per parity for jobs that stage from pinned memory (GPU-native jobs: 0).
     batch_pinned_words: usize = 0,
@@ -153,6 +155,16 @@ pub const Config = struct {
     /// Fixed part of the request pseudo-proof's stage-one region (bytes),
     /// added when any native class declares `stage_one_bytes`.
     stage_one_base_bytes: usize = G.stage_one_base_bytes,
+    /// Two-phase admission (one GPU): no recursion class exists at install. The plan reserves
+    /// `deferred_persistent_words` in the class-cache region for their
+    /// persistent resources and `deferred_pinned_words` per batch parity;
+    /// `Owner.lateRecursion` warms them and fails closed past either bound.
+    deferred_recursion: bool = false,
+    deferred_persistent_words: u64 = 0,
+    deferred_pinned_words: usize = 0,
+    /// Extra checks of every deferred recursion class (the slab's status
+    /// words are laid out before the classes exist).
+    deferred_node_checks: []const G.Check = &.{},
 
     pub const Reclaimable = @import("resources.zig").Reclaimable;
     /// Optional serial install-job peak, queried after class registration.
@@ -210,6 +222,87 @@ test "capture replay is reclaimed only after an otherwise valid memory plan need
     try std.testing.expectEqual(@as(usize, 1), capture.dropped);
 }
 
+/// STWO_RV64_ADMISSION_TRACE=1: one concise timing line per admission phase.
+pub fn admissionTrace() bool {
+    const v = std.posix.getenv("STWO_RV64_ADMISSION_TRACE") orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
+/// A retired lane keeps its request slab, pinned mirrors and events (one
+/// lane per worker) for the next install on the same worker. That install
+/// adopts them when the new plan's slab fits, and frees and reallocates them
+/// when it grew. Measured capacity counts the kept slab as available (it is
+/// the plan's slab).
+const slab_headroom_percent: u64 = 25;
+
+/// A fresh slab gets headroom so a later, slightly larger block can adopt it.
+fn slabHeadroom(words: u64) u64 {
+    return words + words / 100 * slab_headroom_percent;
+}
+
+const Kept = struct {
+    worker: *W.Worker,
+    slab: [*]u32,
+    half: usize,
+    mirror: [2][]u32,
+    done_event: [2]?*anyopaque,
+    start_event: [2]?*anyopaque,
+    end_event: [2]?*anyopaque,
+};
+var kept_lanes: [G.max_devices]?Kept = @splat(null);
+var kept_mutex: std.Thread.Mutex = .{};
+
+fn keptFor(w: *W.Worker) ?usize {
+    for (kept_lanes, 0..) |k, i| if (k) |value| if (value.worker == w) return i;
+    return null;
+}
+
+/// Kept slab words of `w` (both parities): physically held, plannable.
+fn keptSlabWords(w: *W.Worker) u64 {
+    kept_mutex.lock();
+    defer kept_mutex.unlock();
+    const i = keptFor(w) orelse return 0;
+    return 2 * @as(u64, kept_lanes[i].?.half);
+}
+
+/// Worker thread: take `w`'s kept lane resources (null: none).
+fn takeKept(w: *W.Worker) ?Kept {
+    kept_mutex.lock();
+    defer kept_mutex.unlock();
+    const i = keptFor(w) orelse return null;
+    const value = kept_lanes[i];
+    kept_lanes[i] = null;
+    return value;
+}
+
+/// Worker thread: free kept lane resources.
+fn freeKept(ops: *const O.Ops, peer_ops: *const O.Peer, k: Kept) !void {
+    _ = peer_ops;
+    try O.check(ops.exec.free_u32(k.worker.context, k.slab));
+    for (0..2) |p| {
+        try O.check(ops.wait.host_free(k.mirror[p].ptr));
+        inline for (.{ k.done_event[p], k.start_event[p], k.end_event[p] }) |e| if (e) |ev| try O.check(ops.wait.event_destroy(ev));
+    }
+}
+
+/// Release every kept lane (service teardown, before workers are destroyed).
+pub fn releaseKeptLanes(ops: *const O.Ops, peer_ops: *const O.Peer) void {
+    for (&kept_lanes) |*slot| if (slot.*) |k| {
+        const Free = struct {
+            ops: *const O.Ops,
+            peer_ops: *const O.Peer,
+            k: Kept,
+            fn run(raw: *anyopaque, _: *W.Worker) anyerror!void {
+                const f: *@This() = @ptrCast(@alignCast(raw));
+                try freeKept(f.ops, f.peer_ops, f.k);
+            }
+        };
+        var f = Free{ .ops = ops, .peer_ops = peer_ops, .k = k };
+        k.worker.call(.{ .ctx = &f, .run = Free.run }) catch |err| std.log.warn("kept lane release: {s}", .{@errorName(err)});
+        slot.* = null;
+    };
+}
+
 const Lane = struct {
     worker: *W.Worker,
     plan: M.Planned = undefined,
@@ -235,6 +328,12 @@ pub const Owner = struct {
     peer: P.Peer,
     installed: bool = false,
     resources_warmed: bool = false,
+    /// Admission overlap degraded at install: the deferred recursion classes
+    /// were joined and warmed before the memory plan (exact accounting, no
+    /// reserve). lateRecursion then only re-checks the phase-B peak.
+    deferred_primed: bool = false,
+    /// The prewarm temporary arena (words), reused by the degraded join.
+    prewarm_words: u64 = 0,
     resident_words: [G.max_devices]u64 = @splat(0),
     exchange_cap: G.Exchange = .{ .segments = 0, .claims_per_segment = 0, .devices = 0 },
     install_allocations: usize = 0,
@@ -256,6 +355,10 @@ pub const Owner = struct {
         try native.vtable.warm(native.ctx, &self.classes);
         try recursion.vtable.warm(recursion.ctx, &self.classes);
         if (native.vtable.batch_pinned_words) |h| self.config.batch_pinned_words = @max(self.config.batch_pinned_words, try h(native.ctx));
+        if (config.deferred_recursion) {
+            if (workers.len != 1) return error.GpuNativeDeferredRecursionMultiGpu;
+            self.config.batch_pinned_words = try std.math.add(usize, self.config.batch_pinned_words, config.deferred_pinned_words);
+        }
         var peaks = self.classPeaks();
         if (config.prewarm_resources) {
             const nr = native.vtable.resources orelse return error.GpuNativeResourceWarmHookMissing;
@@ -265,6 +368,7 @@ pub const Owner = struct {
             // Persistent regions survive the transition to the final arena.
             const install_peak = if (config.resource_peak) |bound| try bound.words(bound.ctx) else null;
             const temporary = try Memory.alignedWords(install_peak orelse @max(peaks[0], peaks[1]));
+            self.prewarm_words = temporary;
             for (workers, 0..) |w, d| {
                 const floor = if (install_peak == null) w.config.arena_words else W.Arena.granule;
                 const words: usize = @intCast(@max(temporary, floor));
@@ -313,7 +417,7 @@ pub const Owner = struct {
         const claims_cap = @max(1, self.maxClaims());
         const truth_cap: u32 = if (recursion.vtable.truth_stage2 != null) config.max_truths else 0;
         const wire_cap = self.maxLocalWire();
-        self.exchange_cap = .{ .segments = config.max_segments, .claims_per_segment = claims_cap, .devices = @intCast(workers.len), .capacity_segments = config.max_segments, .capacity_claims = claims_cap, .partials_enabled = config.exchange_partials, .truths = truth_cap, .capacity_truths = truth_cap, .receipts = wire_cap != 0, .child_wire_words = wire_cap };
+        self.exchange_cap = .{ .segments = config.max_segments, .claims_per_segment = claims_cap, .devices = @intCast(workers.len), .capacity_segments = config.max_segments, .capacity_claims = claims_cap, .partials_enabled = config.exchange_partials, .truths = truth_cap, .capacity_truths = truth_cap, .receipts = wire_cap != 0, .child_wire_words = wire_cap, .chain_scratch = config.exchange_chain_scratch };
         errdefer self.peer.deinitHost(a);
         self.config.slab_words = @max(config.slab_words, try slabWords(a, &self.classes, config.slab_rosters, self.exchange_cap, config.stage_one_base_bytes));
         self.config.slab_rosters = &.{};
@@ -329,10 +433,26 @@ pub const Owner = struct {
         errdefer for (self.lanes[0..attempted]) |*l| self.releaseLane(l);
         for (self.lanes, 0..) |*l, d| {
             const main_words = if (config.main_resident_words != 0) config.main_resident_words else if (roster_main) |roster| roster.required else (std.math.mul(u64, largest_main, per_gpu_segments) catch return error.ResourceSizeOverflow);
-            const class_words = try self.classCacheWords(@intCast(d));
+            const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) config.deferred_persistent_words else 0);
             const capacity = try self.laneCapacity(l.worker, d);
             var inputs = M.Inputs{ .device = @intCast(d), .capacity_words = capacity, .class_cache_words = class_words, .graph_exec_words = config.graph_exec_words, .main_resident_words = main_words, .phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]), .phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]), .slab_words = self.config.slab_words, .reserve_words = config.reserve_words, .arena_cap_words = config.arena_cap_words };
-            l.plan = self.planLane(l.worker, inputs, d) catch |err| {
+            l.plan = self.planLane(l.worker, inputs, d) catch |first| retry: {
+                const err = switch (first) {
+                    error.GpuNativeMemoryPlanExceedsDevice, error.GpuNativeMemoryPlanNoArena, error.GpuNativeMemoryPlanPhaseA, error.GpuNativeMemoryPlanPhaseB => if (config.deferred_recursion and self.resources_warmed and !self.deferred_primed) degrade: {
+                        // The reserve for still-building recursion classes
+                        // does not fit beside this block: wait for them and
+                        // account them exactly, as the serial install does.
+                        std.log.warn("M8 GPU-native memory plan device {d}: {s} with deferred reserve {d}; joining recursion classes", .{ d, @errorName(first), config.deferred_persistent_words });
+                        try self.primeDeferred(l.worker, d);
+                        peaks = self.classPeaks();
+                        inputs.class_cache_words = try self.classCacheWords(@intCast(d));
+                        inputs.phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]);
+                        inputs.phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]);
+                        inputs.capacity_words = try self.laneCapacity(l.worker, d);
+                        break :retry self.planLane(l.worker, inputs, d) catch |again| break :degrade again;
+                    } else first,
+                    else => first,
+                };
                 std.log.warn("M8 GPU-native memory plan device {d}: {s} (initial capacity {d} words; class cache {d}, main_resident {d}, phase A/B peaks {d}/{d}, slab 2x{d}, graph {d}, reserve {d})", .{ d, @errorName(err), capacity, class_words, main_words, inputs.phase_a_peak_words, inputs.phase_b_peak_words, self.config.slab_words, config.graph_exec_words, config.reserve_words });
                 return err;
             };
@@ -358,6 +478,80 @@ pub const Owner = struct {
         if (recursion.vtable.installed) |hook| try hook(recursion.ctx, &self.classes, &info);
         self.classes.seal();
         self.installed = true;
+    }
+
+    /// Admission overlap: the deferred recursion classes join the sealed
+    /// cache between a request's two batches. Fails closed when they exceed
+    /// what the install plan reserved for them (persistent words, phase-B
+    /// arena, pinned batch words are checked by the batch itself).
+    pub fn lateRecursion(self: *Owner) !void {
+        if (!self.config.deferred_recursion) return error.GpuNativeDeferredRecursionNotInstalled;
+        const late = self.recursion.vtable.late orelse return error.GpuNativeDeferredRecursionUnsupported;
+        if (self.deferred_primed) {
+            // Joined and warmed before the plan; the plan holds them exactly.
+            return;
+        }
+        const Census = struct {
+            words: u64 = 0,
+            fn run(raw: *anyopaque, worker: *W.Worker) anyerror!void {
+                const census: *@This() = @ptrCast(@alignCast(raw));
+                census.words = worker.persistentWords();
+            }
+        };
+        const lane = &self.lanes[0];
+        var before = Census{};
+        try lane.worker.call(.{ .ctx = &before, .run = Census.run });
+        var timer = std.time.Timer.start() catch unreachable;
+        self.classes.reopen();
+        defer self.classes.seal();
+        try late(self.recursion.ctx, &self.classes);
+        const late_ns = timer.read();
+        var after = Census{};
+        try lane.worker.call(.{ .ctx = &after, .run = Census.run });
+        const grown = after.words -| before.words;
+        var peak: u64 = 0;
+        {
+            self.classes.mutex.lock();
+            defer self.classes.mutex.unlock();
+            var it = self.classes.map.valueIterator();
+            while (it.next()) |e| if (e.*.phase_b) {
+                peak = @max(peak, e.*.arena_peak_words);
+            };
+        }
+        if (admissionTrace()) std.debug.print("GPU_ADMISSION_TRACE phase=late late_ns={d} persistent_before={d} persistent_after={d} reserve={d} phase_b_peak={d} phase_b_words={d} classes={d}\n", .{ late_ns, before.words, after.words, self.config.deferred_persistent_words, peak, lane.plan.phase_b_words, self.classes.count() });
+        if (grown > self.config.deferred_persistent_words) return error.GpuNativeDeferredRecursionExceedsReserve;
+        if (peak > lane.plan.phase_b_words) return error.GpuNativeMemoryPlanPhaseB;
+    }
+
+    /// Degraded overlap install: join the deferred recursion classes and
+    /// warm them on a temporary arena before the plan, exactly as the serial
+    /// install's resource prewarm does, then re-take the persistent census.
+    fn primeDeferred(self: *Owner, w: *W.Worker, device: usize) !void {
+        const late = self.recursion.vtable.late orelse return error.GpuNativeDeferredRecursionUnsupported;
+        var timer = std.time.Timer.start() catch unreachable;
+        const words: usize = @intCast(@max(self.prewarm_words, W.Arena.granule));
+        if (!w.isParked()) _ = try w.park(.{});
+        w.unparkForSetup(words) catch |err| {
+            if (err != error.CudaDeviceOutOfMemory or !try self.reclaimCapture(device, "deferred_prime")) return err;
+            try w.unparkForSetup(words);
+        };
+        try late(self.recursion.ctx, &self.classes);
+        _ = try w.releaseUnclaimed();
+        const Census = struct {
+            words: u64 = 0,
+            fn run(raw: *anyopaque, worker: *W.Worker) anyerror!void {
+                const census: *@This() = @ptrCast(@alignCast(raw));
+                census.words = worker.persistentWords();
+            }
+        };
+        var census = Census{};
+        try w.call(.{ .ctx = &census, .run = Census.run });
+        const before = self.resident_words[device];
+        self.resident_words[device] = census.words;
+        _ = try w.park(.{});
+        _ = try w.unpark(1 << 16);
+        self.deferred_primed = true;
+        if (admissionTrace()) std.debug.print("GPU_ADMISSION_TRACE phase=primed device={d} prime_ns={d} persistent_before={d} persistent_after={d}\n", .{ device, timer.read(), before, census.words });
     }
 
     fn planLane(self: *Owner, worker: *W.Worker, input: M.Inputs, device: usize) !M.Planned {
@@ -520,7 +714,8 @@ pub const Owner = struct {
         // region. Add them back to capacity once, then plan() charges that
         // same census once; they are not reclaimable workspace.
         const resident = if (self.resources_warmed) self.resident_words[device_index] else q.persistent_words;
-        const owned = std.math.add(u64, w.arenaWords(), resident) catch return error.ResourceSizeOverflow;
+        const kept_words = keptSlabWords(w);
+        const owned = std.math.add(u64, w.arenaWords(), resident + kept_words) catch return error.ResourceSizeOverflow;
         const measured = try M.allocationCapacity(q.free / 4, pooled, owned, self.config.fixed_pool);
         if (measured < cap_words) std.log.info("M8 GPU-native device {d}: plan capacity {d} words measured (cap {d})", .{ w.device_ordinal, measured, cap_words });
         return @min(cap_words, measured);
@@ -540,14 +735,39 @@ pub const Owner = struct {
             l.main = try w.installPlanArena(@intCast(l.plan.phase_a_words), @intCast(l.plan.phase_b_words));
             self.install_allocations += 1;
             var slab: ?[*]u32 = null;
-            try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
-            self.install_allocations += 1;
-            const half: usize = @intCast(l.plan.slab_words);
+            var adopted = false;
+            const kept: ?Kept = takeKept(w);
+            if (kept) |k| {
+                if (k.half >= l.plan.slab_words) {
+                    adopted = true;
+                } else try freeKept(self.ops, self.peer_ops, k);
+            }
+            var fresh_half: usize = @intCast(l.plan.slab_words);
+            if (adopted) slab = kept.?.slab else {
+                // A fresh slab gets headroom (adoptable by a slightly larger
+                // block); falls back to the exact plan size when the device
+                // cannot hold it.
+                const roomy = slabHeadroom(l.plan.slab_words);
+                if (roomy > l.plan.slab_words and ex.alloc_u32_long(w.context, @intCast(2 * roomy), &slab) == 0 and slab != null) {
+                    fresh_half = @intCast(roomy);
+                } else {
+                    slab = null;
+                    try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
+                }
+                self.install_allocations += 1;
+            }
+            const half: usize = if (adopted) kept.?.half else fresh_half;
             const ptr = slab orelse return error.CudaArenaFailed;
             l.slab = .{ .{ .ptr = ptr, .words = half }, .{ .ptr = ptr + half, .words = half } };
             l.slab_allocated = true;
             try w.reserveTimingPairs(self.config.max_segments, self.peer_ops.event_create_timed);
-            for (0..2) |p| {
+            if (adopted) {
+                const k = kept.?;
+                l.mirror = k.mirror;
+                l.done_event = k.done_event;
+                l.start_event = k.start_event;
+                l.end_event = k.end_event;
+            } else for (0..2) |p| {
                 var host: ?*anyopaque = null;
                 try O.check(wt.host_alloc(half * 4, &host));
                 l.mirror[p] = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..half];
@@ -588,6 +808,25 @@ pub const Owner = struct {
                 _ = try w.requestWait(ev);
             }
             try w.uninstallPlanArena();
+            if (l.slab_allocated and l.mirror[0].len != 0 and l.mirror[1].len != 0) keep: {
+                kept_mutex.lock();
+                const free_slot = for (kept_lanes, 0..) |k, i| {
+                    if (k == null) break i;
+                } else null;
+                const replaced = if (keptFor(w)) |i| kept_lanes[i] else null;
+                const slot = if (keptFor(w)) |i| i else free_slot orelse {
+                    kept_mutex.unlock();
+                    break :keep;
+                };
+                kept_lanes[slot] = .{ .worker = w, .slab = l.slab[0].ptr, .half = l.slab[0].words, .mirror = l.mirror, .done_event = l.done_event, .start_event = l.start_event, .end_event = l.end_event };
+                kept_mutex.unlock();
+                if (replaced) |old| try freeKept(r.owner.ops, r.owner.peer_ops, old);
+                l.slab_allocated = false;
+                l.mirror = .{ &.{}, &.{} };
+                l.done_event = .{ null, null };
+                l.start_event = .{ null, null };
+                l.end_event = .{ null, null };
+            }
             if (l.slab_allocated) {
                 l.slab_allocated = false;
                 try O.check(r.owner.ops.exec.free_u32(w.context, l.slab[0].ptr));
