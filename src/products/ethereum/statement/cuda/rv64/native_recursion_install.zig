@@ -23,6 +23,7 @@ const Recipe = CPU.rv64_om31_execution_wrap.ClassSetup;
 const RootCache = @import("jobs/recursion_fixed_roots.zig").RootCache;
 const Preparation = @import("recursion_preparation.zig");
 const Setup = @import("native_recursion_recipe.zig");
+const Store = @import("recursion_class_store.zig");
 
 extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
 extern "c" fn unsetenv([*:0]const u8) c_int;
@@ -71,6 +72,15 @@ pub const Owner = struct {
     classes: std.AutoHashMapUnmanaged(G.ClassKey, *Outer.NodeClasses.Entry) = .empty,
     twiddle_owner: std.AutoHashMapUnmanaged(G.ClassKey, G.ClassKey) = .empty,
     execution: [G.max_devices]?Outer.Prover = @splat(null),
+    /// Proofless (device-geometry) setup: the Owner outlives epochs and its
+    /// installed recursion classes stay in `cache` and Outer.NodeClasses
+    /// across blocks. `adopted` are the entries this Owner has adopted.
+    cache: ?*Setup.InstalledCache = null,
+    adopted: std.AutoHashMapUnmanaged(*Outer.NodeClasses.Entry, void) = .empty,
+    /// Per-proof bound copies of shape-keyed fold seed programs registered in
+    /// this epoch, deduplicated by program digest (freed at epoch end).
+    views: std.AutoHashMapUnmanaged([32]u8, *FoldView) = .empty,
+    var persistent: ?*Owner = null;
     const Block = struct {
         nodes: []*Outer.NodeClasses.Entry,
         stage_one: []u8 = &.{},
@@ -83,6 +93,10 @@ pub const Owner = struct {
     };
 
     pub fn init(a: std.mem.Allocator, libs: *O.Libraries, library: []const u8, manifest_path: []const u8, spool: []const u8, setup_only: bool, fixed_roots: *RootCache) !*Owner {
+        if (setup_only) if (persistent) |kept| {
+            if (kept.fixed_roots != fixed_roots or kept.base != &libs.base) return error.RecursionClassCacheOwnerMismatch;
+            return kept;
+        };
         if (setup_only) {
             const profile = Recipe.protocol.active();
             if (profile.hybrid() or profile.foldMerkleCapLog() != 3) return error.UnsupportedOm31CircuitProfile;
@@ -108,7 +122,17 @@ pub const Owner = struct {
             false;
         self.* = .{ .a = a, .base = &libs.base, .shared = try Outer.Shared.init(&libs.base, &libs.addon, fs_path), .setup_only = setup_only, .packed_ingress = packed_ingress, .fixed_roots = fixed_roots };
         errdefer self.deinitContents();
-        if (setup_only) return self;
+        if (Store.dir() != null and !setup_only) return error.ClassStoreRequiresProoflessSetup;
+        if (setup_only) {
+            const cache = try a.create(Setup.InstalledCache);
+            cache.* = .{ .a = a };
+            self.cache = cache;
+            // STWO_RV64_CLASS_STORE: the first (service-start) owner restores
+            // every stored class before any block is admitted.
+            try Store.load(a, cache, fixed_roots, &self.shared, &libs.base);
+            persistent = self;
+            return self;
+        }
         const raw = try std.fs.cwd().readFileAlloc(a, manifest_path, 1 << 20);
         defer a.free(raw);
         var manifest = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .allocate = .alloc_always });
@@ -160,7 +184,14 @@ pub const Owner = struct {
     fn adopt(self: *Owner, entry: *Outer.NodeClasses.Entry) !void {
         if (!entry.owns_template) return error.GpuNativeBorrowedRecursionTemplate;
         const fresh = try self.classes.getOrPut(self.a, entry.class_key);
-        if (!fresh.found_existing) {
+        if (!fresh.found_existing and self.adopted.contains(entry)) {
+            // Adopted in an earlier epoch: packing, twiddle sharing and the
+            // class plan persist; only the per-epoch device bindings reset.
+            fresh.value_ptr.* = entry;
+            entry.graphs = @splat(null);
+            entry.assignment_graphs = @splat(null);
+        } else if (!fresh.found_existing) {
+            if (self.cache != null) try self.adopted.put(self.a, entry, {});
             fresh.value_ptr.* = entry;
             entry.shared = &self.shared;
             entry.runtime_symbols = .{ .kernels = &self.shared.kernels, .whole = self.shared.whole(), .encode = self.shared.encode, .oods = self.shared.oods, .compressed = self.shared.compressed };
@@ -212,13 +243,103 @@ pub const Owner = struct {
         self.blocks.deinit(self.a);
         self.classes.deinit(self.a);
         self.twiddle_owner.deinit(self.a);
+        self.releaseViews();
+        self.views.deinit(self.a);
+        self.adopted.deinit(self.a);
+        if (self.cache) |cache| {
+            cache.deinit();
+            self.a.destroy(cache);
+            self.cache = null;
+        }
         Outer.NodeClasses.releaseInstalled();
         self.shared.deinit();
     }
+    /// Epoch end. A proofless setup Owner persists (see `persistent`);
+    /// `releasePersistent` frees it at service teardown.
     pub fn deinit(self: *Owner) void {
+        if (self.cache != null) return self.retireEpoch();
         const a = self.a;
         self.deinitContents();
         a.destroy(self);
+    }
+
+    /// Service teardown: free the persistent Owner and every cached class.
+    pub fn releasePersistent() void {
+        const self = persistent orelse return;
+        persistent = null;
+        self.retireEpoch();
+        const a = self.a;
+        self.deinitContents();
+        a.destroy(self);
+    }
+
+    /// Persistent epoch end: the per-epoch teardown of deinitContents (device
+    /// graphs, provers, block maps, adoption map, bound fold programs),
+    /// keeping installed entries, their authorities and the shared kernels.
+    /// Past `InstalledCache.max_entries` cached classes, every cached class
+    /// is released (the next blocks rebuild what they need).
+    fn retireEpoch(self: *Owner) void {
+        var classes = self.classes.valueIterator();
+        while (classes.next()) |entry| {
+            entry.*.graphs = @splat(null);
+            entry.*.assignment_graphs = @splat(null);
+            entry.*.resources_warmed = false;
+            entry.*.node.require_warm = false;
+        }
+        for (&self.execution) |*slot| if (slot.*) |*prover| {
+            prover.deinitOnWorker() catch |err| std.log.err("recursion graph teardown: {s}", .{@errorName(err)});
+            slot.* = null;
+        };
+        var it = self.blocks.valueIterator();
+        while (it.next()) |b| {
+            self.a.free(b.nodes);
+            self.a.free(b.stage_one);
+            self.a.free(b.leaves);
+            self.a.free(b.leaf_keys);
+            self.a.free(b.leaf_sources);
+            for (b.coefficient_counts) |counts| self.a.free(counts);
+            self.a.free(b.coefficient_counts);
+        }
+        self.blocks.clearRetainingCapacity();
+        self.classes.clearRetainingCapacity();
+        self.twiddle_owner.clearRetainingCapacity();
+        self.releaseViews();
+        if (self.cache) |cache| if (cache.count() > Setup.InstalledCache.max_entries) {
+            std.log.info("recursion class cache: {d} classes exceed the bound {d}; releasing all", .{ cache.count(), Setup.InstalledCache.max_entries });
+            cache.clear();
+            self.adopted.clearRetainingCapacity();
+            Outer.NodeClasses.releaseInstalled();
+        };
+    }
+
+    fn releaseViews(self: *Owner) void {
+        var views = self.views.valueIterator();
+        while (views.next()) |view| view.*.destroy(self.a);
+        self.views.clearRetainingCapacity();
+    }
+
+    /// The bound seed program of one fold proof: the shape-keyed class
+    /// program with the child table of the children it actually folds.
+    fn foldView(self: *Owner, entry: *Outer.NodeClasses.Entry, identities: []const Seed.Hash, fixed_roots: []const Seed.Hash) !*FoldView {
+        const words = try self.a.dupe(u32, entry.program);
+        var owned = true;
+        defer if (owned) self.a.free(words);
+        try Seed.bindChildren(words, identities, fixed_roots);
+        var key: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(words), &key, .{});
+        if (self.views.get(key)) |view| {
+            if (view.entry != entry) return error.FoldShapeKeyViewConflict;
+            return view;
+        }
+        try self.views.ensureUnusedCapacity(self.a, 1);
+        const view = try self.a.create(FoldView);
+        view.* = .{ .entry = entry, .program = words, .node = entry.node };
+        owned = false;
+        view.node.program = words;
+        view.node.prog_key = key;
+        view.node.require_warm = false;
+        self.views.putAssumeCapacity(key, view);
+        return view;
     }
     pub fn interface(self: *Owner) RC.Classes {
         const Hooks = struct {
@@ -417,6 +538,38 @@ pub const Owner = struct {
             entry.resources_warmed = true;
             entry.node.require_warm = true;
         }
+        try self.warmViews(workers);
+    }
+
+    /// Upload every bound fold program of this epoch on every worker.
+    fn warmViews(self: *Owner, workers: []const *W.Worker) !void {
+        var it = self.views.valueIterator();
+        var job = ViewWarm{};
+        while (true) {
+            const next = it.next();
+            if (next) |view| {
+                job.views[job.n] = &view.*.node;
+                job.n += 1;
+            }
+            if (job.n == job.views.len or (next == null and job.n != 0)) {
+                for (workers) |worker| {
+                    var done = struct {
+                        event: std.Thread.ResetEvent = .{},
+                        result: anyerror!void = {},
+                        fn call(raw: *anyopaque, c: api.Completion) void {
+                            const me: *@This() = @ptrCast(@alignCast(raw));
+                            me.result = c.result;
+                            me.event.set();
+                        }
+                    }{};
+                    try worker.submit(api.Job.from(ViewWarm, &job), .{ .ctx = &done, .done = @TypeOf(done).call });
+                    done.event.wait();
+                    try done.result;
+                }
+                job = .{};
+            }
+            if (next == null) break;
+        }
     }
 
     /// Called after the native and truth builders, before ClassCache.warm.
@@ -436,6 +589,9 @@ pub const Owner = struct {
             const nodes = try self.buildClasses(&topo, stage2, truth_factory, leaf_keys, native.len, recipes orelse return error.GpuNativeRecursionSetupMissing);
             errdefer self.a.free(nodes);
             try self.blocks.put(self.a, block, .{ .nodes = nodes, .grouped_recursion = grouped });
+            // STWO_RV64_CLASS_STORE_WRITE=1: persist the new classes once
+            // their programs are laid out for this block (population runs).
+            defer if (self.cache) |cache| Store.save(self.a, cache, self.fixed_roots) catch |err| std.log.warn("recursion class store save: {s}", .{@errorName(err)});
         }
         const b = self.blocks.getPtr(block) orelse return error.GpuNativeBlockNotWarmed;
         if (topo.nodes.len != b.nodes.len or b.grouped_recursion != grouped) return error.GpuNativeRecursionInstallTopology;
@@ -508,6 +664,22 @@ pub const Owner = struct {
             // recursion node. InFlight also checks this phase requirement
             // against its actual DAG, before any request job is made.
             try registry.register(.{ .kind = kind, .ordinal = @intCast(ordinal) }, child_keys[0..n], entry.class_key, .{ .plan = @ptrCast(@constCast(entry.staged.statics)), .encode_descriptor = entry.desc, .max_encoded_bytes = entry.max_encoded_bytes, .held_words = devices, .arena_peak_words = fp.device_words, .phase_b = true, .node = &entry.node, .extra_checks = if (entry.compressed != null) &.{.class_unpack} else &.{} });
+            if (!is_leaf and Seed.childrenBlank(entry.program)) {
+                // Shape-keyed fold class: this proof runs a copy of the class
+                // program whose child table names the children it folds
+                // (their authority identity and FIXED root), exactly as a
+                // per-binding class's table would; the device child_binding
+                // verdict checks every child region against it.
+                var ids: [Seed.max_children]Seed.Hash = undefined;
+                var roots: [Seed.max_children]Seed.Hash = undefined;
+                for (node.children, ids[0..n], roots[0..n]) |child, *id, *root| {
+                    const c = b.nodes[child];
+                    id.* = c.authority;
+                    root.* = Outer.Recorder.words8(c.staged.fixed_root);
+                }
+                const view = try self.foldView(entry, ids[0..n], roots[0..n]);
+                try registry.bindProofNode(.{ .kind = kind, .ordinal = @intCast(ordinal) }, &view.node);
+            }
         }
         self.a.free(b.leaves);
         b.leaves = leaves;
@@ -545,12 +717,20 @@ pub const Owner = struct {
         defer std.debug.print("GPU_RECURSION_INSTALL preprocessed_ns={d} fixed_commit_ns={d} assignment_plan_ns={d} assignment_wait_ns={d} class_install_ns={d} overlapped_assignments={d} leaf_trace_ns={d} leaf_wait_ns={d} overlapped_leaves={d}\n", .{
             timing.preprocessed_ns, timing.fixed_commit_ns, timing.assignment_plan_ns, timing.assignment_wait_ns, timing.class_install_ns, timing.overlapped_assignments, timing.leaf_trace_ns, timing.leaf_wait_ns, timing.overlapped_leaves,
         });
-        var fixed = Setup.FixedAdmission{ .a = self.a, .prover = &self.execution[0].?, .roots = self.fixed_roots, .capacity = input.capacity };
+        // Overlapped admission: a separate prover on the setup worker commits
+        // FIXED (only the 32-byte roots leave it), so worker 0 can run the
+        // request's native/truth batch meanwhile.
+        var setup_prover: ?Outer.Prover = if (input.fixed_worker) |w| Outer.Prover.init(self.a, &self.shared, w, .{ .enabled = false }) else null;
+        defer if (setup_prover) |*p| p.deinit();
+        var fixed = Setup.FixedAdmission{ .a = self.a, .prover = if (setup_prover) |*p| p else &self.execution[0].?, .roots = self.fixed_roots, .capacity = if (input.fixed_worker != null) input.fixed_capacity orelse return error.GpuNativeRecursionSetupMissing else input.capacity };
         defer {
             timing.fixed_commit_ns = fixed.commit_ns;
             std.debug.print("GPU_RECURSION_FIXED_PIPELINE prepared={d} committed_ns={d}\n", .{ fixed.prepared, fixed.commit_ns });
         }
-        const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing };
+        const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing, .cache = self.cache };
+        const cache_before = if (self.cache) |c| [2]usize{ c.hits, c.misses } else [2]usize{ 0, 0 };
+        var wall = try std.time.Timer.start();
+        defer if (Preparation.trace()) if (self.cache) |c| std.debug.print("GPU_ADMISSION_TRACE phase=classes nodes={d} cache_hits={d} cache_misses={d} cached={d} wall_ns={d}\n", .{ topo.nodes.len, c.hits - cache_before[0], c.misses - cache_before[1], c.count(), wall.read() });
         const nodes = try self.a.alloc(*Outer.NodeClasses.Entry, topo.nodes.len);
         errdefer self.a.free(nodes);
         const authorities = try self.a.alloc(?Setup.Installed, topo.nodes.len);
@@ -567,7 +747,20 @@ pub const Owner = struct {
             consumed[child] = true;
         };
         for (consumed, 0..) |has_parent, i| if (has_parent == (i == topo.root)) return error.GpuNativeRecursionInstallTopology;
-        const construction_order = try Preparation.layerOrder(self.a, topo.nodes);
+        const construction_order = order: {
+            const costs = try self.a.alloc(u64, topo.nodes.len);
+            defer self.a.free(costs);
+            for (topo.nodes, costs) |node, *cost| {
+                cost.* = 0;
+                if (node.children.len != 0) continue;
+                for (0..node.segments.len + node.truths.len) |member| {
+                    const index = Preparation.leafOrdinal(node, native_count, member);
+                    const source = Setup.LeafSource.get(stage2, truth_factory, leaf_keys[index], index < native_count) catch continue;
+                    cost.* += source.wire_bytes;
+                }
+            }
+            break :order try Preparation.criticalOrder(self.a, topo.nodes, topo.root, costs);
+        };
         defer self.a.free(construction_order);
         // Budget host memory independently of the pool (each circuit carries
         // its trace and FIXED columns). No worker touches the class registry.
@@ -576,7 +769,7 @@ pub const Owner = struct {
         const queue = try self.a.alloc(Setup.NodePreparation, @min(budget.slots, topo.nodes.len));
         defer self.a.free(queue);
         var epoch: std.atomic.Value(u32) = .init(0);
-        @memset(queue, .{ .a = self.a, .timing = &timing, .library = self.base, .fixed = &fixed, .leaf_completion = .{ .context = &complete, .build = CompleteLeaves.onWorker }, .fold_completion = builder, .completion_epoch = &epoch });
+        @memset(queue, .{ .a = self.a, .timing = &timing, .library = self.base, .fixed = &fixed, .leaf_completion = .{ .context = &complete, .build = CompleteLeaves.onWorker }, .fold_completion = builder, .completion_epoch = &epoch, .skip_prepare = self.cache != null });
         defer for (queue) |*item| item.deinit();
         var reordered: usize = 0;
         var ready_wait_ns: u64 = 0;
@@ -660,6 +853,46 @@ pub const Owner = struct {
         for (nodes) |entry| try self.adopt(entry);
         return nodes;
     }
+};
+
+const NodeClass = @FieldType(Outer.NodeClasses.Entry, "node");
+
+/// One fold proof's bound seed program (see Owner.foldView). The NodeClass
+/// is the class's own (same body, encoder, OODS program and job factory);
+/// only `program` / `prog_key` carry this proof's child binding.
+const FoldView = struct {
+    entry: *Outer.NodeClasses.Entry,
+    program: []u32,
+    node: NodeClass,
+    fn destroy(self: *FoldView, a: std.mem.Allocator) void {
+        a.free(self.program);
+        a.destroy(self);
+    }
+};
+
+/// Persistent upload of bound fold programs (no FIXED, no device work).
+const ViewWarm = struct {
+    views: [32]*const NodeClass = undefined,
+    n: usize = 0,
+    pub fn classKey(self: *ViewWarm) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("rv64/m8/native-recursion/fold-view-warm/v1");
+        for (self.views[0..self.n]) |v| hash.update(&v.prog_key);
+        return hash.finalResult();
+    }
+    pub fn footprint(self: *ViewWarm) api.Footprint {
+        var fp = api.Footprint{ .device_words = 0 };
+        for (self.views[0..self.n]) |v| fp.pinned_words += v.program.len;
+        return fp;
+    }
+    pub fn stage(self: *ViewWarm, s: *api.Stager) !void {
+        for (self.views[0..self.n]) |v| _ = try v.stageProgram(s, false);
+    }
+    pub fn enqueue(_: *ViewWarm, e: *api.Enqueue) !void {
+        try e.waitStaged();
+    }
+    pub fn finish(_: *ViewWarm, _: api.SlabView) !void {}
+    pub fn abort(_: *ViewWarm) void {}
 };
 
 /// Native stage-two and truth maps are immutable throughout class installation.

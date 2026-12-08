@@ -17,6 +17,12 @@ pub fn installRecursion(a: std.mem.Allocator, libs: *@import("stwo_riscv_cuda_in
     return (try @import("native_recursion_install.zig").Owner.init(a, libs, library, manifest, spool, device_execution, fixed_roots)).interface();
 }
 
+/// Service teardown: frees the persistent recursion owner and its cached
+/// classes (a no-op when none was created).
+pub fn releaseRecursion() void {
+    @import("native_recursion_install.zig").Owner.releasePersistent();
+}
+
 pub const HostArtifacts = struct {
     // CompRoles consumes only the metadata table. Its slices borrow the
     // corresponding program below, including its authenticated mask order.

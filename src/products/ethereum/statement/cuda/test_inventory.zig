@@ -15,6 +15,8 @@ test {
     _ = @import("rv64/jobs/guest_inventory.zig");
     _ = @import("rv64/native_publication.zig");
     _ = @import("rv64/native_recursion_recipe.zig");
+    _ = @import("rv64/recursion_preparation.zig");
+    _ = @import("rv64/recursion_class_store.zig");
     _ = @import("rv64/native_capture_bind.zig");
     _ = @import("rv64_combined_ethereum_main.zig");
 }
