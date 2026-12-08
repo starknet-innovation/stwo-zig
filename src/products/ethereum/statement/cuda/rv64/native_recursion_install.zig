@@ -64,6 +64,11 @@ pub const Owner = struct {
     classes: std.AutoHashMapUnmanaged(G.ClassKey, *Outer.NodeClasses.Entry) = .empty,
     twiddle_owner: std.AutoHashMapUnmanaged(G.ClassKey, G.ClassKey) = .empty,
     execution: [G.max_devices]?Outer.Prover = @splat(null),
+    /// STWO_RV64_RECURSION_CLASS_CACHE: the Owner outlives epochs; installed
+    /// recursion classes stay in `cache` and Outer.NodeClasses across blocks.
+    cache: ?*Setup.InstalledCache = null,
+    adopted: std.AutoHashMapUnmanaged(*Outer.NodeClasses.Entry, void) = .empty,
+    var persistent: ?*Owner = null;
     const Block = struct {
         nodes: []*Outer.NodeClasses.Entry,
         stage_one: []u8 = &.{},
@@ -76,6 +81,12 @@ pub const Owner = struct {
     };
 
     pub fn init(a: std.mem.Allocator, libs: *O.Libraries, library: []const u8, manifest_path: []const u8, spool: []const u8, setup_only: bool, fixed_roots: *RootCache) !*Owner {
+        const cache_mode = try Setup.InstalledCache.modeFromEnv();
+        if (cache_mode != .off and setup_only) if (persistent) |kept| {
+            if (kept.fixed_roots != fixed_roots or kept.base != &libs.base) return error.RecursionClassCacheOwnerMismatch;
+            std.debug.print("GPU_RECURSION_CLASS_CACHE epoch_reuse cached={d} entries={d}\n", .{ kept.cache.?.count(), kept.adopted.count() });
+            return kept;
+        };
         if (setup_only) {
             const profile = Recipe.protocol.active();
             if (profile.hybrid() or profile.foldMerkleCapLog() != 3) return error.UnsupportedOm31CircuitProfile;
@@ -101,6 +112,12 @@ pub const Owner = struct {
             false;
         self.* = .{ .a = a, .base = &libs.base, .shared = try Outer.Shared.init(&libs.base, &libs.addon, fs_path), .setup_only = setup_only, .packed_ingress = packed_ingress, .fixed_roots = fixed_roots };
         errdefer self.deinitContents();
+        if (setup_only and cache_mode != .off) {
+            const cache = try a.create(Setup.InstalledCache);
+            cache.* = .{ .a = a, .mode = cache_mode };
+            self.cache = cache;
+            persistent = self;
+        }
         if (setup_only) return self;
         const raw = try std.fs.cwd().readFileAlloc(a, manifest_path, 1 << 20);
         defer a.free(raw);
@@ -153,7 +170,14 @@ pub const Owner = struct {
     fn adopt(self: *Owner, entry: *Outer.NodeClasses.Entry) !void {
         if (!entry.owns_template) return error.GpuNativeBorrowedRecursionTemplate;
         const fresh = try self.classes.getOrPut(self.a, entry.class_key);
-        if (!fresh.found_existing) {
+        if (!fresh.found_existing and self.cache != null and self.adopted.contains(entry)) {
+            // Adopted in an earlier epoch: packing, twiddle sharing and the
+            // class plan persist; only the per-epoch device bindings reset.
+            fresh.value_ptr.* = entry;
+            entry.graphs = @splat(null);
+            entry.assignment_graphs = @splat(null);
+        } else if (!fresh.found_existing) {
+            if (self.cache != null) try self.adopted.put(self.a, entry, {});
             fresh.value_ptr.* = entry;
             entry.shared = &self.shared;
             entry.runtime_symbols = .{ .kernels = &self.shared.kernels, .whole = self.shared.whole(), .encode = self.shared.encode, .oods = self.shared.oods, .compressed = self.shared.compressed };
@@ -209,9 +233,40 @@ pub const Owner = struct {
         self.shared.deinit();
     }
     pub fn deinit(self: *Owner) void {
+        if (self.cache != null) return self.retireEpoch();
         const a = self.a;
         self.deinitContents();
         a.destroy(self);
+    }
+
+    /// Persistent mode epoch end: the same per-epoch teardown as
+    /// deinitContents (device graphs, provers, block maps, adoption map),
+    /// keeping installed entries, their authorities and the shared kernels.
+    fn retireEpoch(self: *Owner) void {
+        var classes = self.classes.valueIterator();
+        while (classes.next()) |entry| {
+            entry.*.graphs = @splat(null);
+            entry.*.assignment_graphs = @splat(null);
+            entry.*.resources_warmed = false;
+            entry.*.node.require_warm = false;
+        }
+        for (&self.execution) |*slot| if (slot.*) |*prover| {
+            prover.deinitOnWorker() catch |err| std.log.err("recursion graph teardown: {s}", .{@errorName(err)});
+            slot.* = null;
+        };
+        var it = self.blocks.valueIterator();
+        while (it.next()) |b| {
+            self.a.free(b.nodes);
+            self.a.free(b.stage_one);
+            self.a.free(b.leaves);
+            self.a.free(b.leaf_keys);
+            self.a.free(b.leaf_sources);
+            for (b.coefficient_counts) |counts| self.a.free(counts);
+            self.a.free(b.coefficient_counts);
+        }
+        self.blocks.clearRetainingCapacity();
+        self.classes.clearRetainingCapacity();
+        self.twiddle_owner.clearRetainingCapacity();
     }
     pub fn interface(self: *Owner) RC.Classes {
         const Hooks = struct {
@@ -585,7 +640,12 @@ pub const Owner = struct {
             timing.fixed_commit_ns = fixed.commit_ns;
             std.debug.print("GPU_RECURSION_FIXED_PIPELINE prepared={d} committed_ns={d} unlocked_hash_ns={d} lock_wait_ns={d}\n", .{ fixed.prepared, fixed.commit_ns, fixed.hash_ns, fixed.lock_wait_ns });
         }
-        const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing };
+        const builder = Setup.Builder{ .a = self.a, .shared = &self.shared, .library = self.base, .fixed = &fixed, .packed_ingress = self.packed_ingress, .timing = &timing, .cache = self.cache };
+        const cache_before = if (self.cache) |c| [4]usize{ c.hits, c.misses, c.waits, c.verified } else [4]usize{ 0, 0, 0, 0 };
+        var cache_timer = try std.time.Timer.start();
+        defer if (self.cache) |c| std.debug.print("GPU_RECURSION_CLASS_CACHE block_nodes={d} hits={d} misses={d} waits={d} verified={d} cached={d} build_wall_ns={d}\n", .{
+            topo.nodes.len, c.hits - cache_before[0], c.misses - cache_before[1], c.waits - cache_before[2], c.verified - cache_before[3], c.count(), cache_timer.read(),
+        });
         const nodes = try self.a.alloc(*Outer.NodeClasses.Entry, topo.nodes.len);
         errdefer self.a.free(nodes);
         const authorities = try self.a.alloc(?Setup.Installed, topo.nodes.len);
@@ -625,7 +685,7 @@ pub const Owner = struct {
         const queue = try self.a.alloc(Setup.NodePreparation, @min(budget.slots, topo.nodes.len));
         defer self.a.free(queue);
         var epoch: std.atomic.Value(u32) = .init(0);
-        @memset(queue, .{ .a = self.a, .timing = &timing, .library = self.base, .fixed = &fixed, .leaf_completion = .{ .context = &complete, .build = CompleteLeaves.onWorker }, .fold_completion = builder, .completion_epoch = &epoch });
+        @memset(queue, .{ .a = self.a, .timing = &timing, .library = self.base, .fixed = &fixed, .leaf_completion = .{ .context = &complete, .build = CompleteLeaves.onWorker }, .fold_completion = builder, .completion_epoch = &epoch, .skip_prepare = self.cache != null });
         defer for (queue) |*item| item.deinit();
         var reordered: usize = 0;
         var ready_wait_ns: u64 = 0;

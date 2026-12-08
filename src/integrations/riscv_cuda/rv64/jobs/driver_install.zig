@@ -122,6 +122,8 @@ pub const Config = struct {
     /// False only for a protocol whose seal consumes the full manifest
     /// directly. Every root/claim/receipt/truth/child/seal flag stays required.
     exchange_partials: bool = true,
+    /// Chained native policy: reserve the seal's chi-chain scratch words.
+    exchange_chain_scratch: bool = false,
     max_jobs_per_device: usize = 256,
     /// Pinned pool per parity for jobs that stage from pinned memory (GPU-native jobs: 0).
     batch_pinned_words: usize = 0,
@@ -319,7 +321,7 @@ pub const Owner = struct {
         const claims_cap = @max(1, self.maxClaims());
         const truth_cap: u32 = if (recursion.vtable.truth_stage2 != null) config.max_truths else 0;
         const wire_cap = self.maxLocalWire();
-        self.exchange_cap = .{ .segments = config.max_segments, .claims_per_segment = claims_cap, .devices = @intCast(workers.len), .capacity_segments = config.max_segments, .capacity_claims = claims_cap, .partials_enabled = config.exchange_partials, .truths = truth_cap, .capacity_truths = truth_cap, .receipts = wire_cap != 0, .child_wire_words = wire_cap };
+        self.exchange_cap = .{ .segments = config.max_segments, .claims_per_segment = claims_cap, .devices = @intCast(workers.len), .capacity_segments = config.max_segments, .capacity_claims = claims_cap, .partials_enabled = config.exchange_partials, .truths = truth_cap, .capacity_truths = truth_cap, .receipts = wire_cap != 0, .child_wire_words = wire_cap, .chain_scratch = config.exchange_chain_scratch };
         errdefer self.peer.deinitHost(a);
         self.config.slab_words = @max(config.slab_words, try slabWords(a, &self.classes, config.slab_rosters, self.exchange_cap, config.stage_one_base_bytes));
         self.config.slab_rosters = &.{};

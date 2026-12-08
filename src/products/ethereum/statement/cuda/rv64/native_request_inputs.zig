@@ -304,7 +304,7 @@ pub const Binding = struct {
             const segment: ?u32 = if (i < count) @intCast(i) else null;
             const truth: ?u32 = if (i >= count) @intCast(i - count) else null;
             const device = if (truth) |t| ctx.truth_devices[t] else 0;
-            r.* = .{ .family = if (w.chain) |c| c.family else 0, .rung = if (w.chain) |c| c.rung else 0, .vkhash = if (w.chain) |c| c.vkhash else w.fixed, .stmt = w.statement, .s_in = if (w.chain) |c| c.s_in else @splat(0), .s_out = if (w.chain) |c| c.s_out else @splat(0), .segment = segment, .truth = truth, .truth_device = device };
+            r.* = .{ .family = if (w.chain) |c| c.family else 0, .rung = if (w.chain) |c| c.rung else 0, .vkhash = if (w.chain) |c| c.vkhash else w.fixed, .stmt = if (w.chain) |c| c.stmt else w.statement, .s_in = if (w.chain) |c| c.s_in else @splat(0), .s_out = if (w.chain) |c| c.s_out else @splat(0), .segment = segment, .truth = truth, .truth_device = device };
             f.* = .{ .kind = @intFromEnum(w.kind), .relations = @as(u32, @intFromBool(w.global_relations.ram)) | (@as(u32, @intFromBool(w.global_relations.kio)) << 1) | (@as(u32, @intFromBool(w.global_relations.wire)) << 2), .mass = .{ w.mass.ram, w.mass.kio, w.mass.wire }, .ordinal = w.ordinal, .statement = w.statement, .fixed = w.fixed, .segment = segment, .truth = truth, .truth_device = device, .local_instances = if (w.local_instances) |instances| @intCast(instances.len) else null };
         }
         live.stage2 = .{ .roster = roster, .execution = inv.execution_identity, .inputs = b.native_inputs, .flat = flat };

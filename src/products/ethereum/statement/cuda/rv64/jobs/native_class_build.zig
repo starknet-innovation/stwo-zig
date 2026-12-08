@@ -409,6 +409,9 @@ pub fn build(env: *const Env, in: Inputs) !*Class {
     var fp = try Fingerprint.of(a, cl);
     defer fp.deinit();
     cl.key = fp.key();
+    std.debug.print("GPU_CLASS_CENSUS kind=native_class main_cols={d} main_words={d} key={x}\n", .{ in.main_logs.len, cl.main_words, cl.key[0..8].* });
+    if (std.posix.getenv("STWO_RV64_CLASS_FIELDS") != null) for (fp.fields.items) |f| if (f.class)
+        std.debug.print("GPU_CLASS_FIELD key={x} field={s} digest={x}\n", .{ cl.key[0..8].*, f.name, f.digest[0..6].* });
     cl.framing = classFraming(cl);
     try cl.framing.?.validate();
     return cl;

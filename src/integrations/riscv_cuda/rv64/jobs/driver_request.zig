@@ -393,7 +393,7 @@ pub const InFlight = struct {
         // segment own a partial slot (a GPU without one could never publish it).
         var partial_mask: u8 = 0;
         for (0..S) |s| partial_mask |= @as(u8, 1) << @intCast(dag.nodes[dag.stage1[s]].device);
-        self.exchange = .{ .segments = @intCast(S), .claims_per_segment = claims, .devices = devices, .capacity_segments = drv.exchange_cap.capacity_segments, .capacity_claims = drv.exchange_cap.capacity_claims, .partial_mask = partial_mask, .partials_enabled = drv.exchange_cap.partials_enabled, .truths = if (two_stage) req.truths else 0, .capacity_truths = drv.exchange_cap.capacity_truths, .receipts = drv.exchange_cap.receipts, .child_wire_words = drv.exchange_cap.child_wire_words };
+        self.exchange = .{ .segments = @intCast(S), .claims_per_segment = claims, .devices = devices, .capacity_segments = drv.exchange_cap.capacity_segments, .capacity_claims = drv.exchange_cap.capacity_claims, .partial_mask = partial_mask, .partials_enabled = drv.exchange_cap.partials_enabled, .truths = if (two_stage) req.truths else 0, .capacity_truths = drv.exchange_cap.capacity_truths, .receipts = drv.exchange_cap.receipts, .child_wire_words = drv.exchange_cap.child_wire_words, .chain_scratch = drv.exchange_cap.chain_scratch };
         self.exchange.validate() catch |err| return if (err == error.GpuNativeExchangeExceedsCapacity) error.GpuNativeClaimsExceedPlan else err;
         self.layout = try G.RequestLayout.build(drv.a, devices, specs, self.exchange);
         const layout = &self.layout.?;
@@ -712,6 +712,16 @@ pub const InFlight = struct {
         timer.reset();
         const mirrors = try self.alloc().alloc([]const u32, drv.lanes.len);
         for (drv.lanes, mirrors) |l, *m| m.* = l.mirror[self.parity];
+        if (std.posix.getenv("STWO_RV64_SEAL_DEBUG") != null) {
+            // Diagnostic: the seal slot (manifest digest) and the root slots
+            // as the device left them in replica 0.
+            const seg = self.layout.?.segments[0];
+            const x = mirrors[0][seg.exchange_offset..][0..seg.exchange_words];
+            const ex = self.exchange;
+            std.debug.print("RV64_SEAL_DEBUG seal={x}\n", .{std.mem.sliceAsBytes(x[ex.seal().offset..][0..8])});
+            for (0..ex.segments) |sg| std.debug.print("RV64_SEAL_DEBUG root{d}={x}\n", .{ sg, std.mem.sliceAsBytes(x[(ex.root(@intCast(sg)) catch continue).offset..][0..8]) });
+            if (ex.chainScratch()) |base| std.debug.print("RV64_SEAL_DEBUG scratch_rho={x} m0={x} m1={x} verdict={x}\n", .{ std.mem.sliceAsBytes(x[base..][0..8]), std.mem.sliceAsBytes(x[base + 16 ..][0..8]), std.mem.sliceAsBytes(x[base + 32 ..][0..8]), x[base + 48] }) else |_| {}
+        }
         var rejection: G.Rejection = undefined;
         const views = G.publish(self.alloc(), &self.layout.?, self.req.id, G.Exchange.flagTag(self.generation), mirrors, &rejection) catch |err| {
             if (err == error.GpuNativeProofRejected) std.log.warn("M8 GPU-native request {d} rejected: {s} {d} check {s} word 0x{x:0>8}", .{ self.req.id, @tagName(rejection.id.kind), rejection.id.ordinal, @tagName(rejection.check), rejection.word });

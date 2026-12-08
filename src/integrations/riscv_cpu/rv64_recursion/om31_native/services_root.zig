@@ -129,7 +129,10 @@ pub fn checkCpuFrame(a: std.mem.Allocator, setup: *const R.CpuSetup, request: P.
     for (plan.slots) |slot| if (slot.origin == .core and (slot.origin.core == .initial or slot.origin.core == .terminal)) {
         const initial = slot.origin.core == .initial;
         const expected_claim = try Boundary.claim(if (initial) request.base.memory.initial else request.base.memory.terminal, initial, manifest.shared.ram);
-        if (!frame.physical_claims[slot.claim_offset].eql(expected_claim)) return error.WideCpuPublicRamMismatch;
+        if (!frame.physical_claims[slot.claim_offset].eql(expected_claim)) {
+            std.debug.print("RV64_PUBLIC_RAM_MISMATCH ordinal={d} side={s} cells={d} manifest={x} expected={any} got={any}\n", .{ expected.ordinal, if (initial) "initial" else "terminal", (if (initial) request.base.memory.initial else request.base.memory.terminal).len, manifest.digest[0..8].*, expected_claim.toM31Array(), frame.physical_claims[slot.claim_offset].toM31Array() });
+            return error.WideCpuPublicRamMismatch;
+        }
     };
     return Components.Set.aggregate(&plan, frame.physical_claims);
 }
