@@ -570,6 +570,11 @@ pub const Builder = struct {
             .profile = binding.profile,
         } });
         self.timing.class_install_ns += timer.read();
+        std.debug.print("GPU_RECURSION_NODE ordinal={d} kind={d} binding_class={s} fixed_root={s} entry_class={s}\n", .{
+            binding.ordinal,                                       binding.kind,
+            std.fmt.bytesToHex(binding.class[0..8], .lower), std.fmt.bytesToHex(root[0..8], .lower),
+            std.fmt.bytesToHex(entry.class_key[0..8], .lower),
+        });
         // Only the bound verifier authority is borrowed by parent recipes.
         // Entry retains its own FIXED and assignment image for device warming.
         authority.retireProverData();

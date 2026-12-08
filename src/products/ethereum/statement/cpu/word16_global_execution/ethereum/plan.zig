@@ -214,6 +214,8 @@ pub fn cpuForCensus(c: CpuCensus, ordinal: usize, total_segments: usize, initial
     // truth provider, every row may be active), only when the shard has one.
     if (c.zbb != 0) d.bridges.zbb = try Coverage.minimalLog(c.zbb);
     try layout.validateGeometry(g);
+    if (std.posix.getenv("STWO_RV64_CANON_VECTOR_LOG") != null)
+        std.debug.print("RV64_CANON_VECTOR ordinal={d} total={d} family={s} counts={d},{d},{d},{d},{d} vector={any}\n", .{ ordinal, total_segments, @tagName(Canon.Family.cpu(ordinal, total_segments)), c.alu, c.binary, c.shift, c.ls, c.dword, Canon.cpuVector(declaration) });
     return declaration;
 }
 pub fn cpus(a: std.mem.Allocator, captured: *const Capture, layout: CpuLayout) ![]W.CpuDeclaration {

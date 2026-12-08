@@ -126,6 +126,43 @@ pub const ClassCache = struct {
     pub fn mode() Mode {
         return .on;
     }
+    /// Single-flight: identical classes prepared concurrently (e.g. duplicate
+    /// recursion nodes of one block on parallel preparation slots) build the
+    /// plan once. Later requests wait for the first build, then take the
+    /// ordinary checked-template path; nothing about the plan itself changes.
+    pub const Claim = enum { claimed, waited, unclaimed };
+    var inflight: std.ArrayListUnmanaged([32]u8) = .empty;
+    var inflight_done: std.Thread.Condition = .{};
+    pub var single_flight_waits: usize = 0;
+    /// STWO_RV64_M8_PLAN_SHARE=1: single-flight plus first-sighting insert.
+    pub fn shareEnabled() bool {
+        const flag = std.posix.getenv("STWO_RV64_M8_PLAN_SHARE") orelse return false;
+        return std.mem.eql(u8, flag, "1");
+    }
+    fn firstSightingInsert() bool {
+        return shareEnabled();
+    }
+    fn inflightIndex(key: [32]u8) ?usize {
+        for (inflight.items, 0..) |k, i| if (std.mem.eql(u8, &k, &key)) return i;
+        return null;
+    }
+    fn claim(key: [32]u8) Claim {
+        mutex.lock();
+        defer mutex.unlock();
+        if (inflightIndex(key) != null) {
+            while (inflightIndex(key) != null) inflight_done.wait(&mutex);
+            single_flight_waits += 1;
+            return .waited;
+        }
+        inflight.append(gpa, key) catch return .unclaimed;
+        return .claimed;
+    }
+    fn release(key: [32]u8) void {
+        mutex.lock();
+        defer mutex.unlock();
+        if (inflightIndex(key)) |i| _ = inflight.swapRemove(i);
+        inflight_done.broadcast();
+    }
     fn limit() usize {
         return 6 << 30;
     }
@@ -433,7 +470,9 @@ pub const ClassCache = struct {
     }
 
     fn insert(key: [32]u8, p: *const Prepared, ctx: *const Circuit.builder.Context(Q)) void {
-        if (ctx.trace_only) {
+        // Insert on first sighting so a duplicate class of the same block (or a
+        // later block) reuses the plan; held_bytes/limit() still bound memory.
+        if (ctx.trace_only and !firstSightingInsert()) {
             mutex.lock();
             const repeated = history.observe(key);
             mutex.unlock();
@@ -568,6 +607,9 @@ pub const Prepared = struct {
         const cache_mode = ClassCache.mode();
         const hint = if (cache_mode == .off) null else @import("stwo_circuit_cpu_integration").om31.device_prove.class_hint;
         var template = if (hint) |class_key| ClassCache.find(class_key) else null;
+        const flight: ClassCache.Claim = if (template == null and cache_mode == .on and ClassCache.shareEnabled()) if (hint) |class_key| ClassCache.claim(class_key) else .unclaimed else .unclaimed;
+        defer if (flight == .claimed) ClassCache.release(hint.?);
+        if (flight == .waited) template = ClassCache.find(hint.?);
         if (template) |t| if (cache_mode == .on) {
             if (initFromCheckedTemplate(a, ctx, library, t)) |prepared| return prepared else |err| {
                 // In-process templates keep the old fail-closed contract; a
