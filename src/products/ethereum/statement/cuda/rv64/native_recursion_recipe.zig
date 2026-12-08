@@ -86,12 +86,10 @@ pub const InstalledCache = struct {
         const words = [_]u32{ binding.kind, binding.tail, binding.outputs_at, binding.domain, binding.version_word, @intFromBool(packed_ingress), @intCast(binding.children.len) };
         h.update(std.mem.sliceAsBytes(&words));
         h.update(std.mem.sliceAsBytes(&binding.profile));
-        var scratch: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&scratch);
         for (binding.children) |child| {
-            fba.reset();
             var shape: std.ArrayListUnmanaged(u32) = .empty;
-            try child.shape.append(fba.allocator(), &shape);
+            defer shape.deinit(std.heap.c_allocator);
+            try child.shape.append(std.heap.c_allocator, &shape);
             const len: u32 = @intCast(shape.items.len);
             h.update(std.mem.asBytes(&len));
             h.update(std.mem.sliceAsBytes(shape.items));
