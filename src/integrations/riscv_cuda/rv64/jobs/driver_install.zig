@@ -223,6 +223,81 @@ test "capture replay is reclaimed only after an otherwise valid memory plan need
     try std.testing.expectEqual(@as(usize, 1), capture.dropped);
 }
 
+/// STWO_RV64_ADMISSION_PREGPU=1 (item LANES; STWO_RV64_ADMISSION_PREGPU_LANES=0
+/// turns it off): a retired lane keeps its request slab, pinned mirrors and
+/// events for the next install on the same worker. That install adopts them
+/// when the new plan's slab fits, and frees and reallocates them when it grew.
+/// Measured capacity counts the kept slab as available (it is the plan's slab).
+pub fn keepLanes() bool {
+    const on = std.posix.getenv("STWO_RV64_ADMISSION_PREGPU") orelse return false;
+    if (on.len == 0 or std.mem.eql(u8, on, "0")) return false;
+    const item = std.posix.getenv("STWO_RV64_ADMISSION_PREGPU_LANES") orelse return true;
+    return !std.mem.eql(u8, item, "0");
+}
+
+const Kept = struct {
+    worker: *W.Worker,
+    slab: [*]u32,
+    half: usize,
+    mirror: [2][]u32,
+    done_event: [2]?*anyopaque,
+    start_event: [2]?*anyopaque,
+    end_event: [2]?*anyopaque,
+};
+var kept_lanes: [G.max_devices]?Kept = @splat(null);
+var kept_mutex: std.Thread.Mutex = .{};
+
+fn keptFor(w: *W.Worker) ?usize {
+    for (kept_lanes, 0..) |k, i| if (k) |value| if (value.worker == w) return i;
+    return null;
+}
+
+/// Kept slab words of `w` (both parities): physically held, plannable.
+fn keptSlabWords(w: *W.Worker) u64 {
+    kept_mutex.lock();
+    defer kept_mutex.unlock();
+    const i = keptFor(w) orelse return 0;
+    return 2 * @as(u64, kept_lanes[i].?.half);
+}
+
+/// Worker thread: take `w`'s kept lane resources (null: none).
+fn takeKept(w: *W.Worker) ?Kept {
+    kept_mutex.lock();
+    defer kept_mutex.unlock();
+    const i = keptFor(w) orelse return null;
+    const value = kept_lanes[i];
+    kept_lanes[i] = null;
+    return value;
+}
+
+/// Worker thread: free kept lane resources.
+fn freeKept(ops: *const O.Ops, peer_ops: *const O.Peer, k: Kept) !void {
+    _ = peer_ops;
+    try O.check(ops.exec.free_u32(k.worker.context, k.slab));
+    for (0..2) |p| {
+        try O.check(ops.wait.host_free(k.mirror[p].ptr));
+        inline for (.{ k.done_event[p], k.start_event[p], k.end_event[p] }) |e| if (e) |ev| try O.check(ops.wait.event_destroy(ev));
+    }
+}
+
+/// Release every kept lane (service teardown, before workers are destroyed).
+pub fn releaseKeptLanes(ops: *const O.Ops, peer_ops: *const O.Peer) void {
+    for (&kept_lanes) |*slot| if (slot.*) |k| {
+        const Free = struct {
+            ops: *const O.Ops,
+            peer_ops: *const O.Peer,
+            k: Kept,
+            fn run(raw: *anyopaque, _: *W.Worker) anyerror!void {
+                const f: *@This() = @ptrCast(@alignCast(raw));
+                try freeKept(f.ops, f.peer_ops, f.k);
+            }
+        };
+        var f = Free{ .ops = ops, .peer_ops = peer_ops, .k = k };
+        k.worker.call(.{ .ctx = &f, .run = Free.run }) catch |err| std.log.warn("kept lane release: {s}", .{@errorName(err)});
+        slot.* = null;
+    };
+}
+
 const Lane = struct {
     worker: *W.Worker,
     plan: M.Planned = undefined,
@@ -643,7 +718,8 @@ pub const Owner = struct {
         // region. Add them back to capacity once, then plan() charges that
         // same census once; they are not reclaimable workspace.
         const resident = if (self.resources_warmed) self.resident_words[device_index] else q.persistent_words;
-        const owned = std.math.add(u64, w.arenaWords(), resident) catch return error.ResourceSizeOverflow;
+        const kept_words = if (keepLanes()) keptSlabWords(w) else 0;
+        const owned = std.math.add(u64, w.arenaWords(), resident + kept_words) catch return error.ResourceSizeOverflow;
         const measured = try M.allocationCapacity(q.free / 4, pooled, owned, self.config.fixed_pool);
         if (measured < cap_words) std.log.info("M8 GPU-native device {d}: plan capacity {d} words measured (cap {d})", .{ w.device_ordinal, measured, cap_words });
         return @min(cap_words, measured);
@@ -667,16 +743,31 @@ pub const Owner = struct {
             self.install_allocations += 1;
             marks[0] = lane_timer.read();
             var slab: ?[*]u32 = null;
-            try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
-            self.install_allocations += 1;
-            const half: usize = @intCast(l.plan.slab_words);
+            var adopted = false;
+            const kept: ?Kept = if (keepLanes()) takeKept(w) else null;
+            if (kept) |k| {
+                if (k.half >= l.plan.slab_words) {
+                    adopted = true;
+                } else try freeKept(self.ops, self.peer_ops, k);
+            }
+            if (adopted) slab = kept.?.slab else {
+                try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
+                self.install_allocations += 1;
+            }
+            const half: usize = if (adopted) kept.?.half else @intCast(l.plan.slab_words);
             const ptr = slab orelse return error.CudaArenaFailed;
             l.slab = .{ .{ .ptr = ptr, .words = half }, .{ .ptr = ptr + half, .words = half } };
             l.slab_allocated = true;
             marks[1] = lane_timer.read();
             try w.reserveTimingPairs(self.config.max_segments, self.peer_ops.event_create_timed);
             marks[2] = lane_timer.read();
-            for (0..2) |p| {
+            if (adopted) {
+                const k = kept.?;
+                l.mirror = k.mirror;
+                l.done_event = k.done_event;
+                l.start_event = k.start_event;
+                l.end_event = k.end_event;
+            } else for (0..2) |p| {
                 var host: ?*anyopaque = null;
                 try O.check(wt.host_alloc(half * 4, &host));
                 l.mirror[p] = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..half];
@@ -684,6 +775,7 @@ pub const Owner = struct {
                 try O.check(self.peer_ops.event_create_timed(&l.start_event[p]));
                 try O.check(self.peer_ops.event_create_timed(&l.end_event[p]));
             }
+            if (adopted) std.debug.print("GPU_PREGPU_LANE_KEPT device={d} half_words={d} plan_slab_words={d}\n", .{ s.device, half, l.plan.slab_words });
             marks[3] = lane_timer.read();
             try w.reserveBatches(self.config.max_jobs_per_device, self.config.batch_pinned_words);
             self.peer.streams[s.device] = w.execStream();
@@ -719,6 +811,25 @@ pub const Owner = struct {
                 _ = try w.requestWait(ev);
             }
             try w.uninstallPlanArena();
+            if (keepLanes() and l.slab_allocated and l.mirror[0].len != 0 and l.mirror[1].len != 0) keep: {
+                kept_mutex.lock();
+                const free_slot = for (kept_lanes, 0..) |k, i| {
+                    if (k == null) break i;
+                } else null;
+                const replaced = if (keptFor(w)) |i| kept_lanes[i] else null;
+                const slot = if (keptFor(w)) |i| i else free_slot orelse {
+                    kept_mutex.unlock();
+                    break :keep;
+                };
+                kept_lanes[slot] = .{ .worker = w, .slab = l.slab[0].ptr, .half = l.slab[0].words, .mirror = l.mirror, .done_event = l.done_event, .start_event = l.start_event, .end_event = l.end_event };
+                kept_mutex.unlock();
+                if (replaced) |old| try freeKept(r.owner.ops, r.owner.peer_ops, old);
+                l.slab_allocated = false;
+                l.mirror = .{ &.{}, &.{} };
+                l.done_event = .{ null, null };
+                l.start_event = .{ null, null };
+                l.end_event = .{ null, null };
+            }
             if (l.slab_allocated) {
                 l.slab_allocated = false;
                 try O.check(r.owner.ops.exec.free_u32(w.context, l.slab[0].ptr));

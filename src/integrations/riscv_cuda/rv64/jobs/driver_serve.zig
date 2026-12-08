@@ -29,6 +29,8 @@
 //! `CaptureSource` (driver_ge.zig), so the service is host-tested on the
 //! fake device (driver_test.zig "serve" tests).
 const std = @import("std");
+/// STWO_RV64_ADMISSION_PREGPU (LANES): free lane resources kept across epochs.
+pub const releaseKeptLanes = @import("driver_install.zig").releaseKeptLanes;
 const G = @import("gpu_native.zig");
 const W = @import("worker.zig");
 const O = @import("ops.zig");

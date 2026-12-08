@@ -803,6 +803,8 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     var workers: [G.max_devices]*W.Worker = undefined;
     var made: usize = 0;
     defer for (workers[0..made]) |w| w.destroy();
+    // Runs after the last epoch retired its lanes, before the workers go.
+    defer S.releaseKeptLanes(&libs.ops, &peer);
     // [M component] truth-reuse-1 preserves all seven real-block truth
     // proofs with a lower scratch high-water. Keep opt-in for request gates.
     const reuse = try envUnsigned("STWO_RV64_M8_GPU_NATIVE_REUSE", 0);
