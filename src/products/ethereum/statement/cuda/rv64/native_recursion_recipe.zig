@@ -34,10 +34,141 @@ pub const Installed = struct {
     entry: *Outer.NodeClasses.Entry,
     authority: Authority,
     setup: Recipe.Parameters,
+    /// Owned by an `InstalledCache`; per-block users never free it.
+    borrowed: bool = false,
 
     pub fn deinit(self: *Installed, a: std.mem.Allocator) void {
+        if (self.borrowed) return;
         self.authority.deinit();
         self.setup.deinit(a);
+    }
+};
+
+/// Opt-in (STWO_RV64_RECURSION_CLASS_CACHE=1|verify) cross-block cache of
+/// installed recursion classes. The key is every input `Builder.node` passes
+/// to the class build besides the traced graph itself: the binding (circuit)
+/// class, node kind, statement framing and every child slot (shape, wire
+/// words, outputs, identity, FIXED root). The traced graph, its FIXED root and
+/// the assignment plan are functions of the binding class (asserted in verify
+/// mode), so a hit is the entry the build would have returned.
+/// Single-flight: one builder per key; concurrent requesters wait for it.
+pub const InstalledCache = struct {
+    pub const Mode = enum { off, on, verify };
+    a: std.mem.Allocator,
+    mode: Mode,
+    lock: std.Thread.Mutex = .{},
+    ready: std.Thread.Condition = .{},
+    slots: std.AutoHashMapUnmanaged([32]u8, Slot) = .empty,
+    hits: usize = 0,
+    misses: usize = 0,
+    waits: usize = 0,
+    verified: usize = 0,
+
+    const Slot = struct {
+        building: bool,
+        value: ?Installed = null,
+        starts: [Seed.max_children]u32 = @splat(0),
+        n_starts: usize = 0,
+    };
+
+    pub fn modeFromEnv() !Mode {
+        const v = std.posix.getenv("STWO_RV64_RECURSION_CLASS_CACHE") orelse return .off;
+        if (std.mem.eql(u8, v, "0") or v.len == 0) return .off;
+        if (std.mem.eql(u8, v, "1")) return .on;
+        if (std.mem.eql(u8, v, "verify")) return .verify;
+        return error.InvalidRecursionClassCacheFlag;
+    }
+
+    pub fn key(binding: Builder.Binding, packed_ingress: bool) ![32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("rv64/recursion-installed-class/v1\x00");
+        h.update(&binding.class);
+        const words = [_]u32{ binding.kind, binding.tail, binding.outputs_at, binding.domain, binding.version_word, @intFromBool(packed_ingress), @intCast(binding.children.len) };
+        h.update(std.mem.sliceAsBytes(&words));
+        h.update(std.mem.sliceAsBytes(&binding.profile));
+        var scratch: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&scratch);
+        for (binding.children) |child| {
+            fba.reset();
+            var shape: std.ArrayListUnmanaged(u32) = .empty;
+            try child.shape.append(fba.allocator(), &shape);
+            const len: u32 = @intCast(shape.items.len);
+            h.update(std.mem.asBytes(&len));
+            h.update(std.mem.sliceAsBytes(shape.items));
+            const fields = [_]u32{ child.wire_words, child.n_outputs };
+            h.update(std.mem.sliceAsBytes(&fields));
+            h.update(std.mem.sliceAsBytes(&child.identity));
+            h.update(std.mem.sliceAsBytes(&child.fixed_root));
+        }
+        return h.finalResult();
+    }
+
+    fn borrow(value: Installed) Installed {
+        var out = value;
+        out.borrowed = true;
+        return out;
+    }
+
+    /// Non-blocking probe used before tracing a fold.
+    pub fn peek(self: *InstalledCache, k: [32]u8) ?Installed {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const slot = self.slots.getPtr(k) orelse return null;
+        if (slot.building) return null;
+        self.hits += 1;
+        return borrow(slot.value.?);
+    }
+
+    pub const Claim = union(enum) { hit: Installed, build };
+
+    /// Ready -> hit. Absent -> this caller builds. Building -> wait.
+    pub fn acquire(self: *InstalledCache, k: [32]u8, starts: []const u32) !Claim {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var waited = false;
+        while (true) {
+            const got = try self.slots.getOrPut(self.a, k);
+            if (!got.found_existing) {
+                got.value_ptr.* = .{ .building = true };
+                self.misses += 1;
+                return .build;
+            }
+            if (got.value_ptr.building) {
+                if (!waited) self.waits += 1;
+                waited = true;
+                self.ready.wait(&self.lock);
+                continue;
+            }
+            const slot = got.value_ptr;
+            // Child proof starts are a function of the binding class; assert it.
+            if (starts.len != slot.n_starts or !std.mem.eql(u32, starts, slot.starts[0..slot.n_starts]))
+                return error.RecursionClassCacheStartsMismatch;
+            self.hits += 1;
+            return .{ .hit = borrow(slot.value.?) };
+        }
+    }
+
+    pub fn publish(self: *InstalledCache, k: [32]u8, value: Installed, starts: []const u32) Installed {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const slot = self.slots.getPtr(k).?;
+        slot.* = .{ .building = false, .value = value, .n_starts = starts.len };
+        @memcpy(slot.starts[0..starts.len], starts);
+        self.ready.broadcast();
+        return borrow(value);
+    }
+
+    pub fn abandon(self: *InstalledCache, k: [32]u8) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        _ = self.slots.remove(k);
+        self.ready.broadcast();
+    }
+
+    pub fn count(self: *InstalledCache) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.slots.count();
     }
 };
 
@@ -134,6 +265,9 @@ pub const NodePreparation = struct {
     leaf_completion: ?LeafCompletion = null,
     fold_completion: ?Builder = null,
     completed: ?Installed = null,
+    /// Class cache on: the completion builder probes the cache first and
+    /// prepares only on a miss, so do not prepare (or trace folds) ahead.
+    skip_prepare: bool = false,
     private_timing: InstallTiming = .{},
     done: std.atomic.Value(bool) = .init(false),
     completion_epoch: ?*std.atomic.Value(u32) = null,
@@ -190,8 +324,18 @@ pub const NodePreparation = struct {
         } else self.result = self.traceAndPrepare(&timer);
     }
 
-    fn traceFold(self: *NodePreparation, input: FoldInput, timer: *std.time.Timer) !*FoldGraph {
+    fn traceFold(self: *NodePreparation, input: FoldInput, timer: *std.time.Timer) !?*FoldGraph {
         const keys = input.keys[0..input.count];
+        if (self.skip_prepare) if (self.fold_completion) |base| {
+            var binding = try Pools.ScopedPoolBinding.initIfNeeded(self.pool.?);
+            defer if (binding) |*scope| scope.deinit();
+            self.private_timing = .{};
+            var builder = base;
+            builder.timing = &self.private_timing;
+            self.completed = try builder.fold(input.nodes[0..input.count], @intCast(self.ordinal));
+            self.trace_ns = timer.lap();
+            return null;
+        };
         const ptr = try self.a.create(FoldGraph);
         errdefer self.a.destroy(ptr);
         ptr.* = try Recipe.Fold(self.a, keys);
@@ -228,7 +372,13 @@ pub const NodePreparation = struct {
             if (err == error.OutOfMemory) return null;
             return err;
         }
-        const graph = self.fold_graph orelse return error.GpuNativeRecursionInstallTopology;
+        const graph = self.fold_graph orelse {
+            if (self.completed != null) {
+                self.timing.overlapped_folds += 1;
+                return null;
+            }
+            return error.GpuNativeRecursionInstallTopology;
+        };
         self.fold_graph = null;
         self.timing.overlapped_folds += 1;
         return graph;
@@ -238,7 +388,7 @@ pub const NodePreparation = struct {
         var graph = try self.input.trace(self.a);
         errdefer graph.deinit();
         self.trace_ns = timer.lap();
-        try self.prepare(graph.ctx, graph.class orelse return error.GpuNativeRecursionInstallTopology, true, timer);
+        if (!self.skip_prepare) try self.prepare(graph.ctx, graph.class orelse return error.GpuNativeRecursionInstallTopology, true, timer);
         if (self.leaf_completion) |complete| {
             errdefer {
                 if (self.preparation) |*p| p.deinit(self.a);
@@ -438,6 +588,7 @@ pub const Builder = struct {
     pending: ?*PreparedNode = null,
     pending_fold: ?*FoldGraph = null,
     timing: *InstallTiming,
+    cache: ?*InstalledCache = null,
 
     pub fn leaf(self: Builder, graph: *Recipe.Leaf, shape: Seed.Shape, wire_bytes: usize, ordinal: u32, expected_tail: ?u32) !Installed {
         const start = graph.child_proof_start orelse return error.GnNodeSeedLayout;
@@ -481,19 +632,27 @@ pub const Builder = struct {
             const bounds = try Seed.ChildRegion.of(try regionWordsForBytes(child.entry.max_encoded_bytes), image_words, 0, 0);
             shape.wire_words = bounds.wire_words;
         }
+        const message = try Recipe.fold_message(count);
+        var profile: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(Recipe.protocol.domainName(), &profile, .{});
+        const fold_class = try Recipe.fold_key(keys[0..count]);
+        if (self.cache) |cache| if (cache.mode == .on and self.pending_fold == null) {
+            const probe = Binding{ .ordinal = ordinal, .class = fold_class, .starts = &.{}, .children = shapes[0..count], .kind = 1, .domain = message.domain, .version_word = message.version, .profile = Outer.Recorder.words8(profile) };
+            if (cache.peek(try InstalledCache.key(probe, self.packed_ingress))) |hit| {
+                std.debug.print("GPU_RECURSION_CLASS_CACHE hit ordinal={d} kind=1 entry_class={s} traced=0\n", .{ ordinal, std.fmt.bytesToHex(hit.entry.class_key[0..8], .lower) });
+                return hit;
+            }
+        };
         var owned: ?FoldGraph = null;
         defer if (owned) |*graph| graph.deinit();
         const graph = self.pending_fold orelse blk: {
             owned = try Recipe.Fold(self.a, keys[0..count]);
             break :blk &owned.?;
         };
-        const message = try Recipe.fold_message(count);
-        var profile: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(Recipe.protocol.domainName(), &profile, .{});
-        return self.node(&graph.ctx, .{ .ordinal = ordinal, .class = try Recipe.fold_key(keys[0..count]), .starts = graph.child_proof_starts[0..count], .children = shapes[0..count], .kind = 1, .domain = message.domain, .version_word = message.version, .profile = Outer.Recorder.words8(profile) });
+        return self.node(&graph.ctx, .{ .ordinal = ordinal, .class = fold_class, .starts = graph.child_proof_starts[0..count], .children = shapes[0..count], .kind = 1, .domain = message.domain, .version_word = message.version, .profile = Outer.Recorder.words8(profile) });
     }
 
-    const Binding = struct {
+    pub const Binding = struct {
         ordinal: u32,
         class: [32]u8,
         starts: []const u32,
@@ -507,6 +666,36 @@ pub const Builder = struct {
     };
 
     fn node(self: Builder, graph: *Context, binding: Binding) !Installed {
+        const cache = self.cache orelse return self.build(graph, binding);
+        const k = try InstalledCache.key(binding, self.packed_ingress);
+        switch (try cache.acquire(k, binding.starts)) {
+            .hit => |hit| {
+                if (cache.mode == .verify) {
+                    // Rebuild and require the identical class, authority and FIXED root.
+                    var fresh = try self.build(graph, binding);
+                    defer fresh.deinit(self.a);
+                    if (fresh.entry != hit.entry or !std.mem.eql(u8, &fresh.entry.class_key, &hit.entry.class_key) or
+                        !std.mem.eql(u8, &fresh.authority.identity, &hit.authority.identity) or
+                        !std.mem.eql(u8, &fresh.authority.fixedRoot(), &hit.authority.fixedRoot()))
+                        return error.RecursionClassCacheVerifyMismatch;
+                    cache.lock.lock();
+                    cache.verified += 1;
+                    cache.lock.unlock();
+                }
+                std.debug.print("GPU_RECURSION_CLASS_CACHE hit ordinal={d} kind={d} entry_class={s} traced=1\n", .{ binding.ordinal, binding.kind, std.fmt.bytesToHex(hit.entry.class_key[0..8], .lower) });
+                return hit;
+            },
+            .build => {
+                const built = self.build(graph, binding) catch |err| {
+                    cache.abandon(k);
+                    return err;
+                };
+                return cache.publish(k, built, binding.starts);
+            },
+        }
+    }
+
+    fn build(self: Builder, graph: *Context, binding: Binding) !Installed {
         var timer = try std.time.Timer.start();
         if (self.pending) |p| {
             if (p.graph != graph or !std.mem.eql(u8, &p.class, &binding.class) or
