@@ -702,6 +702,94 @@ pub const NodeClasses = struct {
         return candidate;
     }
 
+    /// STWO_RV64_CLASS_STORE: plain-data fields of an owned (installed) entry.
+    pub const Stored = struct {
+        class_key: [32]u8,
+        desc: []const u32,
+        oods_program: []const u32,
+        vars: []const u32,
+        constants: []const [4]u32,
+        shapes: []const []const u32,
+        identities: []const Seed.Hash,
+        fixed_roots: []const Seed.Hash,
+        n_outputs: []const u32,
+        leaf: bool,
+        tail: u32,
+        statement: Seed.Statement,
+        program: []const u32,
+        max_encoded_bytes: usize,
+        own_shape: []const u32,
+        authority: Seed.Hash,
+        node_compressed: bool,
+        pack_ns: u64,
+
+        pub fn of(e: *const Entry) !Stored {
+            if (!e.owns_template or e.compressed == null or e.program.len == 0) return error.ClassStoreEntryNotPacked;
+            return .{ .class_key = e.class_key, .desc = e.desc, .oods_program = e.oods_program, .vars = e.vars, .constants = e.constants, .shapes = @ptrCast(e.shapes), .identities = @ptrCast(e.identities), .fixed_roots = @ptrCast(e.fixed_roots), .n_outputs = e.n_outputs, .leaf = e.leaf, .tail = e.tail, .statement = e.statement, .program = e.program, .max_encoded_bytes = e.max_encoded_bytes, .own_shape = e.own_shape, .authority = e.authority, .node_compressed = e.node.compressed, .pack_ns = e.pack_ns };
+        }
+    };
+
+    /// Register an entry restored from the class store. `staged` (from
+    /// restoreTemplate) and `compressed` (c_allocator) are owned by the entry
+    /// on success. A class already present (same binding class key) wins and
+    /// the restored copy is destroyed.
+    pub fn restore(shared: *const Schema.Shared, stored: Stored, staged: *@import("jobs/outer_staged.zig").Staged, compressed: @import("jobs/outer_packed_class.zig").Class) !*Entry {
+        const a = std.heap.c_allocator;
+        var metadata = std.heap.ArenaAllocator.init(a);
+        errdefer metadata.deinit();
+        const storage = metadata.allocator();
+        if (!std.mem.eql(u32, &stored.authority, &Recorder.words8(staged.statics.identity)) or
+            stored.shapes.len != stored.identities.len or stored.shapes.len != stored.fixed_roots.len or stored.shapes.len != stored.n_outputs.len or
+            compressed.class_words != staged.image.words[@intFromEnum(@import("jobs/outer_staged.zig").Region.class)])
+            return error.ClassStoreEntryMismatch;
+        const shapes = try storage.alloc([]u32, stored.shapes.len);
+        for (shapes, stored.shapes) |*dst, src| dst.* = try storage.dupe(u32, src);
+        const program = try a.dupe(u32, stored.program);
+        var program_owned = true;
+        errdefer if (program_owned) a.free(program);
+        const e = try a.create(Entry);
+        errdefer a.destroy(e);
+        e.* = .{
+            .class_key = stored.class_key,
+            .node = .{ .program = &.{}, .prog_key = @splat(0), .n_children = @intCast(shapes.len), .output_words = @intCast(staged.expected.len), .ctx = e, .make = Runtime.Adapter(Entry).make, .compressed = stored.node_compressed },
+            .shared = shared,
+            .runtime_symbols = .{ .kernels = &shared.kernels, .whole = shared.whole(), .encode = shared.encode, .oods = shared.oods },
+            .staged = staged,
+            .desc = try storage.dupe(u32, stored.desc),
+            .oods_program = try storage.dupe(u32, stored.oods_program),
+            .vars = try storage.dupe(u32, stored.vars),
+            .constants = try storage.dupe([4]u32, stored.constants),
+            .shapes = shapes,
+            .identities = try storage.dupe(Seed.Hash, stored.identities),
+            .fixed_roots = try storage.dupe(Seed.Hash, stored.fixed_roots),
+            .n_outputs = try storage.dupe(u32, stored.n_outputs),
+            .leaf = stored.leaf,
+            .tail = stored.tail,
+            .statement = stored.statement,
+            .max_encoded_bytes = stored.max_encoded_bytes,
+            .own_shape = try storage.dupe(u32, stored.own_shape),
+            .authority = stored.authority,
+            .fixed_logs = try storage.dupe(u32, staged.fixed_logs),
+            .owns_template = true,
+            .compressed = compressed,
+            .pack_ns = stored.pack_ns,
+        };
+        e.metadata = metadata;
+        e.replaceProgram(.{ .words = program });
+        program_owned = false;
+        mutex.lock();
+        defer mutex.unlock();
+        if (find(entries.items, stored.class_key)) |known| {
+            e.compressed = null; // caller keeps ownership on this path
+            e.owns_template = false; // caller releases staged
+            e.destroy();
+            if (!known.owns_template) return error.GpuNativeBorrowedRecursionTemplate;
+            return known;
+        }
+        try entries.append(a, e);
+        return e;
+    }
+
     const ClassData = struct {
         vars: []const u32,
         constants: []const [4]u32,

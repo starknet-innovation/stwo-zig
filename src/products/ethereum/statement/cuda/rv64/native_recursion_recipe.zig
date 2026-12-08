@@ -26,6 +26,18 @@ pub fn spanNow() u64 {
 
 const output_count: usize = 8;
 
+/// STWO_RV64_FOLD_SHAPE_KEY=1: install fold classes by circuit shape. The
+/// fold circuit already guesses child identity / FIXED root (om31_outer
+/// buildFoldMode, digest-bound), so only the GPU seed program's child table
+/// named them. That table is left blank in the installed class (and out of
+/// the InstalledCache key); every fold proof gets a bound copy at register
+/// (native_recursion_install bindFoldProofs) and the device child_binding
+/// verdict still checks each child region against it.
+pub fn foldShapeKey() bool {
+    const v = std.posix.getenv("STWO_RV64_FOLD_SHAPE_KEY") orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
 /// Optional helper starts only after the circuit stops mutating. Plan
 /// construction and preprocessed-column generation can then overlap safely.
 const PlanStart = struct {
@@ -73,13 +85,57 @@ pub const InstalledCache = struct {
     misses: usize = 0,
     waits: usize = 0,
     verified: usize = 0,
+    /// STWO_RV64_CLASS_STORE: hits on classes restored at service start.
+    store_hits: usize = 0,
+    loaded: usize = 0,
 
     const Slot = struct {
         building: bool,
         value: ?Installed = null,
         starts: [Seed.max_children]u32 = @splat(0),
         n_starts: usize = 0,
+        /// Restored from the class store (not built by this process).
+        from_store: bool = false,
+        /// Already in the class store (restored or saved).
+        persisted: bool = false,
     };
+
+    /// Service start, before any builder: a restored class. False when the
+    /// key is already present (the first one wins).
+    pub fn insertLoaded(self: *InstalledCache, k: [32]u8, value: Installed, starts: []const u32) !bool {
+        if (starts.len > Seed.max_children) return error.RecursionClassCacheStartsMismatch;
+        self.lock.lock();
+        defer self.lock.unlock();
+        const got = try self.slots.getOrPut(self.a, k);
+        if (got.found_existing) return false;
+        got.value_ptr.* = .{ .building = false, .value = value, .n_starts = starts.len, .from_store = true, .persisted = true };
+        @memcpy(got.value_ptr.starts[0..starts.len], starts);
+        self.loaded += 1;
+        return true;
+    }
+
+    pub const Unsaved = struct { key: [32]u8, value: Installed, starts: [Seed.max_children]u32, n_starts: usize };
+
+    /// Published classes not yet in the store. Called between blocks.
+    pub fn unsaved(self: *InstalledCache, a: std.mem.Allocator) ![]Unsaved {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var out: std.ArrayListUnmanaged(Unsaved) = .empty;
+        errdefer out.deinit(a);
+        var it = self.slots.iterator();
+        while (it.next()) |kv| {
+            const slot = kv.value_ptr;
+            if (slot.building or slot.persisted) continue;
+            try out.append(a, .{ .key = kv.key_ptr.*, .value = slot.value.?, .starts = slot.starts, .n_starts = slot.n_starts });
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    pub fn markPersisted(self: *InstalledCache, k: [32]u8) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.slots.getPtr(k)) |slot| slot.persisted = true;
+    }
 
     pub fn modeFromEnv() !Mode {
         const v = std.posix.getenv("STWO_RV64_RECURSION_CLASS_CACHE") orelse return .off;
@@ -124,6 +180,7 @@ pub const InstalledCache = struct {
         const slot = self.slots.getPtr(k) orelse return null;
         if (slot.building) return null;
         self.hits += 1;
+        self.store_hits += @intFromBool(slot.from_store);
         return borrow(slot.value.?);
     }
 
@@ -152,6 +209,7 @@ pub const InstalledCache = struct {
             if (starts.len != slot.n_starts or !std.mem.eql(u32, starts, slot.starts[0..slot.n_starts]))
                 return error.RecursionClassCacheStartsMismatch;
             self.hits += 1;
+            self.store_hits += @intFromBool(slot.from_store);
             return .{ .hit = borrow(slot.value.?) };
         }
     }
@@ -679,6 +737,10 @@ pub const Builder = struct {
             const image_words = (try Seed.Layout.of(shape.shape)).words;
             const bounds = try Seed.ChildRegion.of(try regionWordsForBytes(child.entry.max_encoded_bytes), image_words, 0, 0);
             shape.wire_words = bounds.wire_words;
+            if (foldShapeKey()) {
+                shape.identity = @splat(0);
+                shape.fixed_root = @splat(0);
+            }
         }
         const message = try Recipe.fold_message(count);
         var profile: [32]u8 = undefined;

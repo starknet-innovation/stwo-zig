@@ -267,6 +267,13 @@ pub const Statics = struct {
     last_use: u64 = 0,
 
     pub fn init(a: std.mem.Allocator, key: *const Schema.Authority, library: *std.DynLib, composition: bool, device_twiddles: bool) !*Statics {
+        return initWith(a, key, library, composition, device_twiddles, true);
+    }
+    /// `gather = false` (STWO_RV64_CLASS_STORE restore of a packed class):
+    /// the gathered FIXED raw evaluations live only in the packed class
+    /// image, so they are neither read from `key.pp` nor kept on the host
+    /// (`gathered_fixed` is empty; its extent stays `plan.gathered_fixed_words`).
+    pub fn initWith(a: std.mem.Allocator, key: *const Schema.Authority, library: *std.DynLib, composition: bool, device_twiddles: bool, gather: bool) !*Statics {
         const self = try a.create(Statics);
         errdefer a.destroy(self);
         self.* = .{ .public = undefined, .allocator = a, .gather = undefined, .gathered = &.{} };
@@ -300,16 +307,16 @@ pub const Statics = struct {
         // The plan's rosters must be the authority's own tree logs.
         if (!std.mem.eql(u32, plan.main.logs, main_logs) or !std.mem.eql(u32, plan.inter.logs, inter_logs)) return error.OuterPlanRosterMismatch;
         if (plan.main.eval_log != plan.inter.eval_log) return error.OuterTreeHeightsDiffer;
-        self.gathered = try a.alloc(u32, @intCast(plan.gathered_fixed_words));
+        self.gathered = try a.alloc(u32, if (gather) @intCast(plan.gathered_fixed_words) else 0);
         errdefer a.free(self.gathered);
-        for (self.gather, plan.gathered_offsets, plan.geometry.components) |indices, offset, c| {
+        if (gather) for (self.gather, plan.gathered_offsets, plan.geometry.components) |indices, offset, c| {
             const rows = @as(usize, 1) << @intCast(c.log);
             for (indices, 0..) |index, k| {
                 const values = key.pp.columns[index].values;
                 if (values.len != rows) return error.InvalidOuterFixedGather;
                 @memcpy(self.gathered[@as(usize, @intCast(offset)) + k * rows ..][0..rows], std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(values)));
             }
-        }
+        };
         self.public = .{ .identity = key.identity, .plan = plan, .gather = undefined, .gathered_fixed = self.gathered, .device_twiddles = device_twiddles, .main_logs = undefined, .inter_logs = undefined };
         for (&self.public.gather, self.gather) |*dst, src| dst.* = src;
         try self.addTable(plan.main.eval_log);

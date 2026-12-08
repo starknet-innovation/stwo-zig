@@ -927,6 +927,14 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         .deferred_pinned_words = if (overlap2) @intCast(try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20)) else 0,
     };
     defer if (installer.active) |epoch| epoch.deinit(source, a);
+    // STWO_RV64_CLASS_STORE: create the persistent recursion owner (which
+    // restores the stored classes) during service setup, not in admission.
+    if (std.posix.getenv("STWO_RV64_CLASS_STORE")) |store| if (store.len != 0 and setup_mode == .device_geometry) {
+        var store_timer = std.time.Timer.start() catch unreachable;
+        var classes = try installer.installRecursion(a, &libs, library, manifest_path, spool, true, &fixed_roots);
+        classes.deinit();
+        std.debug.print("GPU_CLASS_STORE service_start_load_ns={d}\n", .{store_timer.read()});
+    };
     if (source.guest != null) {
         try S.serveSpoolWith(a, spool, timer.read(), .{
             .ctx = &installer,
