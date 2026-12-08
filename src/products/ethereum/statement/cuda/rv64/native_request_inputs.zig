@@ -221,7 +221,9 @@ pub const Binding = struct {
             d.joined = true;
         }
         const now = std.time.Instant.now() catch d.started;
-        std.debug.print("GPU_OVERLAP2_CLASSES block={d} build_ns={d} since_start_ns={d} join_wait_ns={d} ok={}\n", .{ d.block, d.build_ns, now.since(d.started), timer.read(), if (d.result) |_| true else |_| false });
+        const setup_arena: u64 = if (self.setup_worker) |w| w.arenaWords() else 0;
+        const setup_persistent: u64 = if (self.setup_worker) |w| w.persistentWords() else 0;
+        std.debug.print("GPU_OVERLAP2_CLASSES block={d} build_ns={d} since_start_ns={d} join_wait_ns={d} ok={} setup_arena_words={d} setup_persistent_words={d}\n", .{ d.block, d.build_ns, now.since(d.started), timer.read(), if (d.result) |_| true else |_| false, setup_arena, setup_persistent });
         return d.result;
     }
 

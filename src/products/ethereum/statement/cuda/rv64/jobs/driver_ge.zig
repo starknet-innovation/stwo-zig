@@ -822,7 +822,7 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     const setup_words: u64 = std.mem.alignForward(u64, try envUnsigned("STWO_RV64_OVERLAP2_SETUP_WORDS", 1 << 30), W.Arena.granule);
     const setup_worker: ?*W.Worker = if (overlap2) try W.Worker.create(a, &libs.ops, .{ .device = config.devices[0], .arena_words = @intCast(setup_words), .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 }) else null;
     defer if (setup_worker) |w| w.destroy();
-    if (overlap2) std.debug.print("GPU_OVERLAP2 enabled setup_arena_words={d} persistent_reserve_words={d} pinned_reserve_words={d}\n", .{ setup_words, try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 1 << 30), try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 64 << 20) });
+    if (overlap2) std.debug.print("GPU_OVERLAP2 enabled setup_arena_words={d} persistent_reserve_words={d} pinned_reserve_words={d}\n", .{ setup_words, try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 512 << 20), try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20) });
     const Chain = CPU.rv64_gkr_chain;
     const version = try Chain.version();
     const identity: [32]u8 = Chain.versionIdentity(version) catch |err| blk: {
@@ -893,8 +893,8 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         .truth_setups = if (truth_setups) |*setups| setups else null,
         .setup_worker = setup_worker,
         .setup_words = setup_words,
-        .deferred_persistent_words = if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 1 << 30) else 0,
-        .deferred_pinned_words = if (overlap2) @intCast(try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 64 << 20)) else 0,
+        .deferred_persistent_words = if (overlap2) try envUnsigned("STWO_RV64_OVERLAP2_PERSISTENT_WORDS", 512 << 20) else 0,
+        .deferred_pinned_words = if (overlap2) @intCast(try envUnsigned("STWO_RV64_OVERLAP2_PINNED_WORDS", 256 << 20)) else 0,
     };
     defer if (installer.active) |epoch| epoch.deinit(source, a);
     if (source.guest != null) {
