@@ -421,8 +421,8 @@ pub const Source = struct {
                 const started = !complete and session.canBeginWindow();
                 if (started) try session.beginWindow();
                 const publication_start = timer.read();
-                if (segments == 0) if (S.admission_started) |started| if (std.time.Instant.now()) |now| {
-                    std.debug.print("GPU_PREGPU_FIRST_SEGMENT block={d} since_admission_ns={d}\n", .{ b.number, now.since(started) });
+                if (segments == 0) if (S.admission_started) |admitted| if (std.time.Instant.now()) |now| {
+                    std.debug.print("GPU_PREGPU_FIRST_SEGMENT block={d} since_admission_ns={d}\n", .{ b.number, now.since(admitted) });
                 } else |_| {};
                 try feed.segment(.{
                     .segment = segments,

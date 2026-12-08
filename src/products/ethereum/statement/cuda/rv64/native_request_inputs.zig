@@ -583,6 +583,8 @@ pub const Binding = struct {
         var truth_class_ns: u64 = 0;
         defer std.debug.print("GPU_ADMISSION_INPUTS block={d} pre_register_ns={d} register_ns={d} post_register_ns={d} truth_keys_ns={d} truth_seal_ns={d} truth_class_ns={d}\n", .{ wb.block, pre_register_ns, register_ns, phase_timer.read() -| pre_register_ns -| register_ns, keys_ns, seal_ns, truth_class_ns });
         var early_ns: u64 = 0;
+        var late_marks: [4]u64 = @splat(0);
+        defer std.debug.print("GPU_PREGPU_LATE block={d} join_ns={d} expected_ns={d} bound_ns={d} inputs_ns={d} early_leaves_ns={d}\n", .{ wb.block, late_marks[0], late_marks[1] -| late_marks[0], late_marks[2] -| late_marks[1], late_marks[3] -| late_marks[2], early_ns });
         const inv = self.native.inventories.get(wb.block) orelse return error.GpuNativeInventoryMissing;
         if (self.options.grouped_recursion and inv.fixed_device == null) return error.ServiceGroupRequiresProoflessInstall;
         if (native_keys.len != inv.count()) return error.GpuNativeCaptureSegmentCountChanged;
@@ -625,9 +627,11 @@ pub const Binding = struct {
         const keys_start = phase_timer.read();
         if (early_truth == null) b.keys = try self.truthKeys(inv, decls);
         keys_ns = if (early_truth != null) early_state.keys_ns else phase_timer.read() -| keys_start;
+        late_marks[0] = phase_timer.read();
         const cpus = try a.alloc(*const NCB.Setup, inv.count());
         for (cpus, 0..) |*setup, i| setup.* = inv.setup(i);
         const expected = try ProductCPU.rv64_ethereum_receiver.expectedFromRequests(inv.image, program.identity, inv.requests, config.max_steps, config.batch_steps, true);
+        late_marks[1] = phase_timer.read();
         b.grouped = self.options.grouped_recursion and try groupedTail(b.keys.?.truths, cpus.len);
         const truth_seals: []FixedSeal = if (early_truth != null) early_state.seals else if (inv.fixed_device != null) try a.alloc(FixedSeal, decls.len) else &.{};
         const seal_start = phase_timer.read();
@@ -645,6 +649,7 @@ pub const Binding = struct {
             b.inventory = try Execution.Inventory.initBound(inv.envelope, self.a, cpus, b.keys.?.truths, inv.requests, expected, inv.config, .{ .receiver = &b.fixed.? });
         }
         seal_ns = if (early_truth != null) early_state.seal_ns else phase_timer.read() -| seal_start;
+        late_marks[2] = phase_timer.read();
         b.native_inputs = try a.alloc(S2.RequestInputs, inv.count());
         const rec = for (self.native.blocks.items) |r| {
             if (r.block == wb.block) break r;
@@ -672,6 +677,7 @@ pub const Binding = struct {
             std.debug.print("GPU_M8_GN_TRUTH class={s} family={s} log={} calls={} first={} main_words={} inter_words={} comp_words={} compact_per_call={}\n", .{ std.fmt.bytesToHex(key[0..6], .lower), @tagName(truth), class.log, truth.count(), truth.first(), class.mainEvalWords(), class.inter_plan.coefficient_cells, class.composition.coefficientWords(), class.compact_words_per_call });
         }
         truth_class_ns = phase_timer.read() -| truth_class_start;
+        late_marks[3] = phase_timer.read();
         if (early_truth != null) {
             std.debug.print("GPU_PREGPU_TRUTH_EARLY block={d} keys_ns={d} seal_ns={d} class_ns={d} early_wall_ns={d} late_class_ns={d}\n", .{ wb.block, early_state.keys_ns, early_state.seal_ns, early_state.class_ns, early_state.wall_ns, truth_class_ns });
             truth_class_ns += early_state.class_ns;
