@@ -192,6 +192,12 @@ pub const Registry = struct {
         defer self.mutex.unlock();
         return self.by_rows.get(rows) orelse error.GpuNativeClassNotWarmed;
     }
+    /// Install time, before warm: the registered spec (class data only).
+    pub fn specOf(self: *Registry, key: G.ClassKey) !Schema.Spec {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.specs.get(key) orelse error.GpuNativeClassNotWarmed;
+    }
     pub fn class(self: *Registry, key: G.ClassKey) !*const Schema.Class {
         self.mutex.lock();
         defer self.mutex.unlock();

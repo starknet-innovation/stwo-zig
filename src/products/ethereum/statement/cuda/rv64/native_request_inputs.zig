@@ -390,20 +390,13 @@ pub const Binding = struct {
             const leaf_shape = try OSD.Shape.fromPcs(f0.pcs.prepared.metadata.shape, &storage);
             const image_words = (try OSD.Layout.of(leaf_shape)).words;
             if (image_words != f0.program.pcs_words) return error.GpuNativeLeafImageShape;
-            const c = try self.binding.registry.class(key);
+            const spec = try self.binding.registry.specOf(key);
             const fr = self.native.class(key).?.framing.?;
             const zero_claims = try a.alloc(core.fields.om31.OM31, fr.claim_count);
             @memset(zero_claims, core.fields.om31.OM31.zero());
             const words = try CPU.rv64_om31_cpu_leaf.expectedWords(a, inv.setup(i), inv.requests[i], b.inventory.?.first_ids[i], b.inventory.?.workers[i], @splat(0), @splat(0), @splat(0), zero_claims);
-            const spec = LB.Cpu{
-                .geometry = .{ .wire_words = 0, .image_words = 0, .tail_seeds = 0 },
-                .plan = c.spec.gkr,
-                .section = &c.section,
-                .physical = &fr.program,
-                .public_words = words,
-                .claims = fr.claim_count,
-            };
-            leaf.* = .{ .image_words = std.math.cast(u32, image_words) orelse return error.GnNodeChildRegion, .tail_seeds = try spec.saturatedTailSeeds(a), .output_words = output_words };
+            const tail = try LB.saturatedCpuTailSeeds(a, spec.gkr, words, fr.claim_count);
+            leaf.* = .{ .image_words = std.math.cast(u32, image_words) orelse return error.GnNodeChildRegion, .tail_seeds = tail, .output_words = output_words };
         }
         for (b.truths, out[native_keys.len..]) |truth, *leaf| {
             const class = factory.classes.get(truth.class).?.class;

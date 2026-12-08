@@ -90,6 +90,17 @@ pub const Cpu = struct {
     }
 };
 
+/// Saturated receiver tail of a CPU leaf from its GKR plan alone (the
+/// section is laid out as Class.init does: plan.addFields at base 0). Used
+/// before the Stage-1 class is warmed; the caller asserts it against the
+/// built recursion leaf.
+pub fn saturatedCpuTailSeeds(a: std.mem.Allocator, plan: *const NG.Plan, public_words: []const u32, claims: usize) !u32 {
+    var section: Slab.ProofLayout = .{};
+    try plan.addFields(&section);
+    const spec = Cpu{ .geometry = .{ .wire_words = 0, .image_words = 0, .tail_seeds = 0 }, .plan = plan, .section = &section, .physical = undefined, .public_words = public_words, .claims = claims };
+    return spec.saturatedTailSeeds(a);
+}
+
 /// A cubic contributes at most four OM31 coefficients. When the exact
 /// receiver tail is full, each round must use all four. A shorter tail
 /// needs authenticated round counts to distinguish different placements.
