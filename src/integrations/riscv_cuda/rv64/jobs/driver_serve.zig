@@ -484,6 +484,7 @@ pub fn serveSpoolWith(a: std.mem.Allocator, spool_path: []const u8, init_ns: u64
                 continue;
             };
             p.admission_ns = admission_ns;
+            std.debug.print("GPU_PREGPU_TTFK block={d} admission_ns={d} begin_ns={d}\n", .{ n.block, admission_ns, admission_timer.read() -| admission_ns });
             queue[queued] = .{ .stem = n.stem, .block = n.block, .service = svc, .pending = p, .queue_ns = queue_ns, .out = out };
             queued += 1;
             continue;

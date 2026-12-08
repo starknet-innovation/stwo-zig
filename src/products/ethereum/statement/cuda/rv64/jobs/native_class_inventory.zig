@@ -79,6 +79,11 @@ pub const Inventory = struct {
         guest_bulk_words: u32 = 0,
         /// Host wall of this segment's keys + FIXED authority [M].
         setup_ns: u64 = 0,
+        /// Of which: CPU setup (0 when early-prepared), device FIXED seal,
+        /// expected worker [M].
+        cpu_ns: u64 = 0,
+        seal_ns: u64 = 0,
+        early_hit: bool = false,
         start_step: u64 = 0,
         resident_counts: ?Pack.ResidentCounts = null,
         guest_layout: ?Guest.CompactLoan.Layout = null,
@@ -190,6 +195,7 @@ pub const Inventory = struct {
         var t = try std.time.Timer.start();
         const decl = self.decls[i];
         const prepared = if (self.early) |early| early.take(i, decl) else null;
+        seg.early_hit = prepared != null;
         seg.setup = prepared orelse if (self.fixed_device) |device|
             try FixedSetup.prepareCpu(self.a, &self.image.authority, self.program_identity, decl, self.metadata, &device.tables.host)
         else
@@ -199,6 +205,7 @@ pub const Inventory = struct {
             seg.setup = null;
         }
         const key = &seg.setup.?.key;
+        seg.cpu_ns = t.read();
         if (self.fixed_device) |device| {
             const region = blk: {
                 const columns = try self.setup(i).fixedColumns(self.a);
@@ -206,6 +213,7 @@ pub const Inventory = struct {
                 const descriptor: FixedAuthority.Fixed.CommitmentDescriptor = .{ .log_blowup = self.config.fri_config.log_blowup_factor };
                 break :blk try device.sealEvaluations(self.a, columns, descriptor, key.root, null);
             };
+            seg.seal_ns = t.read() -| seg.cpu_ns;
             const producer = try FixedAuthority.ProducerKey.fromDeviceRoot(key, self.config, region.root);
             try seg.setup.?.releaseFixedWitness();
             seg.expected = try Execution.localCpuExpectedForEnvelope(self.envelope, self.a, self.setup(i), self.requests[i], @intCast(i), self.first_ids[i], self.config, producer.header);
@@ -514,6 +522,25 @@ pub const Builder = struct {
             var wt = try std.time.Timer.start();
             try self.registerFresh(fresh.items);
             warm_ns = wt.read();
+        }
+        {
+            var cpu_sum: u64 = 0;
+            var seal_sum: u64 = 0;
+            var setup_max: u64 = 0;
+            var build_max: u64 = 0;
+            var build_sum: u64 = 0;
+            var early_hits: usize = 0;
+            for (inv.segs) |seg| {
+                cpu_sum += seg.cpu_ns;
+                seal_sum += seg.seal_ns;
+                setup_max = @max(setup_max, seg.setup_ns);
+                early_hits += @intFromBool(seg.early_hit);
+            }
+            for (keys) |k| if (self.classes.get(k)) |c| {
+                build_max = @max(build_max, c.build_ns);
+            };
+            for (fresh.items) |c| build_sum += c.build_ns;
+            std.debug.print("GPU_PREGPU_NATIVE_SHAPE block={d} segments={d} fresh={d} threads={d} inventory_ns={d} classes_ns={d} register_ns={d} cpu_setup_sum_ns={d} seal_sum_ns={d} setup_max_ns={d} build_max_ns={d} fresh_build_sum_ns={d} early_hits={d}\n", .{ wb.block, n, fresh.items.len, threads, inventory_ns, classes_ns, warm_ns, cpu_sum, seal_sum, setup_max, build_max, build_sum, early_hits });
         }
         const rec = BlockRecord{ .block = wb.block, .keys = keys, .rows = rows, .public_inputs = public_inputs, .build_ns = timer.read(), .inventory_ns = inventory_ns, .classes_ns = classes_ns, .threads = @intCast(threads), .miss = miss, .new_classes = @intCast(fresh.items.len), .register_ns = warm_ns };
         self.mutex.lock();

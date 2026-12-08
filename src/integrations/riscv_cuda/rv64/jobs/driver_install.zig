@@ -659,9 +659,13 @@ pub const Owner = struct {
             const l = s.lane;
             const ex = &self.ops.exec;
             const wt = &self.ops.wait;
+            var lane_timer = std.time.Timer.start() catch unreachable;
+            var marks: [6]u64 = @splat(0);
+            defer std.debug.print("GPU_PREGPU_LANE device={d} arena_ns={d} slab_ns={d} timing_ns={d} mirrors_ns={d} batches_ns={d} fill_ns={d} phase_a_words={d} phase_b_words={d} slab_words={d}\n", .{ s.device, marks[0], marks[1] -| marks[0], marks[2] -| marks[1], marks[3] -| marks[2], marks[4] -| marks[3], lane_timer.read() -| marks[4], l.plan.phase_a_words, l.plan.phase_b_words, l.plan.slab_words });
             // lint:install-begin — every device/pinned allocation and event of a request.
             l.main = try w.installPlanArena(@intCast(l.plan.phase_a_words), @intCast(l.plan.phase_b_words));
             self.install_allocations += 1;
+            marks[0] = lane_timer.read();
             var slab: ?[*]u32 = null;
             try O.checkDeviceAllocation(ex.alloc_u32_long(w.context, @intCast(2 * l.plan.slab_words), &slab));
             self.install_allocations += 1;
@@ -669,7 +673,9 @@ pub const Owner = struct {
             const ptr = slab orelse return error.CudaArenaFailed;
             l.slab = .{ .{ .ptr = ptr, .words = half }, .{ .ptr = ptr + half, .words = half } };
             l.slab_allocated = true;
+            marks[1] = lane_timer.read();
             try w.reserveTimingPairs(self.config.max_segments, self.peer_ops.event_create_timed);
+            marks[2] = lane_timer.read();
             for (0..2) |p| {
                 var host: ?*anyopaque = null;
                 try O.check(wt.host_alloc(half * 4, &host));
@@ -678,9 +684,11 @@ pub const Owner = struct {
                 try O.check(self.peer_ops.event_create_timed(&l.start_event[p]));
                 try O.check(self.peer_ops.event_create_timed(&l.end_event[p]));
             }
+            marks[3] = lane_timer.read();
             try w.reserveBatches(self.config.max_jobs_per_device, self.config.batch_pinned_words);
             self.peer.streams[s.device] = w.execStream();
             for (self.peer.events[s.device]) |*e| try O.check(wt.event_create(e));
+            marks[4] = lane_timer.read();
             // lint:install-end
             // Both slab parities zeroed once, and waited here (install, not a
             // request): no flag word ever holds cudaMalloc garbage, and no
