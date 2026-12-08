@@ -18,6 +18,7 @@ const RC = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.recursion_
 const Sources = @import("stwo_riscv_cuda_integration").rv64.execution.source.gkr_sources;
 const CaptureBinding = @import("../native_capture_bind.zig");
 const RequestInputs = @import("../native_request_inputs.zig");
+const Preparation = @import("../recursion_preparation.zig");
 const Roms = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.native_pack.Roms;
 pub const Source = @import("guest_capture_source.zig").Source;
 
@@ -36,6 +37,16 @@ const default_ring_buffers: u64 = 32;
 const default_ring_bytes: u64 = 4 << 20;
 /// Batch pinned pool per GPU for Stage1 GKR metadata (n-stage1: small per job).
 const default_batch_pinned_bytes: u64 = 1 << 20;
+/// Two-phase admission: the recursion-class setup worker's device arena, the
+/// persistent words its classes may keep resident across epochs, and the
+/// pinned staging they add to the request batches.
+const class_setup_words: u64 = 1 << 30;
+const class_persistent_words: u64 = 512 << 20;
+const class_pinned_words: usize = 256 << 20;
+/// Pinned request staging reserved at service start beyond the plan
+/// defaults; covers the block-dependent staging of large blocks so the first
+/// install does not allocate pinned memory.
+const batch_margin_words: usize = 256 << 20;
 
 /// `Host`: rv64/class_setup_composition.zig, handed in by the combined
 /// entry (it reads the legacy composition Context, which the sync lint keeps
@@ -57,6 +68,9 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     var workers: [G.max_devices]*W.Worker = undefined;
     var made: usize = 0;
     defer for (workers[0..made]) |w| w.destroy();
+    // Runs after the last epoch retired its lanes, before the workers go.
+    defer S.releaseKeptLanes(&libs.ops, &peer);
+    defer RequestInputs.releaseTruthStore(a);
     // [M component] truth-reuse-1 preserves all seven real-block truth
     // proofs with a lower scratch high-water. Keep opt-in for request gates.
     const reuse = try envUnsigned("STWO_RV64_M8_GPU_NATIVE_REUSE", 0);
@@ -68,6 +82,35 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         workers[made] = try W.Worker.create(a, &libs.ops, .{ .device = d, .arena_words = 1 << 16, .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 });
         made += 1;
     }
+    // Two-phase admission (one GPU, device geometry): recursion classes are
+    // built beside the request's native/truth jobs. Their FIXED commitments
+    // run on a setup worker (own streams and arena on GPU 0), sized here,
+    // before any memory plan measures the device.
+    // STWO_RV64_ADMISSION_SERIAL=1 builds the classes before the request.
+    const two_phase = setup_mode == .device_geometry and made == 1 and !Preparation.serial();
+    const setup_words: u64 = std.mem.alignForward(u64, class_setup_words, W.Arena.granule);
+    // Reserve the request batch slots and their pinned staging at service
+    // start, before readiness. Installs grow them only when a plan needs more.
+    {
+        const Reserve = struct {
+            jobs: usize,
+            words: usize,
+            fn run(raw: *anyopaque, w: *W.Worker) anyerror!void {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                try w.reserveBatches(r.jobs, r.words);
+            }
+        };
+        const defaults = R.Config{ .capacity_words = &.{}, .max_segments = 0, .slab_words = 0 };
+        const pinned: usize = @intCast(@max(defaults.batch_pinned_words, default_batch_pinned_bytes / 4) + (if (two_phase) class_pinned_words else 0) + batch_margin_words);
+        var reserve = Reserve{ .jobs = defaults.max_jobs_per_device, .words = pinned };
+        for (workers[0..made]) |w| try w.call(.{ .ctx = &reserve, .run = Reserve.run });
+    }
+    const setup_worker: ?*W.Worker = if (two_phase) try W.Worker.create(a, &libs.ops, .{ .device = config.devices[0], .arena_words = @intCast(setup_words), .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 }) else null;
+    defer if (setup_worker) |w| w.destroy();
+    // The persistent recursion owner (cached classes on the workers above)
+    // is freed after the last epoch and before its workers.
+    defer Host.releaseRecursion();
+    if (Preparation.trace()) std.debug.print("GPU_ADMISSION_TRACE phase=service two_phase={d} setup_words={d}\n", .{ @intFromBool(two_phase), setup_words });
     const Chain = CPU.rv64_gkr_chain;
     const version = try Chain.version();
     const identity: [32]u8 = Chain.versionIdentity(version) catch |err| blk: {
@@ -95,7 +138,13 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         // Admission follows the Ethereum bundle envelope. The exchange reserves
         // only the actual, independently registered truth roster for this service.
         .max_truths = (CPU.rv64_gkr_bundle_wire.Limits{}).max_truths,
-        .exchange_partials = version != .flat,
+        // No production job publishes a per-GPU partial slot (only the
+        // driver_probe test harness does), so requiring partial flags in
+        // chained modes (m5-chain-v1 / m6-native-v2-strict) made
+        // Check.exchange_complete reject every request (flag 1 unset). The
+        // seal chi chain reads the root slots directly; omit the partials.
+        .exchange_partials = false,
+        .exchange_chain_scratch = version != .flat,
         .pool_current = libs.base.lookup(*const fn (*anyopaque, *usize, *usize) callconv(.c) c_int, "stwo_exec_context_pool_current"),
         .fixed_pool = if (std.posix.getenv("STWO_RV64_DEVICE_ARENA")) |v| !std.mem.eql(u8, v, "0") else true,
         .prewarm_resources = (try envUnsigned("STWO_RV64_M9_CLASS_PACKED_INGRESS", 0)) == 1,
@@ -130,8 +179,19 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         .spool = spool,
         .mode = setup_mode,
         .truth_setups = if (truth_setups) |*setups| setups else null,
+        .setup_worker = setup_worker,
+        .setup_words = setup_words,
+        .deferred_persistent_words = if (two_phase) class_persistent_words else 0,
+        .deferred_pinned_words = if (two_phase) class_pinned_words else 0,
     };
     defer if (installer.active) |epoch| epoch.deinit(source, a);
+    // STWO_RV64_CLASS_STORE (a directory): create the persistent recursion
+    // owner, which restores the stored classes, during service setup rather
+    // than inside the first admission.
+    if (std.posix.getenv("STWO_RV64_CLASS_STORE")) |store| if (store.len != 0 and setup_mode == .device_geometry) {
+        var classes = try installer.installRecursion(a, &libs, library, manifest_path, spool, true, &fixed_roots);
+        classes.deinit();
+    };
     if (source.guest != null) {
         try S.serveSpoolWith(a, spool, timer.read(), .{
             .ctx = &installer,
@@ -192,6 +252,11 @@ const Installer = struct {
     truth_setups: ?*RequestInputs.TruthSetups,
     active: ?*Epoch = null,
     serial: S.Service.Serial = .{},
+    /// Two-phase admission's class setup worker (null: serial admission).
+    setup_worker: ?*W.Worker = null,
+    setup_words: u64 = 0,
+    deferred_persistent_words: u64 = 0,
+    deferred_pinned_words: usize = 0,
 
     fn admit(raw: *anyopaque, block: u64) !*S.Service {
         const self: *Installer = @ptrCast(@alignCast(raw));
@@ -214,6 +279,9 @@ const Installer = struct {
 
     fn install(self: *Installer, blocks: []const u64) !*Epoch {
         const a = self.a;
+        var phase_timer = std.time.Timer.start() catch unreachable;
+        var phase_marks: [4]u64 = @splat(0);
+        defer if (Preparation.trace()) std.debug.print("GPU_ADMISSION_TRACE phase=install block={d} prepare_guest_ns={d} recursion_owner_ns={d} binding_ns={d} service_install_ns={d}\n", .{ blocks[0], phase_marks[0], phase_marks[1] -| phase_marks[0], phase_marks[2] -| phase_marks[1], phase_marks[3] -| phase_marks[2] });
         const epoch = try a.create(Epoch);
         errdefer a.destroy(epoch);
         const device_execution = self.mode == .device_geometry;
@@ -237,12 +305,23 @@ const Installer = struct {
                 config.reclaimable = &epoch.replay;
             }
         }
+        phase_marks[0] = phase_timer.read();
         var setup_workers = if (self.source.setup_pool) |pool| try engine.work_pool.ScopedPoolBinding.init(pool) else null;
         defer if (setup_workers) |*scope| scope.deinit();
         epoch.recursion = try self.installRecursion(a, self.libs, self.library, self.manifest, self.spool, device_execution, self.fixed_roots);
         errdefer epoch.recursion.deinit();
+        phase_marks[1] = phase_timer.read();
         const binding = try B.Binding.init(a, self.libs, self.workers, .{ .identity = self.identity }, .{});
         binding.proofless_setup = device_execution;
+        const deferred = self.setup_worker != null and device_execution;
+        binding.deferred_recursion = deferred;
+        if (deferred) {
+            config.deferred_recursion = true;
+            config.deferred_persistent_words = self.deferred_persistent_words;
+            config.deferred_pinned_words = self.deferred_pinned_words;
+            // Packed classes carry the request-side class_unpack check.
+            config.deferred_node_checks = if (config.prewarm_resources) &.{.class_unpack} else &.{};
+        }
         epoch.binding = binding;
         errdefer binding.deinit();
         epoch.fixed_device = if (device_execution) .{
@@ -270,7 +349,14 @@ const Installer = struct {
         self.source.guest_binding = &epoch.capture;
         errdefer self.source.guest_binding = null;
         epoch.inputs = .{ .a = a, .native = &epoch.builder, .binding = binding, .base = &self.libs.base, .options = self.source.inputs_options, .recursion_classes = epoch.recursion, .truth_setups = self.truth_setups, .profile = self.source.profile };
+        if (deferred) {
+            epoch.inputs.two_phase = true;
+            epoch.inputs.setup_worker = self.setup_worker;
+            epoch.inputs.setup_capacity = .{ .words = self.setup_words + (256 << 20) };
+            epoch.inputs.setup_pool = self.source.setup_pool;
+        }
         errdefer epoch.inputs.deinit();
+        if (device_execution) epoch.builder.inventory_hook = epoch.inputs.inventoryHook();
         if (device_execution) config.resource_peak = .{ .ctx = &epoch.inputs, .words = RequestInputs.Binding.resourcePeak };
         binding.fallback.ctx = &epoch.inputs;
         binding.fallback.recursion_shape = RequestInputs.Binding.shape;
@@ -279,6 +365,8 @@ const Installer = struct {
         binding.bindInputs(epoch.inputs.hooks());
         binding.bindNodeOps(self.libs, self.peer.*);
         const ring = S.RingConfig{ .buffers = default_ring_buffers, .words = default_ring_bytes / 4 };
+        phase_marks[2] = phase_timer.read();
+        defer phase_marks[3] = phase_timer.read();
         epoch.service = S.Service.install(a, &self.libs.ops, self.peer, self.workers, binding.nativeFactory(), binding.recursionFactory(), self.source.source(), blocks, config, ring) catch |err| {
             std.debug.print("GPU_M8_GN_BIND install_failed error={s}\n", .{@errorName(err)});
             binding.reportStage1();

@@ -67,6 +67,11 @@ pub const Request = struct {
     /// Output directory: when set, after the single wait the factories'
     /// `publish` hooks write their artifacts there (native, then recursion).
     out: ?std.fs.Dir = null,
+    /// Two-phase admission (one GPU): the
+    /// recursion classes are still being built when `begin` runs. Native and
+    /// truth jobs are enqueued at once; recursion nodes are planned, made and
+    /// enqueued by `finish` after RecursionFactory.late.
+    deferred_recursion: bool = false,
 };
 
 pub const Published = struct { id: G.ProofId, bytes: []u8 };
@@ -111,6 +116,12 @@ pub const Receipt = struct {
     capture_wait_ns: u64 = 0,
     peer_publishes: u64 = 0,
     peer_copies: u64 = 0,
+    /// Admission overlap: host time in `finish` waiting for and warming the
+    /// deferred recursion classes, then planning/making/enqueueing them.
+    deferred_late_ns: u64 = 0,
+    deferred_plan_ns: u64 = 0,
+    deferred_make_ns: u64 = 0,
+    deferred_enqueue_ns: u64 = 0,
     slab_words: [G.max_devices]u64 = @splat(0),
     root_device: u32 = 0,
     final_device: u32 = 0,
@@ -231,6 +242,14 @@ pub const Driver = struct {
             f.release();
             self.a.destroy(f);
         }
+        if (f.deferred) f.resumeDeferred() catch |err| {
+            // Batch A was enqueued without a tail: drain it before any job
+            // aborts or this parity's arena/slab can be reused.
+            std.log.warn("M8 GPU-native request {d}: deferred recursion failed: {s}", .{ f.req.id, @errorName(err) });
+            f.quiesce();
+            f.abortAll();
+            return err;
+        };
         return f.complete();
     }
 };
@@ -240,6 +259,26 @@ pub const Driver = struct {
 // the default weight of one. This affects placement only, never admission.
 fn placementWeight(class: *const G.ClassEntry, words: usize) u64 {
     return if (class.cost_us > 1) class.cost_us else @max(1, words >> 20);
+}
+
+fn isRecursion(kind: G.ProofKind) bool {
+    return kind == .leaf or kind == .fold or kind == .root;
+}
+
+/// Deferred-recursion slab order: every other proof first (original order),
+/// then the recursion proofs, whose capacities are known only later.
+fn deferredOrder(a: std.mem.Allocator, placed: []D.ProofPlacement) ![]D.ProofPlacement {
+    const out = try a.alloc(D.ProofPlacement, placed.len);
+    var i: usize = 0;
+    for (placed) |p| if (!isRecursion(p.id.kind)) {
+        out[i] = p;
+        i += 1;
+    };
+    for (placed) |p| if (isRecursion(p.id.kind)) {
+        out[i] = p;
+        i += 1;
+    };
+    return out;
 }
 
 pub const InFlight = struct {
@@ -261,6 +300,17 @@ pub const InFlight = struct {
     batches: []W.Batch = &.{},
     hooks: []Hook = &.{},
     truth_classes: []*const G.ClassEntry = &.{},
+    /// Admission overlap state (see Request.deferred_recursion).
+    deferred: bool = false,
+    batches_b: []W.Batch = &.{},
+    hooks_b: []Hook = &.{},
+    native_keys: []G.ClassKey = &.{},
+    truth_keys: []G.ClassKey = &.{},
+    rec: []D.RecursionNode = &.{},
+    node_cls: []*const G.ClassEntry = &.{},
+    spec_order: []D.ProofPlacement = &.{},
+    specs: []G.ProofSpec = &.{},
+    stage_one: usize = 0,
     receipt: Receipt = .{},
     ran: bool = false,
     /// `release` detaches the capture (set once begin owns it).
@@ -271,7 +321,8 @@ pub const InFlight = struct {
     posted: [G.max_devices]W.CallDone = @splat(.{}),
 
     const Hook = struct { f: *InFlight, device: u32 };
-    const Where = struct { device: u32, pos: u32 };
+    /// `part` 1: the deferred recursion batch (`batches_b`).
+    const Where = struct { device: u32, pos: u32, part: u1 = 0 };
 
     fn alloc(self: *InFlight) std.mem.Allocator {
         return self.arena.allocator();
@@ -300,6 +351,9 @@ pub const InFlight = struct {
         const S = req.segment_rows.len;
         if (S == 0 or S > drv.config.max_segments) return error.GpuNativeSegmentsExceedPlan;
         const devices: u32 = @intCast(drv.lanes.len);
+        if (req.deferred_recursion and !drv.config.deferred_recursion) return error.GpuNativeDeferredRecursionNotInstalled;
+        if (req.deferred_recursion and devices != 1) return error.GpuNativeDeferredRecursionMultiGpu;
+        self.deferred = req.deferred_recursion;
         // classes (fail closed on a miss: never built on the request path)
         const native_cls = try a.alloc(*const G.ClassEntry, S);
         const native_keys = try a.alloc(G.ClassKey, S);
@@ -336,6 +390,11 @@ pub const InFlight = struct {
         const node_cls = try a.alloc(*const G.ClassEntry, rec.len);
         const node_keys = try a.alloc(G.ClassKey, rec.len);
         for (rec, 0..) |*rn, id| {
+            if (self.deferred) {
+                // Classes do not exist yet: placement weight only (one GPU).
+                rn.cost = 1;
+                continue;
+            }
             const kind = D.recursionKind(shape_probe, @intCast(id));
             // The node's authority: the classes of what it verifies (children
             // before parents, so every child key is known here).
@@ -362,11 +421,11 @@ pub const InFlight = struct {
         if (two_stage and req.truths > drv.exchange_cap.capacity_truths) return error.GpuNativeTruthsExceedPlan;
         self.dag = try D.build(drv.a, .{ .devices = devices, .seal_device = drv.config.seal_device, .segments = segs, .truths = truths, .truth_after_seal = req.truth_after_seal, .truth_two_stage = two_stage, .recursion = rec, .root = req.root, .main_capacity = main_cap });
         const dag = &self.dag.?;
-        for (dag.recursion, node_cls) |id, class| {
+        if (!self.deferred) for (dag.recursion, node_cls) |id, class| {
             if (class.phase_b and !dag.nodes[id].phase_b) return error.GpuNativeClassRequiresPhaseB;
-        }
+        };
         // slab layout from class constants
-        const placed = try dag.proofIds(a);
+        const placed = if (self.deferred) try deferredOrder(a, try dag.proofIds(a)) else try dag.proofIds(a);
         const specs = try a.alloc(G.ProofSpec, placed.len);
         // The request pseudo-proof carries the stage-one bytes (native seal
         // job): fixed base + each segment class's share, when any is declared.
@@ -376,7 +435,7 @@ pub const InFlight = struct {
             const entry: ?*const G.ClassEntry = switch (p.id.kind) {
                 .native_segment => native_cls[p.id.ordinal],
                 .truth => truth_cls[p.id.ordinal],
-                .leaf, .fold, .root => node_cls[p.id.ordinal],
+                .leaf, .fold, .root => if (self.deferred) null else node_cls[p.id.ordinal],
                 .request => null,
             };
             if (req.slab_classes.len != 0) {
@@ -388,12 +447,25 @@ pub const InFlight = struct {
                 if (!matched) return error.GpuNativeCaptureShapeChanged;
             }
             spec.* = Install.proofSpec(entry, p.id, p.device, stage_one);
+            // Deferred recursion: a zero-capacity placeholder with the checks
+            // its class will carry. Placeholders sit after every other entry,
+            // so their final capacities move no other proof's region.
+            if (self.deferred and isRecursion(p.id.kind)) spec.* = .{ .id = p.id, .device = p.device, .max_encoded_bytes = 0, .extra_checks = drv.config.deferred_node_checks };
+        }
+        if (self.deferred) {
+            self.native_keys = native_keys;
+            self.truth_keys = truth_keys;
+            self.rec = rec;
+            self.node_cls = node_cls;
+            self.spec_order = placed;
+            self.specs = specs;
+            self.stage_one = stage_one;
         }
         // Install capacities fix every exchange offset; only GPUs that host a
         // segment own a partial slot (a GPU without one could never publish it).
         var partial_mask: u8 = 0;
         for (0..S) |s| partial_mask |= @as(u8, 1) << @intCast(dag.nodes[dag.stage1[s]].device);
-        self.exchange = .{ .segments = @intCast(S), .claims_per_segment = claims, .devices = devices, .capacity_segments = drv.exchange_cap.capacity_segments, .capacity_claims = drv.exchange_cap.capacity_claims, .partial_mask = partial_mask, .partials_enabled = drv.exchange_cap.partials_enabled, .truths = if (two_stage) req.truths else 0, .capacity_truths = drv.exchange_cap.capacity_truths, .receipts = drv.exchange_cap.receipts, .child_wire_words = drv.exchange_cap.child_wire_words };
+        self.exchange = .{ .segments = @intCast(S), .claims_per_segment = claims, .devices = devices, .capacity_segments = drv.exchange_cap.capacity_segments, .capacity_claims = drv.exchange_cap.capacity_claims, .partial_mask = partial_mask, .partials_enabled = drv.exchange_cap.partials_enabled, .truths = if (two_stage) req.truths else 0, .capacity_truths = drv.exchange_cap.capacity_truths, .receipts = drv.exchange_cap.receipts, .child_wire_words = drv.exchange_cap.child_wire_words, .chain_scratch = drv.exchange_cap.chain_scratch };
         self.exchange.validate() catch |err| return if (err == error.GpuNativeExchangeExceedsCapacity) error.GpuNativeClaimsExceedPlan else err;
         self.layout = try G.RequestLayout.build(drv.a, devices, specs, self.exchange);
         const layout = &self.layout.?;
@@ -436,26 +508,55 @@ pub const InFlight = struct {
         self.where = try a.alloc(Where, dag.nodes.len);
         self.batches = try a.alloc(W.Batch, devices);
         self.hooks = try a.alloc(Hook, devices);
+        if (self.deferred) {
+            self.batches_b = try a.alloc(W.Batch, devices);
+            self.hooks_b = try a.alloc(Hook, devices);
+            for (self.batches_b, self.hooks_b, 0..) |*b, *h, d| {
+                b.* = .{ .jobs = &.{}, .parity = self.parity, .require_warm_persistent = true };
+                h.* = .{ .f = self, .device = @intCast(d) };
+            }
+        }
         for (dag.device_order, 0..) |order, d| {
             if (order.len > drv.config.max_jobs_per_device) return error.GpuNativeJobsExceedPlan;
-            self.batches[d] = .{ .jobs = try a.alloc(W.BatchJob, order.len), .parity = self.parity, .require_warm_persistent = true };
+            var first: usize = 0;
+            var second: usize = 0;
+            for (order) |n| {
+                // Deferred: every recursion node goes to the second batch;
+                // nothing the first batch runs depends on one (checked below).
+                if (self.deferred and dag.nodes[n].kind == .node) {
+                    self.where[n] = .{ .device = @intCast(d), .pos = @intCast(second), .part = 1 };
+                    second += 1;
+                } else {
+                    self.where[n] = .{ .device = @intCast(d), .pos = @intCast(first) };
+                    first += 1;
+                }
+            }
+            self.batches[d] = .{ .jobs = try a.alloc(W.BatchJob, first), .parity = self.parity, .require_warm_persistent = true };
             self.hooks[d] = .{ .f = self, .device = @intCast(d) };
             self.batches[d].preamble = .{ .ctx = &self.hooks[d], .run = preamble };
-            self.batches[d].tail = .{ .ctx = &self.hooks[d], .run = tail };
-            for (order, 0..) |n, pos| self.where[n] = .{ .device = @intCast(d), .pos = @intCast(pos) };
+            // The deferred request's tail (slab D2H, final event) closes the
+            // second batch.
+            if (!self.deferred) self.batches[d].tail = .{ .ctx = &self.hooks[d], .run = tail };
         }
         // The service prepared the stream (before starting its capture
         // thread) with this request's geometry; bind it to the context.
         if (self.req.capture) |cap| try cap.bind(self.req.segment_rows, &self.ctx);
         var made: usize = 0;
+        var jobs_made: u32 = 0;
         errdefer for (dag.order[0..made]) |n| {
             const w = self.where[n];
+            if (w.part == 1) continue;
             const bj = &self.batches[w.device].jobs[w.pos];
             bj.job.vtable.abort(bj.job.ctx);
         };
         for (dag.order) |n| {
             const nd = dag.nodes[n];
             const w = self.where[n];
+            if (w.part == 1) {
+                made += 1;
+                continue;
+            }
+            for (nd.deps) |dep| if (self.where[dep].part == 1) return error.GpuNativeDeferredDependency;
             const job: api.Job = switch (nd.kind) {
                 .stage1 => try drv.native.vtable.stage1(drv.native.ctx, &self.ctx, nd.ordinal, nd.device),
                 .seal => try drv.native.vtable.seal(drv.native.ctx, &self.ctx, nd.device),
@@ -491,8 +592,163 @@ pub const InFlight = struct {
             };
             self.batches[w.device].jobs[w.pos] = bj;
             made += 1;
+            jobs_made += 1;
         }
-        self.receipt.jobs = @intCast(made);
+        self.receipt.jobs = jobs_made;
+    }
+
+    /// Admission overlap, between the request's two batches (called by
+    /// `Driver.finish` before the single wait): the recursion classes join
+    /// the cache, the placeholder slab entries get their class capacities,
+    /// and the recursion nodes are made and enqueued with the request tail.
+    fn resumeDeferred(self: *InFlight) !void {
+        const drv = &self.driver.resources;
+        var timer = std.time.Timer.start() catch unreachable;
+        try drv.lateRecursion();
+        self.receipt.deferred_late_ns = timer.lap();
+        try self.planDeferred();
+        self.receipt.deferred_plan_ns = timer.lap();
+        try self.makeDeferred();
+        self.receipt.deferred_make_ns = timer.lap();
+        try self.runDeferred();
+        self.receipt.deferred_enqueue_ns = timer.lap();
+        if (Install.admissionTrace()) {
+            var nodes: usize = 0;
+            for (self.batches_b) |b| nodes += b.jobs.len;
+            std.debug.print("GPU_ADMISSION_TRACE phase=resume request={d} block={d} nodes={d} late_ns={d} plan_ns={d} make_ns={d} enqueue_ns={d} slab_words={d}\n", .{ self.req.id, self.req.block, nodes, self.receipt.deferred_late_ns, self.receipt.deferred_plan_ns, self.receipt.deferred_make_ns, self.receipt.deferred_enqueue_ns, self.receipt.slab_words[0] });
+        }
+    }
+
+    fn planDeferred(self: *InFlight) !void {
+        const drv = &self.driver.resources;
+        const a = self.alloc();
+        const dag = &self.dag.?;
+        const rec = self.rec;
+        const node_keys = try a.alloc(G.ClassKey, rec.len);
+        for (rec, 0..) |rn, id| {
+            const kind: G.ProofKind = if (rn.children.len == 0) .leaf else if (id == self.req.root) .root else .fold;
+            const children = try a.alloc(G.ClassKey, rn.segments.len + rn.truths.len + rn.children.len);
+            for (rn.segments, 0..) |sg, k| children[k] = self.native_keys[sg];
+            for (rn.truths, rn.segments.len..) |t, k| children[k] = self.truth_keys[t];
+            for (rn.children, rn.segments.len + rn.truths.len..) |c, k| {
+                if (c >= id) return error.GpuNativeTopologyOrder;
+                children[k] = node_keys[c];
+            }
+            node_keys[id] = try drv.recursion.vtable.class_of(drv.recursion.ctx, .{ .kind = kind, .ordinal = @intCast(id) }, children);
+            self.node_cls[id] = try drv.classes.get(node_keys[id]);
+        }
+        for (dag.recursion, self.node_cls) |id, class| {
+            if (class.phase_b and !dag.nodes[id].phase_b) return error.GpuNativeClassRequiresPhaseB;
+        }
+        // Final layout: the same specs with each placeholder replaced by its
+        // class. Only recursion entries (all after the others) may move.
+        const specs = try a.dupe(G.ProofSpec, self.specs);
+        for (self.spec_order, specs) |p, *spec| if (isRecursion(p.id.kind)) {
+            spec.* = Install.proofSpec(self.node_cls[p.id.ordinal], p.id, p.device, self.stage_one);
+        };
+        var final = try G.RequestLayout.build(drv.a, @intCast(drv.lanes.len), specs, self.exchange);
+        defer final.deinit();
+        const old = &self.layout.?;
+        for (old.segments, final.segments, drv.lanes, 0..) |*o, n, l, d| {
+            if (o.entries.len != n.entries.len or o.status_words != n.status_words or o.directory_offset != n.directory_offset or o.status_offset != n.status_offset or
+                o.exchange_offset != n.exchange_offset or o.exchange_words != n.exchange_words or o.encoded_offset != n.encoded_offset or !std.mem.eql(G.Check, o.checks, n.checks))
+                return error.GpuNativeDeferredLayoutChanged;
+            for (o.entries, n.entries, o.ids, n.ids) |*oe, ne, oid, nid| {
+                if (!oid.eql(nid)) return error.GpuNativeDeferredLayoutChanged;
+                if (isRecursion(oid.kind)) {
+                    oe.* = ne;
+                    continue;
+                }
+                if (!std.meta.eql(oe.*, ne)) return error.GpuNativeDeferredLayoutChanged;
+            }
+            if (n.words > l.slab[self.parity].words) return error.GpuNativeSlabExceedsPlan;
+            o.encoded_words = n.encoded_words;
+            o.words = n.words;
+            self.segment_buffers[d] = try l.slab[self.parity].slice(0, n.words);
+            self.receipt.slab_words[d] = n.words;
+        }
+    }
+
+    fn makeDeferred(self: *InFlight) !void {
+        const drv = &self.driver.resources;
+        const a = self.alloc();
+        const dag = &self.dag.?;
+        const jobs = try a.alloc([]W.BatchJob, self.batches_b.len);
+        for (dag.device_order, jobs) |order, *j| {
+            var n: usize = 0;
+            for (order) |i| {
+                if (self.where[i].part == 1) n += 1;
+            }
+            j.* = try a.alloc(W.BatchJob, n);
+        }
+        var made: usize = 0;
+        errdefer for (dag.order[0..made]) |n| {
+            const w = self.where[n];
+            if (w.part == 0) continue;
+            const bj = &jobs[w.device][w.pos];
+            bj.job.vtable.abort(bj.job.ctx);
+        };
+        for (dag.order) |n| {
+            const w = self.where[n];
+            if (w.part == 0) {
+                made += 1;
+                continue;
+            }
+            const nd = dag.nodes[n];
+            const deps = try a.alloc(*W.BatchDep, nd.deps.len);
+            for (nd.deps, 0..) |dep, k| {
+                const dw = self.where[dep];
+                deps[k] = if (dw.part == 0) &self.batches[dw.device].jobs[dw.pos].done else &jobs[dw.device][dw.pos].done;
+            }
+            const job = try drv.recursion.vtable.node(drv.recursion.ctx, &self.ctx, nd.proof.?, nd.children, nd.device);
+            jobs[w.device][w.pos] = .{ .job = job, .deps = deps, .phase_b = nd.phase_b };
+            made += 1;
+        }
+        for (self.batches_b, self.hooks_b, jobs, self.batches) |*b, *h, j, first| {
+            b.* = .{ .jobs = j, .parity = self.parity, .require_warm_persistent = true, .slot_base = first.jobs.len, .pinned_base = first.pinned_used };
+            b.preamble = .{ .ctx = h, .run = preambleDeferred };
+            b.tail = .{ .ctx = h, .run = tail };
+            self.receipt.jobs += @intCast(j.len);
+        }
+    }
+
+    fn runDeferred(self: *InFlight) !void {
+        const drv = &self.driver.resources;
+        const Runner = struct {
+            fn runBatch(raw: *anyopaque, w: *W.Worker) anyerror!void {
+                const h: *Hook = @ptrCast(@alignCast(raw));
+                w.runBatch(&h.f.batches_b[h.device]);
+            }
+        };
+        // One GPU (plan refuses a deferred multi-GPU request).
+        drv.lanes[0].worker.call(.{ .ctx = &self.hooks_b[0], .run = Runner.runBatch }) catch |err| {
+            W.Worker.failBatch(&self.batches_b[0], err, 0);
+        };
+        for (self.batches_b, 0..) |b, d| {
+            self.receipt.device_enqueue_ns[d] += b.enqueue_ns;
+            self.receipt.device_gate_ns[d] += b.gate_wait_ns;
+            self.receipt.device_memory_serializations[d] += b.memory_serializations;
+        }
+        for (self.batches_b) |b| try b.result;
+    }
+
+    /// Second-batch preamble: the final header and directory (placeholder
+    /// recursion entries now carry their capacities) and zeroed encoded
+    /// lengths of the recursion entries. Status words were set unset by the
+    /// first preamble at the same offsets; the first batch's verdicts stand.
+    fn preambleDeferred(raw: *anyopaque, w: *W.Worker) anyerror!void {
+        const h: *Hook = @ptrCast(@alignCast(raw));
+        const f = h.f;
+        const drv = &f.driver.resources;
+        const l = &drv.lanes[h.device];
+        const sl = &f.layout.?.segments[h.device];
+        const stream = w.execStream();
+        const slab = l.slab[f.parity];
+        const mirror = l.mirror[f.parity];
+        try sl.prefix(mirror, f.req.id);
+        try O.check(drv.ops.exec.copy_async(slab.ptr, mirror.ptr, G.header_words * 4, @intFromEnum(O.CopyKind.h2d), stream));
+        try O.check(drv.ops.exec.copy_async(slab.ptr + sl.directory_offset, mirror.ptr + sl.directory_offset, (sl.status_offset - sl.directory_offset) * 4, @intFromEnum(O.CopyKind.h2d), stream));
+        for (sl.entries, sl.ids) |e, id| if (isRecursion(id.kind)) try O.check(drv.peer_ops.fill_u32(slab.ptr + e.encoded_offset, 0, 1, stream));
     }
 
     fn run(self: *InFlight) !void {
@@ -617,6 +873,10 @@ pub const InFlight = struct {
             var fin = Fin{ .batch = b };
             l.worker.call(.{ .ctx = &fin, .run = Fin.run }) catch {};
         }
+        for (self.driver.resources.lanes[0..self.batches_b.len], self.batches_b) |l, *b| {
+            var fin = Fin{ .batch = b };
+            l.worker.call(.{ .ctx = &fin, .run = Fin.run }) catch {};
+        }
     }
 
     /// Error paths only (a failed `begin`, a faulted request wait, teardown;
@@ -678,11 +938,17 @@ pub const InFlight = struct {
                 call_err = call_err orelse err;
             };
         }
+        for (drv.lanes[0..self.batches_b.len], self.batches_b) |l, *b| {
+            var fin = Fin{ .batch = b, .ok = device_ok };
+            l.worker.call(.{ .ctx = &fin, .run = Fin.run }) catch |err| {
+                call_err = call_err orelse err;
+            };
+        }
         self.receipt.finish_ns = timer.read();
         if (call_err) |err| return err;
         if (!device_ok) return error.CudaDeviceFault;
         var job_err: ?anyerror = null;
-        for (self.batches) |b| for (b.jobs) |bj| {
+        for ([_][]W.Batch{ self.batches, self.batches_b }) |set| for (set) |b| for (b.jobs) |bj| {
             self.receipt.job_slab_d2h += bj.receipt.d2h_copies;
             self.receipt.job_slab_d2h_bytes += bj.receipt.d2h_bytes;
             self.receipt.host_callbacks += bj.receipt.host_callbacks;

@@ -671,6 +671,42 @@ fn finish(a: std.mem.Allocator, b: *Builder, children: []const ChildClass, cap_l
     return .{ .words = w };
 }
 
+/// Shape-keyed folds: a fold class is installed once per circuit
+/// shape with a blank (all-zero) child binding table, so its installed key
+/// does not depend on which children it folds. Each fold proof then runs a
+/// copy of the program whose child table carries the expected identity and
+/// FIXED root of the children actually folded; the device `child_binding`
+/// verdict (0x0306) compares the child regions against these words exactly
+/// as for a per-binding class. Refuses a table that is neither blank nor
+/// already equal (never silently rebinds a bound program).
+pub fn bindChildren(words: []u32, identities: []const Hash, fixed_roots: []const Hash) !void {
+    if (words.len < P.header_words or words[P.magic] != program_magic or words[P.words] != words.len) return error.GnSeedProgramInvalid;
+    const n = words[P.n_children];
+    if (identities.len != n or fixed_roots.len != n) return error.GnNodeChildCount;
+    const blank: Hash = @splat(0);
+    for (0..n) |k| {
+        const at = words[P.children] + k * C.words;
+        if (at + C.words > words.len) return error.GnSeedProgramInvalid;
+        const e = words[at..][0..C.words];
+        const id = e[C.identity..][0..8];
+        const root = e[C.fixed_root..][0..8];
+        const unbound = std.mem.eql(u32, id, &blank) and std.mem.eql(u32, root, &blank);
+        if (!unbound and (!std.mem.eql(u32, id, &identities[k]) or !std.mem.eql(u32, root, &fixed_roots[k]))) return error.GnSeedProgramRebind;
+        @memcpy(id, &identities[k]);
+        @memcpy(root, &fixed_roots[k]);
+    }
+}
+
+/// True when every child slot's identity and FIXED root are zero.
+pub fn childrenBlank(words: []const u32) bool {
+    const n = words[P.n_children];
+    for (0..n) |k| {
+        const e = words[words[P.children] + k * C.words ..][0..C.words];
+        for (e[C.identity .. C.fixed_root + 8]) |w| if (w != 0) return false;
+    }
+    return true;
+}
+
 /// Words a node class's program reserves for the tape (no allocation).
 pub fn tapeLength(children: []const ChildClass, cap_log: u32, a: std.mem.Allocator) !u32 {
     var b = Builder{ .a = a };

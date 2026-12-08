@@ -106,7 +106,46 @@ pub const Inventory = struct {
         const first_ids = try a.alloc([@import("../types.zig").FAMILIES]u32, setups.len);
         errdefer a.free(first_ids);
         var next: [@import("../types.zig").FAMILIES]u64 = @splat(1);
-        for (setups, requests, 0..) |setup, request, i| {
+        const parallel = setups.len > 1 and fixed != null and fixed.? == .producer;
+        if (parallel) {
+            // Producer (GPU service) admission: one thread per worker, the
+            // same per-worker expectations; first ids are the same serial
+            // prefix sums. Receivers keep the serial scan.
+            for (requests, 0..) |request, i| {
+                for (next, &first_ids[i]) |id, *out| out.* = std.math.cast(u32, id) orelse return error.GlobalGkrManifestOrdinal;
+                for (&next, request.calls) |*id, calls| id.* = try std.math.add(u64, id.*, calls);
+            }
+            const results = try a.alloc(anyerror!Manifest.ExpectedWorker, setups.len);
+            defer a.free(results);
+            const pool = try a.alloc(?std.Thread, setups.len);
+            defer a.free(pool);
+            const Run = struct {
+                fn run(env: Scope.Envelope, al: std.mem.Allocator, setup: *const R.CpuSetup, request: P.Request, ordinal: u32, first: [@import("../types.zig").FAMILIES]u32, cfg: Config, header: ?Fixed.ProducerHeader, out: *anyerror!Manifest.ExpectedWorker) void {
+                    out.* = localCpuExpectedWithHeader(env, al, setup, request, ordinal, first, cfg, header);
+                }
+            };
+            for (setups, requests, pool, results, 0..) |setup, request, *t, *out, i| {
+                const header = if (fixed) |authority| authority.at(i) else null;
+                t.* = std.Thread.spawn(.{}, Run.run, .{ envelope, a, setup, request, @as(u32, @intCast(i)), first_ids[i], config, header, out }) catch blk: {
+                    Run.run(envelope, a, setup, request, @intCast(i), first_ids[i], config, header, out);
+                    break :blk null;
+                };
+            }
+            for (pool) |t| if (t) |th| th.join();
+            // Successful instances are packed first so the errdefer above
+            // frees every one of them; the lowest failing ordinal's error wins.
+            var failed: ?anyerror = null;
+            for (results) |r| {
+                if (r) |worker| {
+                    workers[done] = worker;
+                    instances[done] = @constCast(worker.local_instances.?);
+                    done += 1;
+                } else |err| {
+                    if (failed == null) failed = err;
+                }
+            }
+            if (failed) |err| return err;
+        } else for (setups, requests, 0..) |setup, request, i| {
             for (next, &first_ids[i]) |id, *out| out.* = std.math.cast(u32, id) orelse return error.GlobalGkrManifestOrdinal;
             const header = if (fixed) |authority| authority.at(i) else null;
             workers[i] = try localCpuExpectedWithHeader(envelope, a, setup, request, @intCast(i), first_ids[i], config, header);

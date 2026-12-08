@@ -148,7 +148,32 @@ fn validateInventory(projection: Projection, inventory: Inventory, requests: []c
 pub fn validatePublicBoundary(admission: Admission, initial: []const A.memory.closed_ram.types.Cell, terminal: []const A.memory.closed_ram.types.Cell, cpu_count: usize) !void {
     if (cpu_count == 0 or cpu_count > 65535) return error.InvalidGlobalExecutionRoster;
     if (initial.len != terminal.len) return error.GlobalTouchedSetMismatch;
-    for (initial, terminal, 0..) |b, e, i| {
+    // Large boundaries: every cell gets the same checks, split over disjoint
+    // ranges; the lowest failing range's error is returned, which is the
+    // error the serial scan reports first.
+    const chunks: usize = if (initial.len >= 1 << 16) 16 else 1;
+    if (chunks == 1) return boundaryRange(admission, initial, terminal, cpu_count, 0, initial.len);
+    var results: [16]anyerror!void = @splat({});
+    var pool: [16]?std.Thread = @splat(null);
+    const step = (initial.len + chunks - 1) / chunks;
+    const Run = struct {
+        fn run(ad: Admission, ic: []const A.memory.closed_ram.types.Cell, tc: []const A.memory.closed_ram.types.Cell, n: usize, lo: usize, hi: usize, out: *anyerror!void) void {
+            out.* = boundaryRange(ad, ic, tc, n, lo, hi);
+        }
+    };
+    for (0..chunks) |k| {
+        const lo = @min(initial.len, k * step);
+        const hi = @min(initial.len, lo + step);
+        pool[k] = std.Thread.spawn(.{}, Run.run, .{ admission, initial, terminal, cpu_count, lo, hi, &results[k] }) catch blk: {
+            Run.run(admission, initial, terminal, cpu_count, lo, hi, &results[k]);
+            break :blk null;
+        };
+    }
+    for (pool) |t| if (t) |th| th.join();
+    for (results) |r| try r;
+}
+fn boundaryRange(admission: Admission, initial: []const A.memory.closed_ram.types.Cell, terminal: []const A.memory.closed_ram.types.Cell, cpu_count: usize, lo: usize, hi: usize) !void {
+    for (initial[lo..hi], terminal[lo..hi], lo..) |b, e, i| {
         if (b.address & 7 != 0 or (i != 0 and initial[i - 1].address >= b.address) or e.address != b.address) return error.GlobalTouchedSetMismatch;
         if (b.state.epoch != 0 or b.state.tick != 0 or b.state.value != try admission.image.initialWord(b.address) or b.state.rights != try admission.image.wordRights(b.address)) return error.UntrustedGlobalMemoryInitialization;
         if (e.state.rights != b.state.rights or e.state.epoch > cpu_count) return error.InvalidGlobalMemoryTerminal;

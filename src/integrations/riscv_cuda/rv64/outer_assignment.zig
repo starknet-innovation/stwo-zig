@@ -88,6 +88,35 @@ pub const ClassCache = struct {
     pub fn mode() Mode {
         return .on;
     }
+    /// Single-flight: identical classes prepared concurrently (e.g. duplicate
+    /// recursion nodes of one block on parallel preparation slots) build the
+    /// plan once. Later requests wait for the first build, then take the
+    /// ordinary checked-template path; nothing about the plan itself changes.
+    pub const Claim = enum { claimed, waited, unclaimed };
+    var inflight: std.ArrayListUnmanaged([32]u8) = .empty;
+    var inflight_done: std.Thread.Condition = .{};
+    pub var single_flight_waits: usize = 0;
+    fn inflightIndex(key: [32]u8) ?usize {
+        for (inflight.items, 0..) |k, i| if (std.mem.eql(u8, &k, &key)) return i;
+        return null;
+    }
+    fn claim(key: [32]u8) Claim {
+        mutex.lock();
+        defer mutex.unlock();
+        if (inflightIndex(key) != null) {
+            while (inflightIndex(key) != null) inflight_done.wait(&mutex);
+            single_flight_waits += 1;
+            return .waited;
+        }
+        inflight.append(gpa, key) catch return .unclaimed;
+        return .claimed;
+    }
+    fn release(key: [32]u8) void {
+        mutex.lock();
+        defer mutex.unlock();
+        if (inflightIndex(key)) |i| _ = inflight.swapRemove(i);
+        inflight_done.broadcast();
+    }
     fn limit() usize {
         return 6 << 30;
     }
@@ -365,42 +394,9 @@ pub const ClassCache = struct {
         return seeds;
     }
     // Completed runtime classes already retain the packed assignment image.
-    // Pay for a second, independently reusable CPU copy after reuse is observed.
-    // Colliding hints only delay admission. Template lookup still checks the full key.
-    const ReuseHistory = struct {
-        keys: [512][32]u8 = undefined,
-        seen: std.StaticBitSet(512) = .initEmpty(),
-
-        fn observe(self: *@This(), key: [32]u8) bool {
-            const slot = std.mem.readInt(u16, key[0..2], .little) % self.keys.len;
-            const repeated = self.seen.isSet(slot) and std.mem.eql(u8, &self.keys[slot], &key);
-            self.keys[slot] = key;
-            self.seen.set(slot);
-            return repeated;
-        }
-    };
-
-    var history: ReuseHistory = .{};
-
-    test "assignment cache admits only repeated full identities in a colliding slot" {
-        var h: ReuseHistory = .{};
-        const first: [32]u8 = @splat(0);
-        var second = first;
-        second[31] = 1;
-        try std.testing.expect(!h.observe(first));
-        try std.testing.expect(h.observe(first));
-        try std.testing.expect(!h.observe(second));
-        try std.testing.expect(!h.observe(first));
-        try std.testing.expect(h.observe(first));
-    }
-
     fn insert(key: [32]u8, p: *const Prepared, ctx: *const Circuit.builder.Context(Q)) void {
-        if (ctx.trace_only) {
-            mutex.lock();
-            const repeated = history.observe(key);
-            mutex.unlock();
-            if (!repeated) return;
-        }
+        // Insert on first sighting so a duplicate class of the same block (or a
+        // later block) reuses the plan; held_bytes/limit() still bound memory.
         insertImpl(key, p, ctx) catch |err| std.debug.print("GPU_OUTER_PLAN_CLASS insert_error={s}\n", .{@errorName(err)});
     }
     fn insertImpl(key: [32]u8, p: *const Prepared, ctx: *const Circuit.builder.Context(Q)) !void {
@@ -530,6 +526,9 @@ pub const Prepared = struct {
         const cache_mode = ClassCache.mode();
         const hint = if (cache_mode == .off) null else @import("stwo_circuit_cpu_integration").om31.device_prove.class_hint;
         var template = if (hint) |class_key| ClassCache.find(class_key) else null;
+        const flight: ClassCache.Claim = if (template == null and cache_mode == .on) if (hint) |class_key| ClassCache.claim(class_key) else .unclaimed else .unclaimed;
+        defer if (flight == .claimed) ClassCache.release(hint.?);
+        if (flight == .waited) template = ClassCache.find(hint.?);
         if (template) |t| if (cache_mode == .on) {
             if (initFromCheckedTemplate(a, ctx, library, t)) |prepared| return prepared else |err| {
                 // In-process templates keep the old fail-closed contract; a

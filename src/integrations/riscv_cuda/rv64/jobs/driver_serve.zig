@@ -29,6 +29,8 @@
 //! `CaptureSource` (driver_ge.zig), so the service is host-tested on the
 //! fake device (driver_test.zig "serve" tests).
 const std = @import("std");
+/// Service teardown: free the request lanes kept across epochs.
+pub const releaseKeptLanes = @import("driver_install.zig").releaseKeptLanes;
 const G = @import("gpu_native.zig");
 const W = @import("worker.zig");
 const O = @import("ops.zig");
@@ -268,7 +270,7 @@ pub const Service = struct {
             stream.detach();
             return err;
         };
-        const req = R.Request{ .slab_classes = shape.slab_classes, .id = self.next_id, .segment_rows = shape.rows, .truths = shape.truths, .recursion = shape.topology.nodes, .root = shape.topology.root, .capture = stream, .block = block, .out = out };
+        const req = R.Request{ .slab_classes = shape.slab_classes, .id = self.next_id, .segment_rows = shape.rows, .truths = shape.truths, .recursion = shape.topology.nodes, .root = shape.topology.root, .capture = stream, .block = block, .out = out, .deferred_recursion = self.driver.resources.config.deferred_recursion };
         self.next_id += 1;
         // A failed begin detached the capture (cancelled; it reported done):
         // join its thread.

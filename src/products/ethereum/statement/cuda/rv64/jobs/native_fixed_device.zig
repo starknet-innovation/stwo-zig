@@ -9,10 +9,10 @@ const Metadata = CPU.rv64_program_metadata;
 const Suite = CPU.rv64_pcs_suite.Suite;
 const Declaration = CPU.rv64_execution.services.wire.CpuDeclaration;
 const Fixed = CPU.rv64_gkr_fixed_authority.Fixed;
-const Pools = Engine.work_pool;
 const HostBudget = Engine.host_budget_allocator.SharedHostBudget;
 const FixedSeed = Jobs.native_fixed_seed;
 const Column = @import("stwo_prover_engine").pcs.ColumnEvaluation;
+const Preparation = @import("../recursion_preparation.zig");
 
 pub const Tables = struct {
     host: CpuSetup.FixedTables,
@@ -66,14 +66,26 @@ pub const Device = struct {
             if (seal.source_root == null or seal.words > limit) continue;
             try keys.append(a, seal.key);
         }
+        // CPU FIXED regions are keyed by their complete recipe custody
+        // (program, suite, physical declaration) and may survive too, after
+        // the truths and tables.
+        var cpu = self.sealed.valueIterator();
+        while (cpu.next()) |seal| {
+            if (seal.source_root != null or seal.words > limit) continue;
+            try keys.append(a, seal.key);
+        }
         return keys.toOwnedSlice(a);
     }
 
     pub fn sealEvaluations(self: *Device, a: std.mem.Allocator, columns: []const Column, descriptor: Fixed.CommitmentDescriptor, custody: [32]u8, source_beta: ?u32) !FixedSeed.Sealed {
+        var timer = std.time.Timer.start() catch unreachable;
         var job = try FixedSeed.Job.initEvaluations(a, columns, descriptor, custody, &self.symbols, source_beta);
         defer job.deinit();
+        const init_ns = timer.read();
         self.mutex.lock();
         defer self.mutex.unlock();
+        const locked_at = timer.read();
+        defer if (Preparation.trace()) std.debug.print("GPU_ADMISSION_TRACE phase=seal kind={s} words={d} init_ns={d} wait_ns={d} locked_ns={d} resident={d}\n", .{ if (source_beta != null) "truth" else "cpu", job.regionWords(), init_ns, locked_at -| init_ns, timer.read() -| locked_at, @intFromBool(job.require_resident) });
         const epoch = self.worker.persistentEpoch();
         if (epoch != self.worker_epoch) {
             self.sealed.clearRetainingCapacity();
@@ -93,6 +105,10 @@ pub const Device = struct {
         if (stable_regions) {
             if (source_beta != null) {
                 job.require_resident = try self.worker.claimCarried(key, job.regionWords());
+            } else if (try self.worker.claimCarried(key, job.regionWords())) {
+                // The previous epoch's region of this exact recipe: only its
+                // root is read back (the commit is not redone).
+                job.require_resident = true;
             } else {
                 const cache = &self.tables.coefficients;
                 const image = try job.sharedImage(cache);
@@ -129,78 +145,119 @@ pub fn prepareCpu(a: std.mem.Allocator, authority: *const ProgramAuthority, prog
     return CpuSetup.initDeviceWithAuthority(a, authority, decl.geometry, decl.bridges, Suite.experimentalFold4(), metadata, tables, custody);
 }
 
-/// The capture thread offers interior declarations to a single bounded
-/// helper. Only root-independent FIXED evaluations are prepared here. Final
-/// admission still derives declarations, seals FIXED, and binds the requests.
+/// The capture thread offers interior declarations to dedicated setup
+/// threads. Every offer is queued (none is dropped) and only
+/// root-independent FIXED evaluations are prepared here. Final admission
+/// still derives declarations, seals FIXED, and binds the requests; `take`
+/// returns a prepared setup only for the exact same declaration.
 pub const EarlySetup = struct {
+    /// Host bytes the early preparations may hold at once.
+    pub const default_bytes: usize = 8 << 30;
+    /// Dedicated preparation threads.
+    pub const default_workers: usize = 6;
+
     a: std.mem.Allocator,
     budget: *HostBudget,
     authority: *const ProgramAuthority,
     metadata: *const Metadata.Cache,
     tables: *const CpuSetup.FixedTables,
     identity: [32]u8,
-    lease: ?Pools.WorkLease,
     slots: []?Prepared,
-    current: usize = 0,
-    declaration: Declaration = undefined,
-    group: std.Thread.WaitGroup = .{},
     built: usize = 0,
     used: std.atomic.Value(usize) = .init(0),
-    work_ns: u64 = 0,
     join_ns: u64 = 0,
+    work_ns: std.atomic.Value(u64) = .init(0),
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    items: std.ArrayListUnmanaged(Item) = .empty,
+    closed: bool = false,
+    threads: []std.Thread = &.{},
+    joined: bool = false,
+    /// Per ordinal: offered, and its preparation settled (either way).
+    queued: []bool = &.{},
+    settled: []std.Thread.ResetEvent = &.{},
 
     const Prepared = struct { declaration: Declaration, setup: CpuSetup };
+    const Item = struct { ordinal: usize, declaration: Declaration };
 
-    pub fn create(a: std.mem.Allocator, limit: usize, len: usize, authority: *const ProgramAuthority, identity: [32]u8, metadata: *const Metadata.Cache, tables: *const CpuSetup.FixedTables, pool: *Pools.WorkPool) !*EarlySetup {
-        var lease = try pool.acquire(try Pools.WorkerBudget.init(2));
-        errdefer lease.deinit();
+    pub fn create(a: std.mem.Allocator, limit: usize, len: usize, authority: *const ProgramAuthority, identity: [32]u8, metadata: *const Metadata.Cache, tables: *const CpuSetup.FixedTables, workers: usize) !*EarlySetup {
         const self = try a.create(EarlySetup);
         errdefer a.destroy(self);
         const slots = try a.alloc(?Prepared, len);
         errdefer a.free(slots);
         @memset(slots, null);
-        self.* = .{ .a = a, .budget = try HostBudget.createRetainingParent(a, limit), .authority = authority, .metadata = metadata, .tables = tables, .identity = identity, .lease = lease, .slots = slots };
+        const queued = try a.alloc(bool, len);
+        errdefer a.free(queued);
+        @memset(queued, false);
+        const settled = try a.alloc(std.Thread.ResetEvent, len);
+        errdefer a.free(settled);
+        @memset(settled, .{});
+        const threads = try a.alloc(std.Thread, @max(workers, 1));
+        errdefer a.free(threads);
+        self.* = .{ .a = a, .budget = try HostBudget.createRetainingParent(a, limit), .authority = authority, .metadata = metadata, .tables = tables, .identity = identity, .slots = slots, .queued = queued, .settled = settled, .threads = threads };
+        errdefer self.budget.destroy();
+        var made: usize = 0;
+        errdefer self.close(made);
+        for (threads) |*t| {
+            t.* = try std.Thread.spawn(.{ .stack_size = 16 << 20 }, main, .{self});
+            made += 1;
+        }
         return self;
     }
 
-    pub fn offer(self: *EarlySetup, ordinal: usize, decl: Declaration) void {
-        std.debug.assert(ordinal < self.slots.len and ordinal > 0 and self.lease != null);
-        if (!self.group.isDone()) return;
-        self.joinWave();
-        self.current = ordinal;
-        self.declaration = decl;
-        self.lease.?.spawnWg(&self.group, EarlySetup.run, .{self}) catch return;
-    }
-
-    fn run(self: *EarlySetup) void {
-        var timer = std.time.Timer.start() catch return;
-        defer self.work_ns += timer.read();
-        const a = self.budget.allocator();
-        const setup = prepareCpu(a, self.authority, self.identity, self.declaration, self.metadata, self.tables) catch return;
-        self.slots[self.current] = .{ .declaration = self.declaration, .setup = setup };
-        self.built += 1;
-    }
-
-    fn joinWave(self: *EarlySetup) void {
-        self.group.wait();
-        self.lease.?.completeWave();
-        self.group.reset();
-    }
-
-    pub fn finish(self: *EarlySetup) void {
-        if (self.lease) |*lease| {
-            var timer = std.time.Timer.start() catch null;
-            self.joinWave();
-            if (timer) |*clock| self.join_ns += clock.read();
-            lease.deinit();
-            self.lease = null;
+    fn main(self: *EarlySetup) void {
+        while (true) {
+            self.mutex.lock();
+            while (self.items.items.len == 0 and !self.closed) self.cond.wait(&self.mutex);
+            if (self.items.items.len == 0) {
+                self.mutex.unlock();
+                return;
+            }
+            const item = self.items.orderedRemove(0);
+            self.mutex.unlock();
+            defer self.settled[item.ordinal].set();
+            var timer = std.time.Timer.start() catch continue;
+            defer _ = self.work_ns.fetchAdd(timer.read(), .monotonic);
+            const setup = prepareCpu(self.budget.allocator(), self.authority, self.identity, item.declaration, self.metadata, self.tables) catch continue;
+            self.slots[item.ordinal] = .{ .declaration = item.declaration, .setup = setup };
+            _ = @atomicRmw(usize, &self.built, .Add, 1, .monotonic);
         }
+    }
+
+    fn close(self: *EarlySetup, threads: usize) void {
+        self.finish();
+        if (self.joined) return;
+        for (self.threads[0..threads]) |t| t.join();
+        self.joined = true;
+    }
+
+    pub fn offer(self: *EarlySetup, ordinal: usize, decl: Declaration) void {
+        std.debug.assert(ordinal < self.slots.len and ordinal > 0);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.closed or self.queued[ordinal]) return;
+        self.items.append(self.a, .{ .ordinal = ordinal, .declaration = decl }) catch return;
+        self.queued[ordinal] = true;
+        self.cond.signal();
+    }
+
+    /// No new offers; queued preparations keep running and `take` waits
+    /// for its own ordinal (discovery is not held back).
+    pub fn finish(self: *EarlySetup) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.closed = true;
+        self.cond.broadcast();
     }
 
     // Final segment builds run in parallel after finish; each takes its own
     // ordinal once. A different declaration uses the ordinary setup path.
     pub fn take(self: *EarlySetup, ordinal: usize, decl: Declaration) ?CpuSetup {
-        std.debug.assert(self.lease == null);
+        if (self.queued[ordinal]) {
+            var timer = std.time.Timer.start() catch null;
+            self.settled[ordinal].wait();
+            if (timer) |*clock| _ = @atomicRmw(u64, &self.join_ns, .Add, clock.read(), .monotonic);
+        }
         const slot = &(self.slots[ordinal]);
         const value = slot.* orelse return null;
         if (!std.meta.eql(value.declaration, decl)) return null;
@@ -210,7 +267,11 @@ pub const EarlySetup = struct {
     }
 
     pub fn destroy(self: *EarlySetup) void {
-        self.finish();
+        self.close(self.threads.len);
+        self.a.free(self.threads);
+        self.items.deinit(self.a);
+        self.a.free(self.queued);
+        self.a.free(self.settled);
         for (self.slots) |*slot| if (slot.*) |*value| value.setup.deinit();
         self.budget.destroy();
         self.a.free(self.slots);
@@ -219,12 +280,12 @@ pub const EarlySetup = struct {
 
     pub fn report(self: *EarlySetup, block: u64) void {
         std.debug.print("GPU_GUEST_EARLY_FIXED block={d} prepared={d} reused={d} host_peak_bytes={d} work_ns={d} join_ns={d}\n", .{
-            block, self.built, self.used.load(.monotonic), self.budget.snapshot().peak_host_bytes, self.work_ns, self.join_ns,
+            block, self.built, self.used.load(.monotonic), self.budget.snapshot().peak_host_bytes, self.work_ns.load(.monotonic), self.join_ns,
         });
     }
 };
 
-test "discovery prepares the same FIXED evaluations and returns its worker on teardown" {
+test "discovery prepares the same FIXED evaluations" {
     const a = std.testing.allocator;
     var authority = try ProgramAuthority.init(a, .{ .base = 4096, .words = &.{0x00700093} }, .ethereum_services_v2);
     defer authority.deinit();
@@ -234,23 +295,21 @@ test "discovery prepares the same FIXED evaluations and returns its worker on te
     defer tables.deinit();
     const program: [32]u8 = @splat(9);
     const declaration: Declaration = .{ .geometry = .{ .cpu_log = 5, .boundary_log = 5, .ls_log = 5 }, .bridges = .{} };
-    var pool: Pools.WorkPool = undefined;
-    try pool.initInPlaceWithOptions(.{ .worker_count = 2, .stack_size = 1 << 20, .backing_allocator = a });
-    defer pool.deinit();
-    const trial = try EarlySetup.create(a, 128 << 20, 3, &authority, program, &metadata, &tables, &pool);
+    const trial = try EarlySetup.create(a, 128 << 20, 3, &authority, program, &metadata, &tables, 2);
     defer trial.destroy();
     trial.offer(1, declaration);
-    trial.joinWave();
+    trial.offer(1, declaration);
     trial.offer(2, declaration);
     trial.finish();
-    try std.testing.expectEqual(@as(usize, 2), pool.availableWorkers());
-    try std.testing.expectEqual(@as(usize, 2), trial.built);
     var wrong = declaration;
     wrong.geometry.cpu_log += 1;
     try std.testing.expect(trial.take(1, wrong) == null);
     var prepared = trial.take(1, declaration) orelse return error.EarlySetupTestMissing;
     defer prepared.deinit();
     try std.testing.expect(trial.take(1, declaration) == null);
+    var second = trial.take(2, declaration) orelse return error.EarlySetupTestMissing;
+    second.deinit();
+    try std.testing.expectEqual(@as(usize, 2), trial.built);
     var ordinary = try prepareCpu(a, &authority, program, declaration, &metadata, &tables);
     defer ordinary.deinit();
     try std.testing.expectEqual(ordinary.key.root, prepared.key.root);
@@ -264,10 +323,12 @@ test "discovery prepares the same FIXED evaluations and returns its worker on te
         try std.testing.expectEqualSlices(std.meta.Elem(@TypeOf(want.values)), want.values, got.values);
     }
 
-    const exhausted = try EarlySetup.create(a, 1, 3, &authority, program, &metadata, &tables, &pool);
+    // An exhausted budget only drops the preparation; take falls back.
+    const exhausted = try EarlySetup.create(a, 1, 3, &authority, program, &metadata, &tables, 1);
     exhausted.offer(1, declaration);
+    exhausted.finish();
+    try std.testing.expect(exhausted.take(1, declaration) == null);
     exhausted.destroy();
-    try std.testing.expectEqual(@as(usize, 2), pool.availableWorkers());
 }
 
 test "compact wide first-use setup materializes the full CPU FIXED columns" {

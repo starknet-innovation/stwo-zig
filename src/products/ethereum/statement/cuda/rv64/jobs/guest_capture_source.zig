@@ -13,6 +13,7 @@ const FixedTables = @import("native_fixed_device.zig").Tables;
 const RootCache = @import("recursion_fixed_roots.zig").RootCache;
 const CaptureBinding = @import("../native_capture_bind.zig");
 const RequestInputs = @import("../native_request_inputs.zig");
+const Preparation = @import("../recursion_preparation.zig");
 const Guest = @import("stwo_riscv_cuda_integration").rv64.execution.runtime.guest_execution;
 const GuestFraming = @import("../guest_framing.zig");
 const Pack = @import("stwo_riscv_cuda_integration").rv64.execution.jobs.native_pack_capture;
@@ -190,9 +191,10 @@ pub const Source = struct {
         }
         self.blocks = blocks;
         if (self.guest != null) {
-            // Up to three node graphs can prepare concurrently. Their inner
-            // assignment and FIXED work share the configured request CPU budget.
-            self.setup_pool = try createPool(a, workers);
+            // Admission class slots, inner assignment and FIXED work share
+            // one pool sized from the cgroup CPU quota (at least room for
+            // every class slot); request execution keeps `workers`.
+            self.setup_pool = try createPool(a, @max(workers, Preparation.setupWorkers()));
             return self;
         }
         var pools: [3]*engine.work_pool.WorkPool = undefined;
@@ -446,7 +448,7 @@ pub const Source = struct {
         var segments: std.ArrayList(G.GuestDiscovery.Segment) = .empty;
         defer segments.deinit(self.a);
         const strict = (try CPU.rv64_native_policy.current()).strictRoster();
-        const early = if (self.setup_pool) |pool| EarlySetup.create(self.a, @min(self.fixed_setup_bytes, 256 << 20), max_segments, &b.image.authority, b.program.identity, &self.metadata, &self.fixed_tables.?.host, pool) catch null else null;
+        const early = if (self.setup_pool != null) EarlySetup.create(self.a, EarlySetup.default_bytes, max_segments, &b.image.authority, b.program.identity, &self.metadata, &self.fixed_tables.?.host, EarlySetup.default_workers) catch null else null;
         errdefer if (early) |setup| setup.destroy();
         while (segments.items.len < max_segments) {
             const initial = device.current;
