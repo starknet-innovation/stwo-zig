@@ -409,6 +409,7 @@ pub fn build(env: *const Env, in: Inputs) !*Class {
     var fp = try Fingerprint.of(a, cl);
     defer fp.deinit();
     cl.key = fp.key();
+    std.debug.print("GPU_CLASS_CENSUS kind=native_class main_cols={d} main_words={d} key={x}\n", .{ in.main_logs.len, cl.main_words, cl.key[0..8].* });
     cl.framing = classFraming(cl);
     try cl.framing.?.validate();
     return cl;

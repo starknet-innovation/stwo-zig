@@ -156,6 +156,9 @@ pub const Recursion = struct {
             info.max_encoded_bytes = @max(info.max_encoded_bytes, Enc.maxEncodedBytes(d));
         }
         if (id.kind == .request or id.kind == .native_segment) return error.GpuNativeNotARecursionProof;
+        // Class-census receipt (wf/aot-classes): one line per recursion
+        // authority, so distinct-class counts across blocks are measurable.
+        std.debug.print("GPU_CLASS_CENSUS kind={s} ordinal={d} children={d} key={x}\n", .{ @tagName(id.kind), id.ordinal, children.len, key[0..8].* });
         self.mutex.lock();
         defer self.mutex.unlock();
         const auth = self.scopedAuthority(id, children);
