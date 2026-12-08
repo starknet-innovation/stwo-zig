@@ -145,7 +145,6 @@ pub fn encode(a: std.mem.Allocator, key: [32]u8, installed: Setup.Installed, sta
     const entry = installed.entry;
     const auth = &installed.authority;
     const staged = entry.staged;
-    const statics = staged.statics;
     const parts = try Outer.TemplateParts.of(staged);
     const stored = try Outer.NodeClasses.Stored.of(entry);
     const compressed = entry.compressed orelse return error.ClassStoreEntryNotPacked;
@@ -163,17 +162,6 @@ pub fn encode(a: std.mem.Allocator, key: [32]u8, installed: Setup.Installed, sta
     for (auth.layout.entries) |e| {
         try w.slice(u8, e.id);
         try w.int(u32, e.log_size);
-    }
-    // The only PP values Statics.init reads: the gathered lookup columns.
-    var gathered: u32 = 0;
-    for (statics.gather) |indices| gathered += @intCast(indices.len);
-    try w.int(u32, gathered);
-    for (statics.gather, statics.plan.gathered_offsets, statics.plan.geometry.components) |indices, offset, component| {
-        const rows = @as(usize, 1) << @intCast(component.log);
-        for (indices, 0..) |index, k| {
-            try w.int(u32, index);
-            try w.slice(u32, statics.gathered_fixed[@as(usize, @intCast(offset)) + k * rows ..][0..rows]);
-        }
     }
     // Template.
     try w.int(u64, parts.count);
@@ -235,8 +223,9 @@ pub fn encode(a: std.mem.Allocator, key: [32]u8, installed: Setup.Installed, sta
 /// Process-lifetime storage for restored authorities' stub PP and ids.
 var store_arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
 var store_lock: std.Thread.Mutex = .{};
-/// Read-only, lazily backed zero pages: non-gathered stub PP columns get a
-/// correct length (logSize) without memory. Never written.
+/// Read-only, lazily backed zero pages: stub PP columns get their correct
+/// length (logSize) without memory. No restore path reads PP values (the
+/// gathered FIXED evaluations live in the packed class image only).
 var zero_pages: ?[]align(std.heap.page_size_min) const u8 = null;
 const zero_bytes: usize = 1 << 34;
 
@@ -296,19 +285,6 @@ pub fn restore(scratch: std.mem.Allocator, bytes: []const u8, shared: *const Out
         e.* = .{ .id = owned, .log_size = log.* };
     }
     for (&pp.columns, layout.entries, logs) |*column, e, log| column.* = .{ .id = e.id, .values = try zeros(@as(usize, 1) << @intCast(log)) };
-    const gathered = try r.int(u32);
-    for (0..gathered) |_| {
-        const index = try r.int(u32);
-        const values = try r.slice(u32);
-        if (index >= n_columns or values.len != pp.columns[index].values.len) return error.ClassStoreCorrupt;
-        const owned = blk: {
-            store_lock.lock();
-            defer store_lock.unlock();
-            break :blk try store_arena.allocator().alloc(M31, values.len);
-        };
-        @memcpy(std.mem.sliceAsBytes(owned), std.mem.sliceAsBytes(values));
-        pp.columns[index].values = owned;
-    }
     var authority = try Authority.initVerifier(std.heap.c_allocator, pp, layout, fixed_root);
     errdefer authority.deinit();
     if (!std.mem.eql(u8, &authority.identity, &identity)) return error.ClassStoreIdentityMismatch;
@@ -471,7 +447,12 @@ pub fn save(a: std.mem.Allocator, cache: *Setup.InstalledCache, roots: *const Ro
     var written: usize = 0;
     var bytes: u64 = 0;
     var skipped: usize = 0;
+    const floor = minFreeBytes();
     for (pending) |item| {
+        if (freeBytes(path)) |free| if (free < floor) {
+            std.debug.print("GPU_CLASS_STORE save_stopped free_bytes={d} floor_bytes={d}\n", .{ free, floor });
+            break;
+        };
         const record = encode(a, item.key, item.value, item.starts[0..item.n_starts]) catch |err| {
             skipped += 1;
             std.debug.print("GPU_CLASS_STORE save_skip key={s} error={s}\n", .{ std.fmt.bytesToHex(item.key[0..8], .lower), @errorName(err) });
@@ -489,11 +470,32 @@ pub fn save(a: std.mem.Allocator, cache: *Setup.InstalledCache, roots: *const Ro
     std.debug.print("GPU_CLASS_STORE save written={d} skipped={d} bytes={d} roots={d} save_ns={d}\n", .{ written, skipped, bytes, rootCount(roots), timer.read() });
 }
 
+/// Never fill a shared disk: stop saving below this many free bytes
+/// (STWO_RV64_CLASS_STORE_MIN_FREE_GB, default 50).
+fn minFreeBytes() u64 {
+    const v = std.posix.getenv("STWO_RV64_CLASS_STORE_MIN_FREE_GB") orelse return 50 << 30;
+    return (std.fmt.parseInt(u64, v, 10) catch 50) << 30;
+}
+
+const Statvfs = extern struct { bsize: c_ulong, frsize: c_ulong, blocks: c_ulong, bfree: c_ulong, bavail: c_ulong, files: c_ulong, ffree: c_ulong, favail: c_ulong, fsid: c_ulong, flag: c_ulong, namemax: c_ulong, spare: [6]c_int };
+extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
+
+fn freeBytes(path: []const u8) ?u64 {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var st: Statvfs = undefined;
+    if (statvfs(&buf, &st) != 0) return null;
+    return @as(u64, st.bavail) * @as(u64, st.frsize);
+}
+
 fn writeAtomic(a: std.mem.Allocator, path: []const u8, name: []const u8, data: []const u8) !void {
     var d = try std.fs.cwd().openDir(path, .{});
     defer d.close();
     const tmp = try std.fmt.allocPrint(a, ".{s}.{d}.tmp", .{ name, std.os.linux.getpid() });
     defer a.free(tmp);
+    errdefer d.deleteFile(tmp) catch {};
     try d.writeFile(.{ .sub_path = tmp, .data = data });
     try d.rename(tmp, name);
 }

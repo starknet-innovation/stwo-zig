@@ -637,7 +637,7 @@ pub fn restoreTemplate(a: std.mem.Allocator, key: *const Authority, library: *st
     errdefer owner.arena.deinit();
     errdefer owner.raw_sources.deinit();
     const ar = owner.arena.allocator();
-    const s = try Statics.init(a, key, library, true, parts.device_twiddles);
+    const s = try Statics.initWith(a, key, library, true, parts.device_twiddles, false);
     errdefer s.destroy();
     s.public.class_plan = @ptrCast(&s.slot);
     owner.statics = s;
@@ -645,7 +645,7 @@ pub fn restoreTemplate(a: std.mem.Allocator, key: *const Authority, library: *st
     if (!std.mem.eql(u8, &statics.identity, &key.identity) or !std.mem.eql(u8, &parts.fixed_root, &key.fixedRoot()))
         return error.ClassStoreAuthorityMismatch;
     const image = parts.image;
-    if (image.rc_blob.words != statics.rc_blob.len or image.gathered_fixed.words != statics.gathered_fixed.len or
+    if (image.rc_blob.words != statics.rc_blob.len or image.gathered_fixed.words != statics.plan.gathered_fixed_words or
         image.main_logs.words != statics.plan.main.logs.len or image.fixed_logs.words != statics.fixed_sorted_logs.len)
         return error.ClassStoreStaticsMismatch;
     const seed = library.lookup(K.Launch, "stwo_circuit_assignment_seed_on") orelse return error.MissingCircuitAssignmentKernel;
