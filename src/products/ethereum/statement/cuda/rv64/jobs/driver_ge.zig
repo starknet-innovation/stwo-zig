@@ -959,6 +959,9 @@ const Installer = struct {
 
     fn install(self: *Installer, blocks: []const u64) !*Epoch {
         const a = self.a;
+        var phase_timer = std.time.Timer.start() catch unreachable;
+        var phase_marks: [4]u64 = @splat(0);
+        defer std.debug.print("GPU_ADMISSION_PHASES block={d} prepare_guest_ns={d} recursion_owner_ns={d} binding_ns={d} service_install_ns={d}\n", .{ blocks[0], phase_marks[0], phase_marks[1] -| phase_marks[0], phase_marks[2] -| phase_marks[1], phase_marks[3] -| phase_marks[2] });
         const epoch = try a.create(Epoch);
         errdefer a.destroy(epoch);
         const device_execution = self.mode == .device_geometry;
@@ -982,10 +985,12 @@ const Installer = struct {
                 config.reclaimable = &epoch.replay;
             }
         }
+        phase_marks[0] = phase_timer.read();
         var setup_workers = if (self.source.setup_pool) |pool| try engine.work_pool.ScopedPoolBinding.init(pool) else null;
         defer if (setup_workers) |*scope| scope.deinit();
         epoch.recursion = try self.installRecursion(a, self.libs, self.library, self.manifest, self.spool, device_execution, self.fixed_roots);
         errdefer epoch.recursion.deinit();
+        phase_marks[1] = phase_timer.read();
         const binding = try B.Binding.init(a, self.libs, self.workers, .{ .identity = self.identity }, .{});
         binding.proofless_setup = device_execution;
         epoch.binding = binding;
@@ -1024,6 +1029,8 @@ const Installer = struct {
         binding.bindInputs(epoch.inputs.hooks());
         binding.bindNodeOps(self.libs, self.peer.*);
         const ring = S.RingConfig{ .buffers = default_ring_buffers, .words = default_ring_bytes / 4 };
+        phase_marks[2] = phase_timer.read();
+        defer phase_marks[3] = phase_timer.read();
         epoch.service = S.Service.install(a, &self.libs.ops, self.peer, self.workers, binding.nativeFactory(), binding.recursionFactory(), self.source.source(), blocks, config, ring) catch |err| {
             std.debug.print("GPU_M8_GN_BIND install_failed error={s}\n", .{@errorName(err)});
             binding.reportStage1();

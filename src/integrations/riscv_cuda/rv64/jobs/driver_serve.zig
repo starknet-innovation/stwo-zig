@@ -185,6 +185,8 @@ pub const Service = struct {
         defer a.free(rosters);
         for (shapes, rosters) |sh, *r| r.* = sh.slab_classes;
         sized.slab_rosters = rosters;
+        var driver_timer = std.time.Timer.start() catch unreachable;
+        defer std.debug.print("GPU_ADMISSION_DRIVER_INSTALL driver_install_ns={d}\n", .{driver_timer.read()});
         const driver = R.Driver.install(a, ops, peer, workers, native, recursion, sized) catch |err| {
             std.debug.print("GPU_RESIDENT_SERVICE install_stage=driver error={s}\n", .{@errorName(err)});
             return err;
