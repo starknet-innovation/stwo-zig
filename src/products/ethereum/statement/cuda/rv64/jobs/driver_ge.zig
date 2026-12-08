@@ -834,7 +834,12 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         // Admission follows the Ethereum bundle envelope. The exchange reserves
         // only the actual, independently registered truth roster for this service.
         .max_truths = (CPU.rv64_gkr_bundle_wire.Limits{}).max_truths,
-        .exchange_partials = version != .flat,
+        // No production job publishes a per-GPU partial slot (only the
+        // driver_probe test harness does), so requiring partial flags in
+        // chained modes (m5-chain-v1 / m6-native-v2-strict) made
+        // Check.exchange_complete reject every request (flag 1 unset). The
+        // seal chi chain reads the root slots directly; omit the partials.
+        .exchange_partials = false,
         .pool_current = libs.base.lookup(*const fn (*anyopaque, *usize, *usize) callconv(.c) c_int, "stwo_exec_context_pool_current"),
         .fixed_pool = if (std.posix.getenv("STWO_RV64_DEVICE_ARENA")) |v| !std.mem.eql(u8, v, "0") else true,
         .prewarm_resources = (try envUnsigned("STWO_RV64_M9_CLASS_PACKED_INGRESS", 0)) == 1,
