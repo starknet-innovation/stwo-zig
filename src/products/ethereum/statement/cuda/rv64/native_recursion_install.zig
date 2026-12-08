@@ -69,6 +69,11 @@ pub const Owner = struct {
     /// recursion classes stay in `cache` and Outer.NodeClasses across blocks.
     cache: ?*Setup.InstalledCache = null,
     adopted: std.AutoHashMapUnmanaged(*Outer.NodeClasses.Entry, void) = .empty,
+    /// STWO_RV64_FOLD_SHAPE_KEY: per-proof bound copies of shape-keyed fold
+    /// seed programs, deduplicated by program digest. `epoch_views` are the
+    /// ones registered in this epoch (warmed with their classes).
+    views: std.AutoHashMapUnmanaged([32]u8, *FoldView) = .empty,
+    epoch_views: std.AutoHashMapUnmanaged(*FoldView, void) = .empty,
     var persistent: ?*Owner = null;
     const Block = struct {
         nodes: []*Outer.NodeClasses.Entry,
@@ -234,6 +239,10 @@ pub const Owner = struct {
         self.blocks.deinit(self.a);
         self.classes.deinit(self.a);
         self.twiddle_owner.deinit(self.a);
+        var views = self.views.valueIterator();
+        while (views.next()) |view| view.*.destroy(self.a);
+        self.views.deinit(self.a);
+        self.epoch_views.deinit(self.a);
         Outer.NodeClasses.releaseInstalled();
         self.shared.deinit();
     }
@@ -272,6 +281,34 @@ pub const Owner = struct {
         self.blocks.clearRetainingCapacity();
         self.classes.clearRetainingCapacity();
         self.twiddle_owner.clearRetainingCapacity();
+        // Views persist with their (persistent) entries; only the epoch's
+        // warm set resets.
+        self.epoch_views.clearRetainingCapacity();
+    }
+
+    /// The bound seed program of one fold proof: the shape-keyed class
+    /// program with the child table of the children it actually folds.
+    fn foldView(self: *Owner, entry: *Outer.NodeClasses.Entry, identities: []const Seed.Hash, fixed_roots: []const Seed.Hash) !*FoldView {
+        const words = try self.a.dupe(u32, entry.program);
+        var owned = true;
+        defer if (owned) self.a.free(words);
+        try Seed.bindChildren(words, identities, fixed_roots);
+        var key: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(words), &key, .{});
+        const view = self.views.get(key) orelse blk: {
+            try self.views.ensureUnusedCapacity(self.a, 1);
+            const v = try self.a.create(FoldView);
+            v.* = .{ .entry = entry, .program = words, .node = entry.node };
+            owned = false;
+            v.node.program = words;
+            v.node.prog_key = key;
+            v.node.require_warm = false;
+            self.views.putAssumeCapacity(key, v);
+            break :blk v;
+        };
+        if (view.entry != entry) return error.FoldShapeKeyViewConflict;
+        try self.epoch_views.put(self.a, view, {});
+        return view;
     }
     pub fn interface(self: *Owner) RC.Classes {
         const Hooks = struct {
@@ -474,6 +511,28 @@ pub const Owner = struct {
             entry.resources_warmed = true;
             entry.node.require_warm = true;
         }
+        try self.warmViews(workers);
+    }
+
+    /// Upload every bound fold program of this epoch on every worker.
+    fn warmViews(self: *Owner, workers: []const *W.Worker) !void {
+        if (self.epoch_views.count() == 0) return;
+        var pipe = Pipe(ViewWarm){ .a = self.a };
+        defer pipe.drain();
+        for (workers) |worker| {
+            var job = ViewWarm{};
+            var it = self.epoch_views.keyIterator();
+            while (it.next()) |view| {
+                if (job.n == job.views.len) {
+                    try pipe.submit(worker, job);
+                    job = .{};
+                }
+                job.views[job.n] = &view.*.node;
+                job.n += 1;
+            }
+            if (job.n != 0) try pipe.submit(worker, job);
+        }
+        try pipe.finish();
     }
 
     /// QW4: the same Warm jobs, validation choice and order as `warm`, but
@@ -505,6 +564,7 @@ pub const Owner = struct {
             item.*.resources_warmed = true;
             item.*.node.require_warm = true;
         }
+        try self.warmViews(workers);
     }
 
     /// Called after the native and truth builders, before ClassCache.warm.
@@ -540,6 +600,7 @@ pub const Owner = struct {
         defer self.a.free(keys);
         const bounds = try self.a.alloc(u32, b.nodes.len);
         defer self.a.free(bounds);
+        var bound_folds: usize = 0;
         for (topo.nodes, b.nodes, 0..) |node, entry, ordinal| {
             var child_keys: [Seed.max_children]G.ClassKey = undefined;
             var regions: [Seed.max_children]u32 = undefined;
@@ -601,7 +662,23 @@ pub const Owner = struct {
             // recursion node. InFlight also checks this phase requirement
             // against its actual DAG, before any request job is made.
             try registry.register(.{ .kind = kind, .ordinal = @intCast(ordinal) }, child_keys[0..n], entry.class_key, .{ .plan = @ptrCast(@constCast(entry.staged.statics)), .encode_descriptor = entry.desc, .max_encoded_bytes = entry.max_encoded_bytes, .held_words = devices, .arena_peak_words = fp.device_words, .phase_b = true, .node = &entry.node, .extra_checks = if (entry.compressed != null) &.{.class_unpack} else &.{} });
+            if (!is_leaf and Setup.foldShapeKey() and Seed.childrenBlank(entry.program)) {
+                // Shape-keyed fold class: bind this proof's children (their
+                // authority identity and FIXED root, as the per-binding
+                // class's child table would) into its own program copy.
+                var ids: [Seed.max_children]Seed.Hash = undefined;
+                var roots: [Seed.max_children]Seed.Hash = undefined;
+                for (node.children, ids[0..n], roots[0..n]) |child, *id, *root| {
+                    const c = b.nodes[child];
+                    id.* = c.authority;
+                    root.* = Outer.Recorder.words8(c.staged.fixed_root);
+                }
+                const view = try self.foldView(entry, ids[0..n], roots[0..n]);
+                try registry.bindProofNode(.{ .kind = kind, .ordinal = @intCast(ordinal) }, &view.node);
+                bound_folds += 1;
+            }
         }
+        if (Setup.foldShapeKey()) std.debug.print("GPU_FOLD_SHAPE_KEY block={d} bound_folds={d} views={d} epoch_views={d}\n", .{ block, bound_folds, self.views.count(), self.epoch_views.count() });
         self.a.free(b.leaves);
         b.leaves = leaves;
         self.a.free(b.leaf_keys);
@@ -1157,6 +1234,46 @@ pub fn Pipe(comptime J: type) type {
         }
     };
 }
+
+const NodeClass = @FieldType(Outer.NodeClasses.Entry, "node");
+
+/// One fold proof's bound seed program (see Owner.foldView). The NodeClass
+/// is the class's own (same body, encoder, OODS program and job factory);
+/// only `program` / `prog_key` carry this proof's child binding.
+const FoldView = struct {
+    entry: *Outer.NodeClasses.Entry,
+    program: []u32,
+    node: NodeClass,
+    fn destroy(self: *FoldView, a: std.mem.Allocator) void {
+        a.free(self.program);
+        a.destroy(self);
+    }
+};
+
+/// Persistent upload of bound fold programs (no FIXED, no device work).
+const ViewWarm = struct {
+    views: [32]*const NodeClass = undefined,
+    n: usize = 0,
+    pub fn classKey(self: *ViewWarm) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("rv64/m8/native-recursion/fold-view-warm/v1");
+        for (self.views[0..self.n]) |v| hash.update(&v.prog_key);
+        return hash.finalResult();
+    }
+    pub fn footprint(self: *ViewWarm) api.Footprint {
+        var fp = api.Footprint{ .device_words = 0 };
+        for (self.views[0..self.n]) |v| fp.pinned_words += v.program.len;
+        return fp;
+    }
+    pub fn stage(self: *ViewWarm, s: *api.Stager) !void {
+        for (self.views[0..self.n]) |v| _ = try v.stageProgram(s, false);
+    }
+    pub fn enqueue(_: *ViewWarm, e: *api.Enqueue) !void {
+        try e.waitStaged();
+    }
+    pub fn finish(_: *ViewWarm, _: api.SlabView) !void {}
+    pub fn abort(_: *ViewWarm) void {}
+};
 
 const Warm = struct {
     entry: *Outer.NodeClasses.Entry,

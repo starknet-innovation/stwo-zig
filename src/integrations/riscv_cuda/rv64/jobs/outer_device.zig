@@ -100,8 +100,24 @@ pub const Recursion = struct {
     /// Per-request custody is separate from installed class registration.
     /// The request owner retains both slab parities until jobs settle.
     requests: Nodes.Requests = .{},
+    /// STWO_RV64_FOLD_SHAPE_KEY: several proofs of one block may share a
+    /// shape-keyed class while each needs its own child binding. Install
+    /// names the per-proof NodeClass (its bound seed program) by (scope, id);
+    /// `class_of` resolves it with the class, `node` prefers it.
+    proof_nodes: std.AutoHashMapUnmanaged(ScopedId, *const NodeClass) = .empty,
+    planned_nodes: std.AutoHashMapUnmanaged(u64, *const NodeClass) = .empty,
 
     const Registered = struct { info: ClassInfo, phase_b: bool };
+    const ScopedId = struct { scope: u64, id: u64 };
+
+    /// Install (after `register` of `id` in the current scope): proofs of
+    /// `id` run `nc` instead of their class's NodeClass. Same class body;
+    /// only the seed program's child binding differs.
+    pub fn bindProofNode(self: *Recursion, id: G.ProofId, nc: *const NodeClass) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.proof_nodes.put(self.a, .{ .scope = self.scope, .id = idKey(id) }, nc);
+    }
 
     pub fn selectScope(self: *Recursion, scope: u64) void {
         self.mutex.lock();
@@ -125,6 +141,8 @@ pub const Recursion = struct {
         self.classes.deinit(self.a);
         self.authorities.deinit(self.a);
         self.planned.deinit(self.a);
+        self.proof_nodes.deinit(self.a);
+        self.planned_nodes.deinit(self.a);
     }
     /// After publication of `request` (its single wait returned): free its
     /// node jobs.
@@ -247,7 +265,13 @@ pub const Recursion = struct {
         defer self.mutex.unlock();
         const auth = self.scopedAuthority(id, children);
         const key = self.authorities.get(auth) orelse return error.GpuNativeClassNotWarmed;
-        if (id.kind != .truth) try self.planned.put(self.a, idKey(id), key);
+        if (id.kind != .truth) {
+            try self.planned.put(self.a, idKey(id), key);
+            if (self.proof_nodes.get(.{ .scope = self.scope, .id = idKey(id) })) |nc|
+                try self.planned_nodes.put(self.a, idKey(id), nc)
+            else
+                _ = self.planned_nodes.remove(idKey(id));
+        }
         return key;
     }
     fn truth(_: *anyopaque, _: *const G.RequestContext, _: u32, _: u32) anyerror!api.Job {
@@ -264,7 +288,13 @@ pub const Recursion = struct {
         self.requests.reclaimSettled(self.a);
         const key = self.planned.get(idKey(id)) orelse return error.GpuNativeClassNotWarmed;
         const entry = try rc.classes.get(key);
-        const nc = (@as(*const Held, @ptrCast(@alignCast(entry.plan)))).node orelse return error.GpuNativeNodeClassMissing;
+        const class_nc = (@as(*const Held, @ptrCast(@alignCast(entry.plan)))).node orelse return error.GpuNativeNodeClassMissing;
+        const nc = if (self.planned_nodes.get(idKey(id))) |bound| blk: {
+            // A per-proof binding must be the same class body.
+            if (bound.ctx != class_nc.ctx or bound.make != class_nc.make or bound.n_children != class_nc.n_children or
+                bound.output_words != class_nc.output_words or bound.program.len != class_nc.program.len) return error.GpuNativeProofNodeMismatch;
+            break :blk bound;
+        } else class_nc;
         return self.requests.make(self.a, ops, nc, rc, id, children, device);
     }
 };

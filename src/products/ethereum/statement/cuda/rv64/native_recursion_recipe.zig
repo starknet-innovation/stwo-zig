@@ -26,6 +26,18 @@ pub fn spanNow() u64 {
 
 const output_count: usize = 8;
 
+/// STWO_RV64_FOLD_SHAPE_KEY=1: install fold classes by circuit shape. The
+/// fold circuit already guesses child identity / FIXED root (om31_outer
+/// buildFoldMode, digest-bound), so only the GPU seed program's child table
+/// named them. That table is left blank in the installed class (and out of
+/// the InstalledCache key); every fold proof gets a bound copy at register
+/// (native_recursion_install bindFoldProofs) and the device child_binding
+/// verdict still checks each child region against it.
+pub fn foldShapeKey() bool {
+    const v = std.posix.getenv("STWO_RV64_FOLD_SHAPE_KEY") orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
 /// Optional helper starts only after the circuit stops mutating. Plan
 /// construction and preprocessed-column generation can then overlap safely.
 const PlanStart = struct {
@@ -725,6 +737,10 @@ pub const Builder = struct {
             const image_words = (try Seed.Layout.of(shape.shape)).words;
             const bounds = try Seed.ChildRegion.of(try regionWordsForBytes(child.entry.max_encoded_bytes), image_words, 0, 0);
             shape.wire_words = bounds.wire_words;
+            if (foldShapeKey()) {
+                shape.identity = @splat(0);
+                shape.fixed_root = @splat(0);
+            }
         }
         const message = try Recipe.fold_message(count);
         var profile: [32]u8 = undefined;
