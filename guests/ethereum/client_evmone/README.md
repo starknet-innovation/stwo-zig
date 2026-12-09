@@ -227,3 +227,19 @@ exact output.
   (`codex/rv64-guest-candidate-services`, [`proposals/candidate-service-costs.json`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/proposals/candidate-service-costs.json));
   the archived [`calibration.json`](https://github.com/starknet-innovation/stwo-zig/tree/archive/pre-restructure-20261108/autoresearch/guest_efficiency/calibration.json) has none, so candidate runs used a
   scratch copy of the harness with those entries.
+
+### December 9 SSZ-in-place basket
+
+Build the measured source configuration with Zig 0.15.2 from the repository root:
+
+```sh
+python3 guests/ethereum/client_evmone/build.py --profile v3 --out /tmp/evmone-v3 --jobs 4
+```
+
+The normal patch series includes MSTORE growth and in-place SSZ reduction.
+The freestanding runtime skips clearing fresh calloc storage above its heap
+watermark. The 15-block basket retired 1,258,320,556 instructions. The
+recorded ELF SHA-256 was
+`19918a9df72df893c24f6b2104db9fc48456c1e881e0b4679ab43c4f6d31fc37`.
+When building in a different directory, compare allocated sections and replay
+the pinned inputs before using the new ELF digest in a request.
