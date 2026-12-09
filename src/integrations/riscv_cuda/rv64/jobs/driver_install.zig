@@ -580,10 +580,8 @@ pub const Owner = struct {
             // MAIN region. On unequal-capacity GPUs the largest-class bound
             // needlessly reserves space a different lane can provide.
             if (workers.len > 1 and config.main_resident_words == 0 and config.slab_rosters.len != 0) {
-                switch (try M.spillMainWords(inputs, 0, 0)) {
-                    .spill => |available| inputs.main_resident_words = available,
-                    .none => {},
-                    .reclaim => unreachable,
+                if (try M.spillMainWords(inputs, 0)) |available| {
+                    inputs.main_resident_words = available;
                 }
             }
             l.plan = self.planLane(l.worker, inputs, d) catch |first| retry: {
