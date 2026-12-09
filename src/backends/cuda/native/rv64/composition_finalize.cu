@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "composition_finalize.h"
 #include "custody.cuh"
 extern "C" int
@@ -57,6 +58,30 @@ extern "C" int stwo_rv64_composition_lift_add_on(
   if (!status) *launches = 1;
   return status;
 }
+// nativegpu (STWO_RV64_NGPU_LIFT_FUSED=1, default off): one pass instead of
+// memset + count read-modify-write lift_add passes over the accumulator. Each
+// row adds the buckets in index order starting from zero, exactly the
+// sequence the serial path applies, so every word is bit-identical.
+struct NgpuLiftBuckets { const uint32_t *words[49]; uint32_t log[49]; };
+__global__ void ngpu_lift_sum(const __grid_constant__ NgpuLiftBuckets b, uint32_t count,
+                              uint32_t *output, uint32_t target_log) {
+  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t rows = 1u << target_log;
+  if (row >= rows) return;
+  for (uint32_t c = 0; c < 8; ++c) {
+    uint32_t acc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t shift = target_log - b.log[i];
+      const uint32_t source = ((row >> (shift + 1)) << 1) | (row & 1);
+      acc = stwo::cuda::rv64::q::add(acc, b.words[i][(uint64_t(c) << b.log[i]) + source]);
+    }
+    output[uint64_t(c) * rows + row] = acc;
+  }
+}
+static bool ngpu_lift_fused() {
+  static const bool on = [] { const char *v = getenv("STWO_RV64_NGPU_LIFT_FUSED"); return v && v[0] == '1'; }();
+  return on;
+}
 extern "C" int stwo_rv64_composition_finish_on(
     void *ctx, uint32_t lane, const StwoRv64CompositionBucket *buckets,
     uint32_t count, uint32_t *accumulator, uint32_t *coefficients,
@@ -76,7 +101,16 @@ extern "C" int stwo_rv64_composition_finish_on(
   }
   if (!c.range(accumulator, words, true) || !c.range(coefficients, words, true) ||
       !c.range(twiddles, twiddle_words, false)) return c.status;
-  int status = int(cudaMemsetAsync(accumulator, 0, words * sizeof(uint32_t), c.stream));
+  int status = 0;
+  if (ngpu_lift_fused()) {
+    NgpuLiftBuckets b{};
+    for (uint32_t i = 0; i < count; ++i) { b.words[i] = buckets[i].words; b.log[i] = buckets[i].log; }
+    ngpu_lift_sum<<<((1u << log) + 127) / 128, 128, 0, c.stream>>>(b, count, accumulator, log);
+    status = int(cudaGetLastError());
+    if (status) return status;
+    ++*launches;
+  } else {
+  status = int(cudaMemsetAsync(accumulator, 0, words * sizeof(uint32_t), c.stream));
   if (status) return status;
   for (uint32_t i = 0; i < count; ++i) {
     lift_add<<<((1u << log) + 127) / 128, 128, 0, c.stream>>>(
@@ -84,6 +118,7 @@ extern "C" int stwo_rv64_composition_finish_on(
     status = int(cudaGetLastError());
     if (status) return status;
     ++*launches;
+  }
   }
   uint32_t split_launches = 0;
   status = stwo_ntt_b2n_om31_composition_split_on(

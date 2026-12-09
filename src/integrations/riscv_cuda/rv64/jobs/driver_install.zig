@@ -112,6 +112,8 @@ pub const Config = struct {
     /// what the worker and the class cache already hold) when the base image
     /// exports memory_info.
     capacity_words: []const u64,
+    /// The service releases retained lanes before destroying its workers.
+    retain_lanes: bool = false,
     /// Optional same-device capture data already deducted from capacity 0.
     /// It can be dropped before a proof arena is installed.
     reclaimable: ?*Reclaimable = null,
@@ -239,6 +241,14 @@ pub fn mainSpillFloorWords() ?u64 {
     if (v.len == 0 or std.mem.eql(u8, v, "off")) return null;
     const gib = std.fmt.parseInt(u64, v, 10) catch return null;
     return gib << 28; // words
+}
+
+/// STWO_RV64_M8_MAIN_SPILL_ASYNC=1: spill D2H/H2D copies leave the exec
+/// stream (own stream, event-ordered; restores prefetched once the region
+/// is free). Default off.
+pub fn mainSpillAsync() bool {
+    const v = std.posix.getenv("STWO_RV64_M8_MAIN_SPILL_ASYNC") orelse return false;
+    return std.mem.eql(u8, v, "1");
 }
 
 /// Service-lifetime pinned spill buffer (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
@@ -390,6 +400,12 @@ const Lane = struct {
     /// MAIN spill: pinned host words for spilled segment MAINs (0 = no spill).
     spill_host_words: u64 = 0,
     spill_host: []u32 = &.{},
+    /// STWO_RV64_M8_MAIN_SPILL_ASYNC: spill copies run on their own stream;
+    /// per-segment events order them against the exec stream.
+    spill_stream: ?*anyopaque = null,
+    spill_mark: ?*anyopaque = null,
+    spill_saved: []?*anyopaque = &.{},
+    spill_restored: []?*anyopaque = &.{},
     slab: [2]api.DeviceBuffer = undefined,
     mirror: [2][]u32 = .{ &.{}, &.{} },
     done_event: [2]?*anyopaque = .{ null, null },
@@ -913,6 +929,20 @@ pub const Owner = struct {
                     l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
                 }
                 if (admissionTrace()) std.debug.print("GPU_ADMISSION_TRACE phase=spill_host device={d} words={d} reserved={} alloc_ns={d}\n", .{ s.device, l.spill_host_words, reserved != null, spill_timer.read() });
+                if (mainSpillAsync()) {
+                    const n: usize = @max(1, self.config.max_segments);
+                    try O.check(wt.stream_create(w.device_ordinal, &l.spill_stream));
+                    try O.check(wt.event_create(&l.spill_mark));
+                    l.spill_saved = try self.a.alloc(?*anyopaque, n);
+                    @memset(l.spill_saved, null);
+                    l.spill_restored = try self.a.alloc(?*anyopaque, n);
+                    @memset(l.spill_restored, null);
+                    for (l.spill_saved, l.spill_restored) |*sv, *rs| {
+                        try O.check(wt.event_create(sv));
+                        try O.check(wt.event_create(rs));
+                    }
+                    std.debug.print("GPU_M8_MAIN_SPILL_ASYNC device={d} events={d}\n", .{ s.device, n });
+                }
             }
             try w.reserveBatches(self.config.max_jobs_per_device, self.config.batch_pinned_words);
             self.peer.streams[s.device] = w.execStream();
@@ -947,7 +977,7 @@ pub const Owner = struct {
                 _ = try w.requestWait(ev);
             }
             try w.uninstallPlanArena();
-            if (l.slab_allocated and l.mirror[0].len != 0 and l.mirror[1].len != 0) keep: {
+            if (r.owner.config.retain_lanes and l.slab_allocated and l.mirror[0].len != 0 and l.mirror[1].len != 0) keep: {
                 kept_mutex.lock();
                 const free_slot = for (kept_lanes, 0..) |k, i| {
                     if (k == null) break i;
@@ -970,6 +1000,16 @@ pub const Owner = struct {
                 if (!returnSpillReserve(l.spill_host)) try O.check(wt.host_free(l.spill_host.ptr));
                 l.spill_host = &.{};
             }
+            for (l.spill_saved) |e| if (e) |ev| try O.check(wt.event_destroy(ev));
+            for (l.spill_restored) |e| if (e) |ev| try O.check(wt.event_destroy(ev));
+            if (l.spill_saved.len != 0) r.owner.a.free(l.spill_saved);
+            if (l.spill_restored.len != 0) r.owner.a.free(l.spill_restored);
+            l.spill_saved = &.{};
+            l.spill_restored = &.{};
+            if (l.spill_mark) |ev| try O.check(wt.event_destroy(ev));
+            l.spill_mark = null;
+            if (l.spill_stream) |st| try O.check(wt.stream_destroy(st));
+            l.spill_stream = null;
             if (l.slab_allocated) {
                 l.slab_allocated = false;
                 try O.check(r.owner.ops.exec.free_u32(w.context, l.slab[0].ptr));

@@ -153,6 +153,7 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     } else return error.GpuNativeCapacityShape;
     const rc = R.Config{
         .capacity_words = caps[0..made],
+        .retain_lanes = true,
         .max_segments = @import("guest_capture_source.zig").max_segments,
         // Admission follows the Ethereum bundle envelope. The exchange reserves
         // only the actual, independently registered truth roster for this service.
@@ -304,6 +305,12 @@ const Installer = struct {
         const epoch = try a.create(Epoch);
         errdefer a.destroy(epoch);
         const device_execution = self.mode == .device_geometry;
+        const park_setup = device_execution and self.setup_worker != null and
+            (try envUnsigned("STWO_RV64_OVERLAP2_PARK_SETUP", 0)) == 1;
+        // Restore the setup arena before guest preparation and lane planning
+        // so both account for its residency on subsequent requests.
+        if (park_setup and self.setup_worker.?.isParked())
+            try self.setup_worker.?.unparkForSetup(@intCast(self.setup_words));
         var config = self.config;
         const prepared = if (device_execution) try self.source.find(blocks[0]) else null;
         defer if (prepared) |block| Source.clearWarm(a, block);
@@ -370,6 +377,7 @@ const Installer = struct {
         epoch.inputs = .{ .a = a, .native = &epoch.builder, .binding = binding, .base = &self.libs.base, .options = self.source.inputs_options, .recursion_classes = epoch.recursion, .truth_setups = self.truth_setups, .profile = self.source.profile };
         if (deferred) {
             epoch.inputs.two_phase = true;
+            epoch.inputs.park_setup_after_join = park_setup;
             epoch.inputs.setup_worker = self.setup_worker;
             epoch.inputs.setup_capacity = .{ .words = self.setup_words + (256 << 20) };
             epoch.inputs.setup_pool = self.source.setup_pool;

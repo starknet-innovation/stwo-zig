@@ -640,6 +640,120 @@ inline cudaError_t launch_n2b_wide(
     return cudaPeekAtLastError();
 }
 
+
+// ---------------------------------------------------------------------------
+// nativegpu: two-pass N2B for log_n = 25 (STWO_RV64_NGPU_N2B25=1, default off).
+// Log 25 exceeds the 11 + 13 bit wide schedule, so it ran three HBM passes
+// (n2b_continue x2 + n2b_final_block). Here pass W1 is the unchanged 11-bit
+// strided kernel (stages 1..11, shift 14) and pass W2 a 14-bit contiguous
+// tile: 512 threads x 32 values, phases bits 13..9 and 8..4 in registers,
+// then the last four bits (circle stage included) in 16-lane shuffle groups.
+// Every butterfly uses the same twiddle index as n2b_stage, so the output is
+// bit-identical to the three-pass schedule.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kWide14LowBits = 14;
+constexpr uint32_t kWide14Threads = 512;
+constexpr uint32_t kWide14Words = 1u << kWide14LowBits;
+constexpr size_t kWide14Bytes =
+    sizeof(M31) * (kWide14Words + kWide14Words / 32u);
+
+template <bool DenseCircle>
+__global__ __launch_bounds__(kWide14Threads) void n2b_wide_contiguous14(
+    ColumnSlab<M31> columns,
+    uint32_t log_n,
+    uint32_t last_stage,
+    const M31 *twiddles,
+    uint32_t column_fastest) {
+    extern __shared__ M31 tile_values[];
+    const uint32_t column_index = column_fastest ? blockIdx.x : blockIdx.y;
+    const uint32_t tile = column_fastest ? blockIdx.y : blockIdx.x;
+    M31 *column = columns.column(column_index);
+    const uint32_t t = threadIdx.x;
+    const uint32_t base = tile << kWide14LowBits;
+    const uint32_t first = log_n - (kWide14LowBits - 1u);
+    M31 v[kWideValues];
+    // Phase 1: bits 13..9 <- k4..k0 (coalesced load).
+    const auto e1 = [&](uint32_t k) { return t | (k << 9); };
+#pragma unroll
+    for (uint32_t k = 0; k < kWideValues; ++k) v[k] = column[base | e1(k)];
+    n2b_wide_stages<5, 4>(v, first, log_n, twiddles,
+                          [&](uint32_t k) { return base | e1(k); });
+#pragma unroll
+    for (uint32_t k = 0; k < kWideValues; ++k)
+        tile_values[wide_tile_pad(e1(k))] = v[k];
+    __syncthreads();
+    // Phase 2: bits 8..4 <- k4..k0; bits 3..0 are the 16-lane group axis.
+    const auto e2 = [&](uint32_t k) {
+        return (t & 15u) | (k << 4) | ((t >> 4) << 9);
+    };
+#pragma unroll
+    for (uint32_t k = 0; k < kWideValues; ++k)
+        v[k] = tile_values[wide_tile_pad(e2(k))];
+    n2b_wide_stages<5, 4>(v, first + 5u, log_n, twiddles,
+                          [&](uint32_t k) { return base | e2(k); });
+    const uint32_t lane = t & 15u;
+    const uint32_t group = base | ((t >> 4) << 9);
+    if constexpr (DenseCircle) {
+        n2b_warp_tail<4, 5, true>(v, lane, group, log_n, true, twiddles, column);
+    } else {
+        n2b_warp_tail<4, 5>(v, lane, group, log_n, last_stage == log_n,
+                            twiddles, column);
+    }
+}
+
+inline bool ngpu_n2b25_enabled() {
+    static const int enabled = [] {
+        const char *value = std::getenv("STWO_RV64_NGPU_N2B25");
+        return value != nullptr && value[0] == '1' ? 1 : 0;
+    }();
+    return enabled != 0;
+}
+
+inline bool ngpu_n2b25_supported(uint32_t log_n) {
+    return log_n == kWideHighBits + kWide14LowBits && ngpu_n2b25_enabled();
+}
+
+template <bool LoadCoefficients>
+inline cudaError_t launch_n2b_wide25(
+    ColumnSlab<const M31> inputs,
+    const uint32_t *input_log_sizes,
+    ColumnSlab<M31> columns,
+    uint32_t log_n,
+    uint32_t column_count,
+    bool include_circle,
+    const M31 *twiddles,
+    cudaStream_t stream) {
+    if (log_n != kWideHighBits + kWide14LowBits || column_count == 0)
+        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
+    const uint32_t strided_tiles = 1u << (log_n - kWideHighBits - 3u);
+    const uint32_t contiguous_tiles = 1u << (log_n - kWide14LowBits);
+    auto strided = n2b_wide_strided<LoadCoefficients>;
+    cudaError_t status = wide_allow_shared_bytes(strided, kWideStridedBytes);
+    if (status != cudaSuccess) return status;
+    strided<<<dim3{strided_tiles, column_count}, kWideStridedThreads,
+              kWideStridedBytes, stream>>>(
+        inputs, input_log_sizes, columns, log_n, twiddles, 0u);
+    status = cudaPeekAtLastError();
+    if (status != cudaSuccess) return status;
+    const uint32_t b_fast = column_count > 1u && contiguous_tiles <= 65535u;
+    const dim3 grid = b_fast ? dim3{column_count, contiguous_tiles}
+                             : dim3{contiguous_tiles, column_count};
+    if (include_circle) {
+        auto kernel = n2b_wide_contiguous14<true>;
+        status = wide_allow_shared_bytes(kernel, kWide14Bytes);
+        if (status != cudaSuccess) return status;
+        kernel<<<grid, kWide14Threads, kWide14Bytes, stream>>>(
+            columns, log_n, log_n, twiddles, b_fast);
+    } else {
+        auto kernel = n2b_wide_contiguous14<false>;
+        status = wide_allow_shared_bytes(kernel, kWide14Bytes);
+        if (status != cudaSuccess) return status;
+        kernel<<<grid, kWide14Threads, kWide14Bytes, stream>>>(
+            columns, log_n, log_n - 1u, twiddles, b_fast);
+    }
+    return cudaPeekAtLastError();
+}
+
 }  // namespace stwo::cuda::transform
 
 #endif

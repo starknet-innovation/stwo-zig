@@ -232,9 +232,8 @@ pub fn writePlans(a: std.mem.Allocator, workers: []const *worker.Worker, path: [
     try std.fs.cwd().writeFile(.{ .sub_path = path, .data = text.written() });
 }
 
-test "selection is explicit and fails closed" {
-    // The test process environment does not select GPU-native requests.
-    try std.testing.expect(!(try selected()));
+test "compatibility selector follows the primary GPU-native selector" {
+    try std.testing.expectEqual(@import("driver.zig").selected(selectionEnvironment), selected());
 }
 
 test "worker lifecycle entry points are analyzed" {

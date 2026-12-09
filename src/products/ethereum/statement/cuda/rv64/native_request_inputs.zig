@@ -232,6 +232,7 @@ pub const Binding = struct {
     /// installs and runs the native and truth jobs; FIXED commits use
     /// `setup_worker`.
     two_phase: bool = false,
+    park_setup_after_join: bool = false,
     setup_worker: ?std.meta.Child(@FieldType(RC.RecipeInputs, "fixed_worker")) = null,
     setup_capacity: ?@FieldType(RC.RecipeInputs, "capacity") = null,
     setup_pool: ?*@import("stwo_prover_engine").work_pool.WorkPool = null,
@@ -324,6 +325,14 @@ pub const Binding = struct {
             d.b.restoreFraming(self, d.native_keys, d.factory);
             return err;
         };
+        if (self.park_setup_after_join) {
+            const worker = self.setup_worker orelse return error.GpuNativeDeferredRecursionMissing;
+            if (!worker.isParked()) {
+                const setup_arena = worker.arenaWords();
+                _ = try worker.park(.{});
+                std.debug.print("GPU_OVERLAP2_SETUP_PARK block={d} released_arena_words={d}\n", .{ d.block, setup_arena });
+            }
+        }
     }
 
     /// Admission overlap, after the recursion classes entered the cache:
