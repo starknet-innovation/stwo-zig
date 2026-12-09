@@ -299,6 +299,16 @@ pub const InFlight = struct {
     /// MAIN spill (one GPU): pinned host view per spilled segment (empty: none).
     spill_host: []?[]u32 = &.{},
     spill_wrappers: []SpillJob = &.{},
+    /// STWO_RV64_M8_MAIN_SPILL_ASYNC (lane events present): view layout and
+    /// per-segment ordering state of the spill stream.
+    spill_async: bool = false,
+    spill_off: []u64 = &.{},
+    spill_len: []u64 = &.{},
+    /// Later overlapping segments whose Stage2 is not enqueued yet.
+    spill_pending: []u32 = &.{},
+    spill_saved_ok: []bool = &.{},
+    spill_restore_ok: []bool = &.{},
+    spill_prefetched: u32 = 0,
     /// Per node index: (device, position in that device's batch).
     where: []Where = &.{},
     batches: []W.Batch = &.{},
@@ -508,6 +518,24 @@ pub const InFlight = struct {
                 self.main_views[s] = try drv.lanes[0].main.slice(@intCast(sp.offsets[s]), @intCast(sp.words[s]));
                 self.spill_host[s] = if (sp.host[s]) |h| drv.lanes[0].spill_host[@intCast(h)..][0..@intCast(sp.words[s])] else null;
             }
+            const lane0 = &drv.lanes[0];
+            if (lane0.spill_stream != null and lane0.spill_saved.len >= S and lane0.spill_restored.len >= S) {
+                self.spill_async = true;
+                self.spill_off = try a.dupe(u64, sp.offsets);
+                self.spill_len = try a.dupe(u64, sp.words);
+                self.spill_pending = try a.alloc(u32, S);
+                self.spill_saved_ok = try a.alloc(bool, S);
+                self.spill_restore_ok = try a.alloc(bool, S);
+                @memset(self.spill_saved_ok, false);
+                @memset(self.spill_restore_ok, false);
+                for (0..S) |e| {
+                    var n: u32 = 0;
+                    if (sp.host[e] != null) for (e + 1..S) |t| {
+                        if (spillOverlaps(sp.offsets[e], sp.words[e], sp.offsets[t], sp.words[t])) n += 1;
+                    };
+                    self.spill_pending[e] = n;
+                }
+            }
         } else for (0..S) |s| {
             const d = dag.nodes[dag.stage1[s]].device;
             self.segment_device[s] = d;
@@ -630,12 +658,14 @@ pub const InFlight = struct {
     fn wrapSpill(self: *InFlight, job: api.Job, nd: D.Node) api.Job {
         if (self.spill_host.len == 0) return job;
         if (nd.kind != .stage1 and nd.kind != .stage2) return job;
-        const host = self.spill_host[nd.ordinal] orelse return job;
+        // Async: every Stage1/Stage2 orders the spill stream (a resident
+        // segment may still displace or free another's view).
+        const host = self.spill_host[nd.ordinal] orelse if (self.spill_async) @as([]u32, &.{}) else return job;
         if (self.spill_wrappers.len == 0) {
             self.spill_wrappers = self.alloc().alloc(SpillJob, 2 * self.spill_host.len) catch return job;
         }
         const w = &self.spill_wrappers[2 * @as(usize, nd.ordinal) + @intFromBool(nd.kind == .stage2)];
-        w.* = .{ .inner = job, .exec = &self.driver.resources.ops.exec, .view = self.main_views[nd.ordinal], .host = host, .restore = nd.kind == .stage2 };
+        w.* = .{ .inner = job, .exec = &self.driver.resources.ops.exec, .view = self.main_views[nd.ordinal], .host = host, .restore = nd.kind == .stage2, .f = if (self.spill_async) self else null, .ordinal = nd.ordinal };
         return api.Job.from(SpillJob, w);
     }
 
@@ -1084,6 +1114,9 @@ const SpillJob = struct {
     view: api.DeviceBuffer,
     host: []u32,
     restore: bool,
+    /// Async spill state (null: synchronous copies on the exec stream).
+    f: ?*InFlight = null,
+    ordinal: u32 = 0,
     pub fn classKey(self: *SpillJob) [32]u8 {
         return self.inner.classKey();
     }
@@ -1094,11 +1127,66 @@ const SpillJob = struct {
         return self.inner.vtable.stage(self.inner.ctx, s);
     }
     pub fn enqueue(self: *SpillJob, e: *api.Enqueue) !void {
+        if (self.f) |f| return self.enqueueAsync(f, e);
         const bytes = self.view.words * 4;
         if (self.host.len != self.view.words) return error.GpuNativeMainSpillShape;
         if (self.restore) try O.check(self.exec.copy_async(self.view.ptr, self.host.ptr, bytes, @intFromEnum(O.CopyKind.h2d), e.stream()));
         try self.inner.vtable.enqueue(self.inner.ctx, e);
         if (!self.restore) try O.check(self.exec.copy_async(self.host.ptr, self.view.ptr, bytes, @intFromEnum(O.CopyKind.d2h), e.stream()));
+    }
+    /// Stage1(t): the exec stream waits until every earlier view t
+    /// overwrites reached host; after t's own work its view (if spilled)
+    /// copies to host on the spill stream. Stage2(t): waits for its own
+    /// restore (prefetched) and, once t's Stage2 is enqueued, prefetches
+    /// every earlier spilled view whose last overlapping occupant was t.
+    fn enqueueAsync(self: *SpillJob, f: *InFlight, e: *api.Enqueue) !void {
+        const lane = &f.driver.resources.lanes[0];
+        const exec = e.stream();
+        const spill = lane.spill_stream orelse return error.GpuNativeMainSpillShape;
+        const mark = lane.spill_mark orelse return error.GpuNativeMainSpillShape;
+        const t: usize = self.ordinal;
+        if (self.host.len != 0 and self.host.len != self.view.words) return error.GpuNativeMainSpillShape;
+        if (!self.restore) {
+            for (0..t) |x| if (spillOverlaps(f.spill_off[x], f.spill_len[x], f.spill_off[t], f.spill_len[t])) {
+                if (!f.spill_saved_ok[x]) return error.GpuNativeMainSpillOrder;
+                try O.check(self.exec.stream_wait(exec, lane.spill_saved[x].?));
+            };
+            try self.inner.vtable.enqueue(self.inner.ctx, e);
+            if (self.host.len != 0) {
+                try O.check(self.exec.event_record(mark, exec));
+                try O.check(self.exec.stream_wait(spill, mark));
+                try O.check(self.exec.copy_async(self.host.ptr, self.view.ptr, self.view.words * 4, @intFromEnum(O.CopyKind.d2h), spill));
+                try O.check(self.exec.event_record(lane.spill_saved[t].?, spill));
+                f.spill_saved_ok[t] = true;
+            }
+            return;
+        }
+        if (self.host.len != 0) {
+            if (f.spill_restore_ok[t]) {
+                try O.check(self.exec.stream_wait(exec, lane.spill_restored[t].?));
+            } else {
+                // Not prefetched (an occupant's Stage2 is still ahead):
+                // the synchronous restore keeps exec-stream order.
+                try O.check(self.exec.copy_async(self.view.ptr, self.host.ptr, self.view.words * 4, @intFromEnum(O.CopyKind.h2d), exec));
+                f.spill_restore_ok[t] = true;
+            }
+        }
+        try self.inner.vtable.enqueue(self.inner.ctx, e);
+        var marked = false;
+        for (0..t) |x| if (f.spill_pending[x] != 0 and spillOverlaps(f.spill_off[x], f.spill_len[x], f.spill_off[t], f.spill_len[t])) {
+            f.spill_pending[x] -= 1;
+            if (f.spill_pending[x] != 0 or f.spill_restore_ok[x]) continue;
+            const host = f.spill_host[x] orelse continue;
+            if (!marked) {
+                try O.check(self.exec.event_record(mark, exec));
+                try O.check(self.exec.stream_wait(spill, mark));
+                marked = true;
+            }
+            try O.check(self.exec.copy_async(f.main_views[x].ptr, host.ptr, f.main_views[x].words * 4, @intFromEnum(O.CopyKind.h2d), spill));
+            try O.check(self.exec.event_record(lane.spill_restored[x].?, spill));
+            f.spill_restore_ok[x] = true;
+            f.spill_prefetched += 1;
+        };
     }
     pub fn finish(self: *SpillJob, v: api.SlabView) !void {
         return self.inner.vtable.finish(self.inner.ctx, v);
@@ -1107,3 +1195,7 @@ const SpillJob = struct {
         self.inner.vtable.abort(self.inner.ctx);
     }
 };
+
+fn spillOverlaps(x0: u64, xw: u64, y0: u64, yw: u64) bool {
+    return x0 < y0 + yw and y0 < x0 + xw;
+}

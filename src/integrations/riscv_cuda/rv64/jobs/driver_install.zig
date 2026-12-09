@@ -269,6 +269,14 @@ pub fn deferredReserveWords(flat: u64, rosters: []const []const SlabClass) u64 {
     return std.mem.alignForward(u64, @max(flat, scaled), 1 << 20);
 }
 
+/// STWO_RV64_M8_MAIN_SPILL_ASYNC=1: spill D2H/H2D copies leave the exec
+/// stream (own stream, event-ordered; restores prefetched once the region
+/// is free). Default off.
+pub fn mainSpillAsync() bool {
+    const v = std.posix.getenv("STWO_RV64_M8_MAIN_SPILL_ASYNC") orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
 /// Service-lifetime pinned spill buffer (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
 /// reserved at service start like the PREGPU batch pinned pool). An install
 /// whose spill fits adopts it and returns it at release; otherwise the lane
@@ -412,6 +420,12 @@ const Lane = struct {
     /// MAIN spill: pinned host words for spilled segment MAINs (0 = no spill).
     spill_host_words: u64 = 0,
     spill_host: []u32 = &.{},
+    /// STWO_RV64_M8_MAIN_SPILL_ASYNC: spill copies run on their own stream;
+    /// per-segment events order them against the exec stream.
+    spill_stream: ?*anyopaque = null,
+    spill_mark: ?*anyopaque = null,
+    spill_saved: []?*anyopaque = &.{},
+    spill_restored: []?*anyopaque = &.{},
     slab: [2]api.DeviceBuffer = undefined,
     mirror: [2][]u32 = .{ &.{}, &.{} },
     done_event: [2]?*anyopaque = .{ null, null },
@@ -920,6 +934,20 @@ pub const Owner = struct {
                     l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
                 }
                 std.debug.print("GPU_M8_MAIN_SPILL_HOST device={d} words={d} reserved={} alloc_ns={d}\n", .{ s.device, l.spill_host_words, reserved != null, spill_timer.read() });
+                if (mainSpillAsync()) {
+                    const n: usize = @max(1, self.config.max_segments);
+                    try O.check(wt.stream_create(w.device_ordinal, &l.spill_stream));
+                    try O.check(wt.event_create(&l.spill_mark));
+                    l.spill_saved = try self.a.alloc(?*anyopaque, n);
+                    @memset(l.spill_saved, null);
+                    l.spill_restored = try self.a.alloc(?*anyopaque, n);
+                    @memset(l.spill_restored, null);
+                    for (l.spill_saved, l.spill_restored) |*sv, *rs| {
+                        try O.check(wt.event_create(sv));
+                        try O.check(wt.event_create(rs));
+                    }
+                    std.debug.print("GPU_M8_MAIN_SPILL_ASYNC device={d} events={d}\n", .{ s.device, n });
+                }
             }
             if (adopted) std.debug.print("GPU_PREGPU_LANE_KEPT device={d} half_words={d} plan_slab_words={d}\n", .{ s.device, half, l.plan.slab_words });
             marks[3] = lane_timer.read();
@@ -980,6 +1008,16 @@ pub const Owner = struct {
                 if (!returnSpillReserve(l.spill_host)) try O.check(wt.host_free(l.spill_host.ptr));
                 l.spill_host = &.{};
             }
+            for (l.spill_saved) |e| if (e) |ev| try O.check(wt.event_destroy(ev));
+            for (l.spill_restored) |e| if (e) |ev| try O.check(wt.event_destroy(ev));
+            if (l.spill_saved.len != 0) r.owner.a.free(l.spill_saved);
+            if (l.spill_restored.len != 0) r.owner.a.free(l.spill_restored);
+            l.spill_saved = &.{};
+            l.spill_restored = &.{};
+            if (l.spill_mark) |ev| try O.check(wt.event_destroy(ev));
+            l.spill_mark = null;
+            if (l.spill_stream) |st| try O.check(wt.stream_destroy(st));
+            l.spill_stream = null;
             if (l.slab_allocated) {
                 l.slab_allocated = false;
                 try O.check(r.owner.ops.exec.free_u32(w.context, l.slab[0].ptr));
