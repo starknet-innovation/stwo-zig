@@ -43,6 +43,7 @@ const O = @import("ops.zig");
 const D = @import("driver_dag.zig");
 const Memory = @import("memory_plan.zig");
 const Install = @import("driver_install.zig");
+const MemPlan = @import("driver_memory.zig");
 const C = @import("../capture_stream.zig");
 
 pub const Config = Install.Config;
@@ -295,6 +296,9 @@ pub const InFlight = struct {
     segment_buffers: []api.DeviceBuffer = &.{},
     main_views: []api.DeviceBuffer = &.{},
     segment_device: []u32 = &.{},
+    /// MAIN spill (one GPU): pinned host view per spilled segment (empty: none).
+    spill_host: []?[]u32 = &.{},
+    spill_wrappers: []SpillJob = &.{},
     /// Per node index: (device, position in that device's batch).
     where: []Where = &.{},
     batches: []W.Batch = &.{},
@@ -415,8 +419,23 @@ pub const InFlight = struct {
             node_cls[id] = try drv.classes.get(node_keys[id]);
             rn.cost = placementWeight(node_cls[id], node_cls[id].arena_peak_words);
         }
+        // MAIN spill: the region holds fewer than all MAINs (install
+        // planned it, one GPU). Views overlap; overwritten ones spill.
+        var spill: ?MemPlan.SpillLayout = null;
+        if (devices == 1 and drv.lanes[0].spill_host.len != 0) {
+            var total: u64 = 0;
+            for (segs) |sg| total = try Memory.addWords(total, try Memory.alignedWords(sg.main_words));
+            if (total > drv.lanes[0].main.words) {
+                const mains = try a.alloc(u64, S);
+                for (segs, mains) |sg, *m| m.* = sg.main_words;
+                spill = try MemPlan.spillLayout(a, drv.lanes[0].main.words, mains);
+                if (spill.?.host_words > drv.lanes[0].spill_host.len) return error.GpuNativeMainSpillHostExhausted;
+                for (segs, spill.?.stage2_key) |*sg, k| sg.stage2_key = k;
+                std.log.info("M8 GPU-native MAIN spill request={d} block={d} segments={d} spilled={d} host_words={d} region_words={d} required_words={d}", .{ self.req.id, self.req.block, S, spill.?.spilled, spill.?.host_words, drv.lanes[0].main.words, total });
+            }
+        }
         const main_cap = try a.alloc(u64, devices);
-        for (drv.lanes, main_cap) |l, *m| m.* = l.main.words;
+        for (drv.lanes, main_cap) |l, *m| m.* = if (spill != null) std.math.maxInt(u64) else l.main.words;
         const two_stage = drv.recursion.vtable.truth_stage2 != null;
         if (two_stage and req.truths > drv.exchange_cap.capacity_truths) return error.GpuNativeTruthsExceedPlan;
         self.dag = try D.build(drv.a, .{ .devices = devices, .seal_device = drv.config.seal_device, .segments = segs, .truths = truths, .truth_after_seal = req.truth_after_seal, .truth_two_stage = two_stage, .recursion = rec, .root = req.root, .main_capacity = main_cap });
@@ -482,7 +501,15 @@ pub const InFlight = struct {
         self.segment_device = try a.alloc(u32, S);
         const cursors = try a.alloc(Memory.MainCursor, devices);
         @memset(cursors, .{});
-        for (0..S) |s| {
+        if (spill) |sp| {
+            self.spill_host = try a.alloc(?[]u32, S);
+            self.spill_wrappers = try a.alloc(SpillJob, 2 * S);
+            for (0..S) |s| {
+                self.segment_device[s] = 0;
+                self.main_views[s] = try drv.lanes[0].main.slice(@intCast(sp.offsets[s]), @intCast(sp.words[s]));
+                self.spill_host[s] = if (sp.host[s]) |h| drv.lanes[0].spill_host[@intCast(h)..][0..@intCast(sp.words[s])] else null;
+            }
+        } else for (0..S) |s| {
             const d = dag.nodes[dag.stage1[s]].device;
             self.segment_device[s] = d;
             const view = try cursors[d].take(drv.lanes[d].main.words, segs[s].main_words);
@@ -570,7 +597,7 @@ pub const InFlight = struct {
                 const dw = self.where[dep];
                 deps[k] = &self.batches[dw.device].jobs[dw.pos].done;
             }
-            var bj = W.BatchJob{ .job = job, .deps = deps, .phase_b = nd.phase_b };
+            var bj = W.BatchJob{ .job = wrapSpill(self, job, nd), .deps = deps, .phase_b = nd.phase_b };
             if (nd.kind == .stage1) if (self.req.capture) |cap| {
                 // Staged only once its segment sealed; returns its ring
                 // buffers after it; a failed Stage1 cancels the capture.
@@ -595,6 +622,19 @@ pub const InFlight = struct {
             jobs_made += 1;
         }
         self.receipt.jobs = jobs_made;
+    }
+
+    /// MAIN spill: a spilled segment's Stage1 copies its view to pinned host
+    /// after its own work, its Stage2 copies it back first (exec stream order;
+    /// see driver_memory.spillLayout for why no other job touches the view
+    /// in between).
+    fn wrapSpill(self: *InFlight, job: api.Job, nd: D.Node) api.Job {
+        if (self.spill_host.len == 0) return job;
+        if (nd.kind != .stage1 and nd.kind != .stage2) return job;
+        const host = self.spill_host[nd.ordinal] orelse return job;
+        const w = &self.spill_wrappers[2 * @as(usize, nd.ordinal) + @intFromBool(nd.kind == .stage2)];
+        w.* = .{ .inner = job, .exec = &self.driver.resources.ops.exec, .view = self.main_views[nd.ordinal], .host = host, .restore = nd.kind == .stage2 };
+        return api.Job.from(SpillJob, w);
     }
 
     /// Admission overlap, between the request's two batches (called by
@@ -1025,3 +1065,35 @@ pub const InFlight = struct {
 test {
     _ = @import("driver_test.zig");
 }
+
+/// Delegating job: one D2H (after a Stage1) or H2D (before a Stage2) of a
+/// spilled segment's MAIN view on the exec stream.
+const SpillJob = struct {
+    inner: api.Job,
+    exec: *const O.Exec,
+    view: api.DeviceBuffer,
+    host: []u32,
+    restore: bool,
+    pub fn classKey(self: *SpillJob) [32]u8 {
+        return self.inner.classKey();
+    }
+    pub fn footprint(self: *SpillJob) api.Footprint {
+        return self.inner.footprint();
+    }
+    pub fn stage(self: *SpillJob, s: *api.Stager) !void {
+        return self.inner.vtable.stage(self.inner.ctx, s);
+    }
+    pub fn enqueue(self: *SpillJob, e: *api.Enqueue) !void {
+        const bytes = self.view.words * 4;
+        if (self.host.len != self.view.words) return error.GpuNativeMainSpillShape;
+        if (self.restore) try O.check(self.exec.copy_async(self.view.ptr, self.host.ptr, bytes, @intFromEnum(O.CopyKind.h2d), e.stream()));
+        try self.inner.vtable.enqueue(self.inner.ctx, e);
+        if (!self.restore) try O.check(self.exec.copy_async(self.host.ptr, self.view.ptr, bytes, @intFromEnum(O.CopyKind.d2h), e.stream()));
+    }
+    pub fn finish(self: *SpillJob, v: api.SlabView) !void {
+        return self.inner.vtable.finish(self.inner.ctx, v);
+    }
+    pub fn abort(self: *SpillJob) void {
+        self.inner.vtable.abort(self.inner.ctx);
+    }
+};

@@ -228,6 +228,85 @@ pub fn admissionTrace() bool {
     return std.mem.eql(u8, v, "1");
 }
 
+/// STWO_RV64_M8_MAIN_SPILL=<GiB> (one GPU, admitted roster): when the
+/// request's MAINs leave phase A less than <GiB> or less than the phase-A
+/// peak job, even after reclaiming capture replay, the main_resident region
+/// shrinks to leave it, and segments that do not fit spill their MAIN to
+/// pinned host between Stage1 and Stage2 (driver_memory.spillLayout). Blocks
+/// whose MAINs fit are planned exactly as without it. Unset/"off": disabled.
+pub fn mainSpillFloorWords() ?u64 {
+    const v = std.posix.getenv("STWO_RV64_M8_MAIN_SPILL") orelse return null;
+    if (v.len == 0 or std.mem.eql(u8, v, "off")) return null;
+    const gib = std.fmt.parseInt(u64, v, 10) catch return null;
+    return gib << 28; // words
+}
+
+/// Service-lifetime pinned spill buffer (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
+/// reserved at service start like the request batch staging). An install
+/// whose spill fits adopts it and returns it at release; otherwise the lane
+/// allocates its own.
+var spill_reserve: []u32 = &.{};
+var spill_reserve_busy: bool = false;
+var spill_mutex: std.Thread.Mutex = .{};
+
+/// Service start (any thread with the CUDA runtime): reserve `words` pinned.
+pub fn reserveSpillHost(ops: *const O.Ops, words: usize) !void {
+    if (words == 0) return;
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve.len >= words) return;
+    if (spill_reserve.len != 0) {
+        try O.check(ops.wait.host_free(spill_reserve.ptr));
+        spill_reserve = &.{};
+    }
+    var host: ?*anyopaque = null;
+    try O.check(ops.wait.host_alloc(words * 4, &host));
+    spill_reserve = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
+}
+
+/// Service teardown.
+pub fn releaseSpillHost(ops: *const O.Ops) void {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve.len != 0 and !spill_reserve_busy) {
+        O.check(ops.wait.host_free(spill_reserve.ptr)) catch |err| std.log.warn("spill reserve release: {s}", .{@errorName(err)});
+        spill_reserve = &.{};
+    }
+}
+
+fn takeSpillReserve(words: usize) ?[]u32 {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (spill_reserve_busy or spill_reserve.len < words) return null;
+    spill_reserve_busy = true;
+    return spill_reserve;
+}
+
+fn returnSpillReserve(buffer: []u32) bool {
+    spill_mutex.lock();
+    defer spill_mutex.unlock();
+    if (!spill_reserve_busy or buffer.ptr != spill_reserve.ptr) return false;
+    spill_reserve_busy = false;
+    return true;
+}
+
+/// Pinned host words the spill layout of one admitted roster needs.
+fn rosterSpillWords(a: std.mem.Allocator, cache: *G.ClassCache, roster: []const SlabClass, region: u64) !u64 {
+    var n: usize = 0;
+    for (roster) |r| if (r.id.kind == .native_segment) {
+        n = @max(n, @as(usize, r.id.ordinal) + 1);
+    };
+    const mains = try a.alloc(u64, n);
+    defer a.free(mains);
+    @memset(mains, 0);
+    for (roster) |r| if (r.id.kind == .native_segment) {
+        mains[r.id.ordinal] = (try cache.get(r.key orelse return error.GpuNativeClassNotWarmed)).main_resident_words;
+    };
+    var layout = try M.spillLayout(a, region, mains);
+    defer layout.deinit(a);
+    return layout.host_words;
+}
+
 /// A retired lane keeps its request slab, pinned mirrors and events (one
 /// lane per worker) for the next install on the same worker. That install
 /// adopts them when the new plan's slab fits, and frees and reallocates them
@@ -308,6 +387,9 @@ const Lane = struct {
     plan: M.Planned = undefined,
     main: api.DeviceBuffer = undefined,
     retain_main_nodes: bool = false,
+    /// MAIN spill: pinned host words for spilled segment MAINs (0 = no spill).
+    spill_host_words: u64 = 0,
+    spill_host: []u32 = &.{},
     slab: [2]api.DeviceBuffer = undefined,
     mirror: [2][]u32 = .{ &.{}, &.{} },
     done_event: [2]?*anyopaque = .{ null, null },
@@ -436,19 +518,25 @@ pub const Owner = struct {
             const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) config.deferred_persistent_words else 0);
             const capacity = try self.laneCapacity(l.worker, d);
             var inputs = M.Inputs{ .device = @intCast(d), .capacity_words = capacity, .class_cache_words = class_words, .graph_exec_words = config.graph_exec_words, .main_resident_words = main_words, .phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]), .phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]), .slab_words = self.config.slab_words, .reserve_words = config.reserve_words, .arena_cap_words = config.arena_cap_words };
+            const degradable = config.deferred_recursion and self.resources_warmed;
+            if (roster_main) |roster| {
+                try self.mainSpill(l, &inputs, d, roster, config.slab_rosters);
+                // A block that spills has no room for the reserve guess of
+                // the still-building recursion classes (their persistent
+                // resources would overrun the device later): join them now.
+                if (l.spill_host_words != 0 and degradable and !self.deferred_primed) {
+                    std.log.info("M8 GPU-native device {d}: MAIN spill; joining recursion classes", .{d});
+                    try self.joinDeferred(l, &inputs, d, &peaks, roster_main, config.slab_rosters);
+                }
+            }
             l.plan = self.planLane(l.worker, inputs, d) catch |first| retry: {
                 const err = switch (first) {
-                    error.GpuNativeMemoryPlanExceedsDevice, error.GpuNativeMemoryPlanNoArena, error.GpuNativeMemoryPlanPhaseA, error.GpuNativeMemoryPlanPhaseB => if (config.deferred_recursion and self.resources_warmed and !self.deferred_primed) degrade: {
+                    error.GpuNativeMemoryPlanExceedsDevice, error.GpuNativeMemoryPlanNoArena, error.GpuNativeMemoryPlanPhaseA, error.GpuNativeMemoryPlanPhaseB => if (degradable and !self.deferred_primed) degrade: {
                         // The reserve for still-building recursion classes
                         // does not fit beside this block: wait for them and
                         // account them exactly, as the serial install does.
                         std.log.warn("M8 GPU-native memory plan device {d}: {s} with deferred reserve {d}; joining recursion classes", .{ d, @errorName(first), config.deferred_persistent_words });
-                        try self.primeDeferred(l.worker, d);
-                        peaks = self.classPeaks();
-                        inputs.class_cache_words = try self.classCacheWords(@intCast(d));
-                        inputs.phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]);
-                        inputs.phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]);
-                        inputs.capacity_words = try self.laneCapacity(l.worker, d);
+                        try self.joinDeferred(l, &inputs, d, &peaks, roster_main, config.slab_rosters);
                         break :retry self.planLane(l.worker, inputs, d) catch |again| break :degrade again;
                     } else first,
                     else => first,
@@ -456,14 +544,14 @@ pub const Owner = struct {
                 std.log.warn("M8 GPU-native memory plan device {d}: {s} (initial capacity {d} words; class cache {d}, main_resident {d}, phase A/B peaks {d}/{d}, slab 2x{d}, graph {d}, reserve {d})", .{ d, @errorName(err), capacity, class_words, main_words, inputs.phase_a_peak_words, inputs.phase_b_peak_words, self.config.slab_words, config.graph_exec_words, config.reserve_words });
                 return err;
             };
-            if (roster_main) |roster| {
+            if (roster_main) |roster| if (l.spill_host_words == 0) {
                 if (try M.withMainNodes(inputs, l.plan, roster.preferred)) |enhanced| {
                     l.plan = enhanced;
                     l.retain_main_nodes = true;
                     inputs.main_resident_words = roster.preferred;
                     std.log.info("GPU main nodes resident words={d}", .{roster.preferred - roster.required});
                 }
-            }
+            };
             attempted += 1;
             try self.installLane(l, inputs, d);
         }
@@ -552,6 +640,46 @@ pub const Owner = struct {
         _ = try w.unpark(1 << 16);
         self.deferred_primed = true;
         if (admissionTrace()) std.debug.print("GPU_ADMISSION_TRACE phase=primed device={d} prime_ns={d} persistent_before={d} persistent_after={d}\n", .{ device, timer.read(), before, census.words });
+    }
+
+    /// Degraded two-phase install: join and warm the deferred recursion
+    /// classes, then re-plan the lane inputs with their exact class-cache
+    /// words and peaks (and size the MAIN spill again).
+    fn joinDeferred(self: *Owner, l: *Lane, inputs: *M.Inputs, device: usize, peaks: *[2]u64, roster_main: ?MainWords, rosters: []const []const SlabClass) !void {
+        try self.primeDeferred(l.worker, device);
+        peaks.* = self.classPeaks();
+        inputs.class_cache_words = try self.classCacheWords(@intCast(device));
+        inputs.phase_a_peak_words = @max(self.config.phase_a_peak_words, peaks[0]);
+        inputs.phase_b_peak_words = @max(self.config.phase_b_peak_words, peaks[1]);
+        inputs.capacity_words = try self.laneCapacity(l.worker, device);
+        if (roster_main) |roster| {
+            inputs.main_resident_words = roster.required;
+            try self.mainSpill(l, inputs, device, roster, rosters);
+        }
+    }
+
+    /// STWO_RV64_M8_MAIN_SPILL (one GPU, admitted roster): reclaim capture
+    /// replay first when that lets every MAIN fit beside the spill arena,
+    /// otherwise shrink `inputs.main_resident_words` to the spill region and
+    /// size the pinned host buffer for the largest roster's spill layout.
+    fn mainSpill(self: *Owner, l: *Lane, inputs: *M.Inputs, device: usize, roster: MainWords, rosters: []const []const SlabClass) !void {
+        l.spill_host_words = 0;
+        const floor = mainSpillFloorWords() orelse return;
+        const replay = if (device == 0) self.config.reclaimable else null;
+        var choice = try M.spillMainWords(inputs.*, floor, if (replay) |r| r.remaining() else 0);
+        if (choice == .reclaim) {
+            if (try replay.?.reclaimAtLeast(self.config.capacity_words[0], choice.reclaim, "main_spill")) inputs.capacity_words = try self.laneCapacity(l.worker, device);
+            choice = try M.spillMainWords(inputs.*, floor, 0);
+        }
+        const region = switch (choice) {
+            .spill => |words| words,
+            .none, .reclaim => return,
+        };
+        var host: u64 = 0;
+        for (rosters) |r| host = @max(host, try rosterSpillWords(self.a, &self.classes, r, region));
+        std.log.info("M8 GPU-native device {d}: MAIN spill region {d} of {d} words, arena floor {d}, pinned host {d} words", .{ device, region, roster.required, floor, host });
+        inputs.main_resident_words = region;
+        l.spill_host_words = host;
     }
 
     fn planLane(self: *Owner, worker: *W.Worker, input: M.Inputs, device: usize) !M.Planned {
@@ -775,6 +903,17 @@ pub const Owner = struct {
                 try O.check(self.peer_ops.event_create_timed(&l.start_event[p]));
                 try O.check(self.peer_ops.event_create_timed(&l.end_event[p]));
             }
+            if (l.spill_host_words != 0) {
+                var spill_timer = std.time.Timer.start() catch unreachable;
+                const words: usize = @intCast(l.spill_host_words);
+                const reserved = takeSpillReserve(words);
+                if (reserved) |buffer| l.spill_host = buffer else {
+                    var host: ?*anyopaque = null;
+                    try O.check(wt.host_alloc(words * 4, &host));
+                    l.spill_host = @as([*]u32, @ptrCast(@alignCast(host.?)))[0..words];
+                }
+                if (admissionTrace()) std.debug.print("GPU_ADMISSION_TRACE phase=spill_host device={d} words={d} reserved={} alloc_ns={d}\n", .{ s.device, l.spill_host_words, reserved != null, spill_timer.read() });
+            }
             try w.reserveBatches(self.config.max_jobs_per_device, self.config.batch_pinned_words);
             self.peer.streams[s.device] = w.execStream();
             for (self.peer.events[s.device]) |*e| try O.check(wt.event_create(e));
@@ -826,6 +965,10 @@ pub const Owner = struct {
                 l.done_event = .{ null, null };
                 l.start_event = .{ null, null };
                 l.end_event = .{ null, null };
+            }
+            if (l.spill_host.len != 0) {
+                if (!returnSpillReserve(l.spill_host)) try O.check(wt.host_free(l.spill_host.ptr));
+                l.spill_host = &.{};
             }
             if (l.slab_allocated) {
                 l.slab_allocated = false;
