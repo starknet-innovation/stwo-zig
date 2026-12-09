@@ -43,6 +43,12 @@ pub fn main() !void {
             // Bound retained free pages independently of live request and device memory.
             const Recycler = @import("stwo_riscv_cpu_integration").rv64_large_block_recycler.LargeBlockRecycler;
             var host_pages = Recycler.init(std.heap.smp_allocator, 2 << 30);
+            if (std.posix.getenv("STWO_RV64_HOST_HUGE_PAGES")) |value| {
+                if (std.mem.eql(u8, value, "1")) {
+                    host_pages.prefer_huge_pages = true;
+                    _ = host_pages.setCap(12 << 30);
+                }
+            }
             defer host_pages.deinit();
             return @import("rv64/jobs/driver_ge.zig").serve(host_pages.allocator(), library, arguments[2], arguments[3], @import("rv64/class_setup_composition.zig"));
         }

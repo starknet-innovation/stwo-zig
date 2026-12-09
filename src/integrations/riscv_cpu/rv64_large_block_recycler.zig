@@ -12,6 +12,7 @@ pub const LargeBlockRecycler = struct {
     const FreeBlocks = std.AutoHashMapUnmanaged(usize, std.ArrayListUnmanaged([*]u8));
     child: std.mem.Allocator,
     cap_bytes: usize,
+    prefer_huge_pages: bool = false,
     mutex: std.Thread.Mutex = .{},
     free_blocks: FreeBlocks = .empty,
     live: std.AutoHashMapUnmanaged(usize, usize) = .empty,
@@ -128,6 +129,13 @@ pub const LargeBlockRecycler = struct {
         // Capacity-only bins must satisfy every admitted caller alignment.
         // Allocate and free with one child alignment, including on cache hits.
         const ptr = self.child.rawAlloc(capacity, block_alignment, return_address) orelse return null;
+        if (@import("builtin").os.tag == .linux and self.prefer_huge_pages and capacity >= 4 << 20) {
+            // Only advise complete huge pages contained in this owned allocation.
+            const huge = 2 << 20;
+            const start = std.mem.alignForward(usize, @intFromPtr(ptr), huge);
+            const end = std.mem.alignBackward(usize, @intFromPtr(ptr) + capacity, huge);
+            if (start < end) _ = std.os.linux.madvise(@ptrFromInt(start), end - start, std.os.linux.MADV.HUGEPAGE);
+        }
         self.mutex.lock();
         defer self.mutex.unlock();
         self.live.put(self.child, @intFromPtr(ptr), capacity) catch {
