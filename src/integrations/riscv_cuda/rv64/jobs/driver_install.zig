@@ -576,6 +576,16 @@ pub const Owner = struct {
                     l.spill_host_words = host;
                 }
             };
+            // The request DAG already limits segment placement to each lane's
+            // MAIN region. On unequal-capacity GPUs the largest-class bound
+            // needlessly reserves space a different lane can provide.
+            if (workers.len > 1 and config.main_resident_words == 0 and config.slab_rosters.len != 0) {
+                switch (try M.spillMainWords(inputs, 0, 0)) {
+                    .spill => |available| inputs.main_resident_words = available,
+                    .none => {},
+                    .reclaim => unreachable,
+                }
+            }
             l.plan = self.planLane(l.worker, inputs, d) catch |first| retry: {
                 const err = switch (first) {
                     error.GpuNativeMemoryPlanExceedsDevice, error.GpuNativeMemoryPlanNoArena, error.GpuNativeMemoryPlanPhaseA, error.GpuNativeMemoryPlanPhaseB => if (config.deferred_recursion and self.resources_warmed and !self.deferred_primed) degrade: {

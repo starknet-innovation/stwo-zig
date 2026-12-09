@@ -90,6 +90,7 @@ pub const Source = struct {
     fixed_setup_bytes: usize,
     inputs_options: RequestInputs.Options = .{},
     guest: ?GuestDevice = null,
+    peer_ingress: bool = false,
     guest_executor: ?Guest.CaptureWorker = null,
     guest_binding: ?*CaptureBinding.Binding = null,
     /// One capture work pool per in-flight request (TLS-bound on its capture
@@ -156,7 +157,10 @@ pub const Source = struct {
         if (m.resources == .object) if (m.resources.object.get("guest_execution")) |mode| {
             if (mode != .string) return error.InvalidEthereumGuestExecutionMode;
             if (std.mem.eql(u8, mode.string, "cuda")) {
-                if (devices.len != 1) return error.CudaGuestRequiresOneDevice;
+                if (devices.len != 1) {
+                    if (devices.len != 2 or try envUnsigned("STWO_RV64_GUEST_PEER_INGRESS", 0) != 1) return error.CudaGuestRequiresOneDevice;
+                    self.peer_ingress = true;
+                }
                 if (libraries.ops.exec.circle_twiddles == null) return error.MissingTraceCommitSymbol;
                 if (!CPU.rv64_gkr_fixed_authority.usesRootIdentity(CPU.rv64_om31_security_candidate.configFor(self.profile)))
                     return error.UnsupportedCudaFixedAuthority;
@@ -405,6 +409,7 @@ pub const Source = struct {
                 evidence.state_readback_bytes += 4 * @sizeOf(u32);
                 if (state.memory_events != 0) evidence.state_readback_bytes += Guest.Service.result_words * @sizeOf(u32) + @sizeOf(Guest.Bulk.Result);
                 var loan = try session.loanCompact();
+                if (self.peer_ingress) loan.decoded = null;
                 loan.ram = inputs.ram;
                 loan.bulk = inputs.bulk;
                 loan.services = inputs.services;
@@ -975,6 +980,7 @@ const Epoch = struct {
     recursion: RC.Classes,
     binding: *B.Binding,
     fixed_device: ?FixedDevice,
+    peer_fixed_device: ?FixedDevice,
     builder: NCB.Builder,
     capture: CaptureBinding.Binding,
     inputs: RequestInputs.Binding,
@@ -986,6 +992,7 @@ const Epoch = struct {
         source.guest_binding = null;
         self.inputs.deinit();
         self.builder.deinit();
+        if (self.peer_fixed_device) |*device| device.deinit(a);
         if (self.fixed_device) |*device| device.deinit(a);
         self.binding.deinit();
         self.recursion.deinit();
@@ -1045,7 +1052,7 @@ const Installer = struct {
                 break :keys try fixed.reusableKeys(self.a, self.config.reserve_words);
             };
             defer self.a.free(keys);
-            try self.workers[0].replaceClassEpoch(1 << 16, .{ .keys = keys, .words = self.config.reserve_words, .canonical_tables = self.config.prewarm_resources });
+            for (self.workers) |worker| try worker.replaceClassEpoch(1 << 16, .{ .keys = keys, .words = self.config.reserve_words, .canonical_tables = self.config.prewarm_resources });
         }
         self.active = try self.install(&.{block});
         return self.active.?.service;
@@ -1105,6 +1112,17 @@ const Installer = struct {
             .tables = if (self.source.fixed_tables) |*tables| tables else return error.GpuNativeFixedSeedUnavailable,
         } else null;
         errdefer if (epoch.fixed_device) |*device| device.deinit(a);
+        epoch.peer_fixed_device = null;
+        if (device_execution and self.workers.len == 2) {
+            epoch.peer_fixed_device = .{
+                .worker = self.workers[1],
+                .symbols = epoch.fixed_device.?.symbols,
+                .capacity = .{ .words = config.capacity_words[1] },
+                .tables = epoch.fixed_device.?.tables,
+            };
+            epoch.fixed_device.?.peer = &epoch.peer_fixed_device.?;
+        }
+        errdefer if (epoch.peer_fixed_device) |*device| device.deinit(a);
         epoch.builder = .{
             .a = a,
             .env = self.env,

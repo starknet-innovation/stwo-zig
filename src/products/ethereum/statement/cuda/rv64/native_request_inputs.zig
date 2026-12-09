@@ -463,7 +463,7 @@ pub const Binding = struct {
             const workers = self.binding.registry.workers;
             var counts: [Guest.Service.wire_count]u32 = @splat(0);
             for (values, admitted, ctx.truth_devices) |*value, truth, device| {
-                if (device >= workers.len or workers[device].device_ordinal != resident.device)
+                if (device >= workers.len or workers[0].device_ordinal != resident.device)
                     return error.TruthCompactDevice;
                 const family = @intFromEnum(truth.family());
                 if (truth.first() != try std.math.add(u32, counts[family], 1)) return error.InvalidDeviceTruthSpan;
