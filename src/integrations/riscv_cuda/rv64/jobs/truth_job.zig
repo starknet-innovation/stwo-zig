@@ -85,6 +85,7 @@ pub const Symbols = struct {
     secp: ?SecpFn,
     curve: ?SecpFn,
     copy_d2d: CopyD2d,
+    peer_copy: ?@FieldType(@import("ops.zig").Peer, "peer_copy_async") = null,
     memset: Memset,
     commit: C.Symbols,
     composition: NC.Symbols,
@@ -108,6 +109,7 @@ pub const Symbols = struct {
             .arith = base.lookup(ArithFn, "stwo_rv64_arith256_witness_on"),
             .secp = base.lookup(SecpFn, "stwo_rv64_secp_witness_on"),
             .curve = base.lookup(SecpFn, "stwo_rv64_curve_witness_on"),
+            .peer_copy = addon.lookup(@FieldType(@import("ops.zig").Peer, "peer_copy_async"), "stwo_rv64_jobs_peer_copy_async"),
             .copy_d2d = base.lookup(CopyD2d, "stwo_exec_context_memcpy_d2d_async") orelse return error.MissingTruthJobSymbol,
             .memset = base.lookup(Memset, "stwo_exec_context_memset_async") orelse return error.MissingTruthJobSymbol,
             .commit = try C.Symbols.load(base),
@@ -248,9 +250,17 @@ pub fn validateCompact(host: []const u32, device: ?TruthSpan, words: usize) !voi
     } else if (host.len != words) return error.TruthCompactShape;
 }
 
+pub fn copyCompact(sym: *const Symbols, e: *api.Enqueue, dst: api.DeviceBuffer, src: TruthSpan) !void {
+    if (src.device == e.device()) {
+        try check(sym.copy_d2d(e.ctx(), dst.ptr, src.buffer.ptr, src.buffer.bytes()));
+    } else {
+        const copy = sym.peer_copy orelse return error.TruthCompactDevice;
+        try check(copy(dst.ptr, e.device(), src.buffer.ptr, src.device, src.buffer.bytes(), e.stream()));
+    }
+}
+
 pub fn stageCompact(stager: *api.Stager, host: []const u32, device: ?TruthSpan) !api.DeviceBuffer {
     if (device) |d| {
-        if (d.device != stager.device()) return error.TruthCompactDevice;
         return try stager.alloc(d.buffer.words);
     }
     const buffer = try stager.alloc(host.len);
@@ -331,7 +341,7 @@ pub const Stage1 = struct {
         try e.slab.bind(&self.layout);
         try self.span.mark(self.timing, false, e.stream());
         const compact = self.staged_compact orelse return error.TruthJobNotStaged;
-        if (self.compact_device) |d| try check(self.sym.copy_d2d(e.ctx(), compact.ptr, d.buffer.ptr, d.buffer.bytes()));
+        if (self.compact_device) |d| try copyCompact(self.sym, e, compact, d);
         const status = try e.slab.field(.status, 0);
         try check(self.sym.memset(e.ctx(), status.ptr, 0, 4));
         const main = try e.alloc(self.class.mainEvalWords());

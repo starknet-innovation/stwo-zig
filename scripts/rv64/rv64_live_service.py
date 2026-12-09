@@ -91,7 +91,7 @@ def pin_workload(inputs, blocks, census, *, guest_execution="cpu"):
     return pinned
 
 
-def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_census=None):
+def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_census=None, devices=1):
     receipt = json.loads((run / 'receipt.json').read_text())
     manifest = json.loads((run / 'manifest.json').read_text())
     live, ready = receipt['live_service'], receipt['service_ready_record']
@@ -117,9 +117,9 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
     if (ready['pid'] != live['producer_pid'] or ready['pid'] <= 0 or
             live['preinstalled_blocks'] != preinstalled or live['distinct_blocks'] != len(blocks) or
             live['qualified_latency'] is not qualified or receipt['repeat'] != 1 or receipt['blocks'] != blocks or
-            receipt['environment'].get('CUDA_VISIBLE_DEVICES') != '0' or
+            devices not in (1, 2) or receipt['environment'].get('CUDA_VISIBLE_DEVICES') != ','.join(map(str, range(devices))) or
             receipt['producer_process']['exit_code'] != 0 or [r['block'] for r in requests] != blocks):
-        raise ValueError('incomplete single-device live service evidence')
+        raise ValueError('incomplete live service evidence')
     for key in ('driver', 'library', 'receiver'):
         if receipt['assets'][key] != assets[key]:
             raise ValueError(f'live service loaded a different {key}')
@@ -151,7 +151,7 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
                     type(expected_launches) is not int or expected_launches <= 0):
                 raise ValueError('fresh CPU receiver did not report verified retirements consistent with the census')
         device = native_request_metrics(request, index, proving, expected_steps, expected_launches,
-                                        on_demand=setup_mode == 'device_geometry' and preinstalled == 0) if require_native else {}
+                                        devices=devices, on_demand=setup_mode == 'device_geometry' and preinstalled == 0) if require_native else {}
         if guest_census is not None:
             device['census_instructions'] = census['instructions']
         if index == 0:
@@ -191,7 +191,7 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
         backend = 'GPU-native proof jobs with host guest capture' if require_native else 'resident live GPU'
     ticket_total = sum(row['ticket_to_root_s'] for row in rows)
     proving_total = sum(row['proving_s'] for row in rows)
-    return dict(backend=backend, devices=1, setup_mode=setup_mode, preinstalled_blocks=live['preinstalled_blocks'], producer_pid=ready['pid'], qualified_latency=qualified,
+    return dict(backend=backend, devices=devices, setup_mode=setup_mode, preinstalled_blocks=live['preinstalled_blocks'], producer_pid=ready['pid'], qualified_latency=qualified,
                 service_start_s=receipt['service_start_s'], service_stop_s=receipt['service_stop_s'],
                 first_ticket_to_last_root_s=(last - first) / 1e9,
                 ticket_to_root_s_sum=ticket_total, ticket_to_root_mean_s=ticket_total / len(rows),
@@ -202,20 +202,22 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
 
 
 
-def native_request_metrics(request, index, proving, expected_steps=None, expected_launches=None, *, on_demand=False):
+def native_request_metrics(request, index, proving, expected_steps=None, expected_launches=None, *, on_demand=False, devices=1):
     native = json.loads((Path(request['proof']).parents[1] / 'm8-jobs.json').read_text())
     receipt = native['receipt']
     spans = receipt['device_gpu_us']
     if (native.get('schema') != 'rv64-m8-gpu-native-request/v1' or native['block'] != request['block'] or
             native['sequence'] != index or native['request_wall_ns'] != proving or
-            native['proofs'] <= 0 or receipt['host_waits'] != 1 or receipt['d2h'] != 1 or
-            not spans or spans[0] <= 0 or any(spans[1:])):
-        raise ValueError('missing single-GPU native proof and terminal readback evidence')
+            native['proofs'] <= 0 or receipt['host_waits'] != 1 or receipt['d2h'] != devices or
+            len(spans) < devices or any(span <= 0 for span in spans[:devices]) or any(spans[devices:])):
+        raise ValueError('missing native proof and terminal readback evidence')
     admission = native.get('admission_ns', 0)
     if type(admission) is not int or not 0 <= admission < proving or (on_demand and admission == 0):
         raise ValueError('missing or inconsistent measured block admission')
-    out = dict(device_gpu_s=spans[0] / 1e6, device_to_host_bytes=receipt['d2h_bytes'],
+    out = dict(device_gpu_s=max(spans[:devices]) / 1e6, device_to_host_bytes=receipt['d2h_bytes'],
                capture_wait_s=receipt['capture_wait_ns'] / 1e9, admission_s=admission / 1e9)
+    if devices > 1:
+        out['per_device_gpu_s'] = [span / 1e6 for span in spans[:devices]]
     guest = native.get('guest')
     if expected_steps is not None:
         if (not isinstance(guest, dict) or guest.get('mode') not in ('cuda_staged', 'cuda_resident') or

@@ -443,11 +443,14 @@ class LiveBasketTests(unittest.TestCase):
                            request_wall_ns=9_000, proofs=6, receipt=dict(device_gpu_us=[8, 0], host_waits=1, d2h=1, d2h_bytes=10, capture_wait_ns=2))
             path.write_text(json.dumps(receipt))
             self.assertEqual(native_request_metrics(request, 2, 9_000)['device_gpu_s'], 8e-6)
+            dual = receipt | {'receipt': receipt['receipt'] | {'device_gpu_us': [8, 7], 'd2h': 2}}
+            path.write_text(json.dumps(dual))
+            self.assertEqual(native_request_metrics(request, 2, 9_000, devices=2)['per_device_gpu_s'], [8e-6, 7e-6])
             for patch in [dict(schema='mixed'), dict(sequence=1), dict(proofs=0),
                           dict(receipt=receipt['receipt'] | {'device_gpu_us': [8, 2]}),
                           dict(receipt=receipt['receipt'] | {'host_waits': 2}),
                           dict(receipt=receipt['receipt'] | {'d2h': 2})]:
-                with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, 'single-GPU'):
+                with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, 'terminal readback'):
                     path.write_text(json.dumps(receipt | patch))
                     native_request_metrics(request, 2, 9_000)
             path.unlink()
@@ -537,6 +540,9 @@ class LiveBasketTests(unittest.TestCase):
         self.assertNotIn('CUDA_VISIBLE_DEVICES=0,1', cmd)
         cuda, _ = bench.stack.command(dict(manifest, guest_execution='cuda'), 'baseline', 0, 'test', False, live_blocks=[12, 11])
         self.assertEqual(cuda[cuda.index('--guest-execution') + 1], 'cuda')
+        dual, _ = bench.stack.command(dict(manifest, guest_execution='cuda', gpus=2), 'baseline', 0, 'test', False, live_blocks=[11])
+        self.assertIn('CUDA_VISIBLE_DEVICES=0,1', dual)
+        self.assertEqual(dual[dual.index('--gpus') + 1], '2')
         for bad, blocks in [(2, [11]), (1, [11, 11]), (1, [])]:
             with self.subTest(bad=bad, blocks=blocks), self.assertRaises(ValueError):
                 bench.stack.command(dict(manifest, gpus=bad), 'baseline', 0, 'test', False, live_blocks=blocks)

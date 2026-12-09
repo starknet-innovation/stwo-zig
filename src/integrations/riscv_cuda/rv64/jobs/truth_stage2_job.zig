@@ -298,7 +298,7 @@ pub const Stage2 = struct {
         trace("s2.begin", self.ordinal);
         const staged = self.staged orelse return error.TruthJobNotStaged;
         const compact = self.staged_compact.?;
-        if (self.compact_device) |d| try check(sym.copy_d2d(ctx, compact.ptr, d.buffer.ptr, d.buffer.bytes()));
+        if (self.compact_device) |d| try Schema.copyCompact(sym, e, compact, d);
         const roots = try e.slab.field(.root, 0);
         const status = try e.slab.field(.status, 0);
         const own = try e.slab.field(.status, 1);

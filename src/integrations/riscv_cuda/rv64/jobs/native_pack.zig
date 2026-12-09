@@ -400,6 +400,7 @@ pub const Symbols = struct {
     sponge_outputs: OutputsFn,
     memset: MemsetFn,
     d2d: D2dFn,
+    peer_copy: ?@FieldType(@import("ops.zig").Peer, "peer_copy_async") = null,
     h2d: H2dFn,
     pub fn load(base: *std.DynLib, addon: *std.DynLib) !Symbols {
         return .{
@@ -418,6 +419,7 @@ pub const Symbols = struct {
             .sponge_outputs = try lookup(OutputsFn, base, "stwo_rv64_sponge_outputs_on"),
             .memset = try lookup(MemsetFn, base, "stwo_exec_context_memset_async"),
             .d2d = try lookup(D2dFn, base, "stwo_exec_context_memcpy_d2d_async"),
+            .peer_copy = addon.lookup(@FieldType(@import("ops.zig").Peer, "peer_copy_async"), "stwo_rv64_jobs_peer_copy_async"),
             .h2d = try lookup(H2dFn, addon, "stwo_rv64_jobs_copy_async"),
         };
     }
@@ -545,9 +547,14 @@ pub const Bound = struct {
         defer if (temporary) |span| e.free(span);
         try self.bindWorkspace(p, retained, temporary);
         if (p.loan) |loan| {
-            if (loan.device != e.device()) return error.GnPackCompactLoanDevice;
             const d = self.devices[p.loan_id] orelse return error.GnPackNotStaged;
-            try copyLoanInputs(loan, d, sym.d2d, ectx);
+            if (loan.device == e.device()) {
+                try copyLoanInputs(loan, d, sym.d2d, ectx);
+            } else {
+                if (loan.decoded != null) return error.GnPackCompactLoanDevice;
+                var peer = PeerTransfer{ .copy = sym.peer_copy orelse return error.GnPackCompactLoanDevice, .src = loan.device, .dst = e.device(), .stream = e.stream() };
+                try copyLoanInputs(loan, d, PeerTransfer.enqueue, &peer);
+            }
             try e.hostFn(.{ .call = releaseCompact, .user = loan.release, .purpose = .capture_release });
         }
         for (self.fill, 0..) |f, id| if (f) |host| {
@@ -576,6 +583,18 @@ pub const Bound = struct {
             },
         };
     }
+
+    const PeerTransfer = struct {
+        copy: @FieldType(@import("ops.zig").Peer, "peer_copy_async"),
+        src: u32,
+        dst: u32,
+        stream: *anyopaque,
+
+        fn enqueue(raw: *anyopaque, dst: *anyopaque, src: *const anyopaque, bytes: usize) callconv(.c) c_int {
+            const self: *const PeerTransfer = @ptrCast(@alignCast(raw));
+            return self.copy(dst, self.dst, src, self.src, bytes, self.stream);
+        }
+    };
 
     fn copyLoanInputs(loan: @import("../guest_ingress.zig").CompactLoan, compact: api.DeviceBuffer, copy: D2dFn, ctx: *anyopaque) !void {
         var at: usize = 0;
@@ -687,4 +706,24 @@ test {
 
 pub fn words32(comptime E: type, values: []const E) []const u32 {
     return @alignCast(std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(values)));
+}
+
+test "peer compact transfer preserves source and consumer ordinals on the consumer stream" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn copy(dst: *anyopaque, dst_device: u32, src: *const anyopaque, src_device: u32, bytes: usize, stream: *anyopaque) callconv(.c) c_int {
+            if (dst_device != 1 or src_device != 0 or bytes != 4) return 1;
+            const self: *@This() = @ptrCast(@alignCast(stream));
+            self.calls += 1;
+            @as(*u32, @ptrCast(@alignCast(dst))).* = @as(*const u32, @ptrCast(@alignCast(src))).*;
+            return 0;
+        }
+    };
+    var probe = Probe{};
+    var transfer = Bound.PeerTransfer{ .copy = Probe.copy, .dst = 1, .src = 0, .stream = &probe };
+    const src: u32 = 103;
+    var dst: u32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), Bound.PeerTransfer.enqueue(&transfer, &dst, &src, 4));
+    try std.testing.expectEqual(src, dst);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }

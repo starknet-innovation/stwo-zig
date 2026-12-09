@@ -233,6 +233,7 @@ const Epoch = struct {
     recursion: RC.Classes,
     binding: *B.Binding,
     fixed_device: ?FixedDevice,
+    peer_fixed_device: ?FixedDevice,
     builder: NCB.Builder,
     capture: CaptureBinding.Binding,
     inputs: RequestInputs.Binding,
@@ -244,6 +245,7 @@ const Epoch = struct {
         source.guest_binding = null;
         self.inputs.deinit();
         self.builder.deinit();
+        if (self.peer_fixed_device) |*device| device.deinit(a);
         if (self.fixed_device) |*device| device.deinit(a);
         self.binding.deinit();
         self.recursion.deinit();
@@ -291,7 +293,7 @@ const Installer = struct {
                 break :keys try fixed.reusableKeys(self.a, self.config.reserve_words);
             };
             defer self.a.free(keys);
-            try self.workers[0].replaceClassEpoch(1 << 16, .{ .keys = keys, .words = self.config.reserve_words, .canonical_tables = self.config.prewarm_resources });
+            for (self.workers) |worker| try worker.replaceClassEpoch(1 << 16, .{ .keys = keys, .words = self.config.reserve_words, .canonical_tables = self.config.prewarm_resources });
         }
         self.active = try self.install(&.{block});
         return self.active.?.service;
@@ -357,6 +359,17 @@ const Installer = struct {
             .tables = if (self.source.fixed_tables) |*tables| tables else return error.GpuNativeFixedSeedUnavailable,
         } else null;
         errdefer if (epoch.fixed_device) |*device| device.deinit(a);
+        epoch.peer_fixed_device = null;
+        if (device_execution and self.workers.len == 2) {
+            epoch.peer_fixed_device = .{
+                .worker = self.workers[1],
+                .symbols = epoch.fixed_device.?.symbols,
+                .capacity = .{ .words = config.capacity_words[1] },
+                .tables = epoch.fixed_device.?.tables,
+            };
+            epoch.fixed_device.?.peer = &epoch.peer_fixed_device.?;
+        }
+        errdefer if (epoch.peer_fixed_device) |*device| device.deinit(a);
         epoch.builder = .{
             .a = a,
             .env = self.env,

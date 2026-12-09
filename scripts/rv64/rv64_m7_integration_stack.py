@@ -157,8 +157,10 @@ def command(manifest, arm, round_index, run_root, profile, label="one-stack", *,
     preset = manifest['preset']
     tag = f'{label}-{round_index:02d}-{arm}'
     live = live_blocks is not None
-    if live and (manifest.get('gpus') != 1 or not live_blocks or len(set(live_blocks)) != len(live_blocks)):
-        raise ValueError('live basket requires one GPU and distinct blocks')
+    if live and (manifest.get('gpus') not in (1, 2) or not live_blocks or len(set(live_blocks)) != len(live_blocks)):
+        raise ValueError('live basket requires one or two GPUs and distinct blocks')
+    if live and manifest['gpus'] == 2 and manifest.get('guest_execution') != 'cuda':
+        raise ValueError('two-device live proving requires CUDA guest execution')
     blocks = live_blocks if live else [manifest['block']]
     argv = [sys.executable, str(root / 'scripts/rv64/rv64_m4_resident.py'), 'daemon', *map(str, blocks),
             '--stream', run_root, '--build-stream', run_root, '--repeat', '1' if live else '2', '--store', 'none',
@@ -198,7 +200,7 @@ def command(manifest, arm, round_index, run_root, profile, label="one-stack", *,
         argv.append('--live')
         if manifest.get('guest_execution') == 'cuda':
             argv.extend(['--guest-execution', 'cuda'])
-        environment['CUDA_VISIBLE_DEVICES'] = '0'
+        environment['CUDA_VISIBLE_DEVICES'] = ','.join(map(str, range(manifest['gpus'])))
     for key, value in sorted(environment.items()):
         argv += ['--env', f'{key}={value}']
     return argv, tag
