@@ -103,7 +103,9 @@ pub fn spillMainWords(in: Inputs, arena_floor_words: u64) !?u64 {
     var probe = in;
     probe.main_resident_words = 0;
     const fixed = try fixedWords(probe);
-    const arena = try Regions.alignedWords(@max(arena_floor_words, in.phase_a_peak_words, granule));
+    // The worker admits the device footprint and its channel state together.
+    const peak_job = try Regions.addWords(in.phase_a_peak_words, @import("resources.zig").channel_words);
+    const arena = try Regions.alignedWords(@max(arena_floor_words, peak_job, granule));
     const need = try Regions.addWords(fixed.total, arena);
     if (need >= in.capacity_words) return error.GpuNativeMemoryPlanPhaseA;
     const room = std.mem.alignBackward(u64, in.capacity_words - need, granule);
@@ -334,6 +336,21 @@ pub fn spillLayout(a: std.mem.Allocator, region_words: u64, mains: []const u64) 
         if (key != 0) std.debug.assert(out.host[s] != null);
     }
     return out;
+}
+
+test "MAIN spill leaves room to admit the largest phase-A job" {
+    var input = Inputs{
+        .device = 0,
+        .capacity_words = 100 * granule,
+        .main_resident_words = 60 * granule,
+        .phase_a_peak_words = 40 * granule,
+        .slab_words = granule,
+        .reserve_words = 0,
+        .graph_exec_words = 0,
+    };
+    input.main_resident_words = (try spillMainWords(input, 0)).?;
+    const layout = try plan(input);
+    try testing.expect(layout.phase_a_words >= input.phase_a_peak_words + @import("resources.zig").channel_words);
 }
 
 test "spill layout: fits sequentially without spills" {
