@@ -4847,6 +4847,20 @@
       },
       "expires": "2026-12-09"
     },
+    "STWO_RV64_RECURSION_CACHE_LIMIT": {
+      "owner": "src/products/ethereum/statement/cuda/rv64/native_recursion_install.zig",
+      "default": "disabled (retain the recursion cache across epochs)",
+      "status": "runtime",
+      "date": "2026-12-09",
+      "references": [
+        "src/products/ethereum/statement/cuda/rv64/native_recursion_install.zig"
+      ],
+      "default_evidence": {
+        "path": "src/products/ethereum/statement/cuda/rv64/native_recursion_install.zig",
+        "text": "            if (epochReleaseLimit(count, std.posix.getenv(\"STWO_RV64_RECURSION_CACHE_LIMIT\"), Store.dir() != null)) |limit| {"
+      },
+      "expires": "2027-01-09"
+    },
     "STWO_RV64_RECURSION_HOST_BYTES": {
       "owner": "src/products/ethereum/statement/cuda/rv64_combined_ethereum_main.zig",
       "default": "48 GiB",

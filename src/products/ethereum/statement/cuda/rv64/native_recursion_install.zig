@@ -257,7 +257,16 @@ pub const Owner = struct {
     /// Epoch end. A proofless setup Owner persists (see `persistent`);
     /// `releasePersistent` frees it at service teardown.
     pub fn deinit(self: *Owner) void {
-        if (self.cache != null) return self.retireEpoch();
+        if (self.cache) |cache| {
+            const count = cache.count();
+            if (epochReleaseLimit(count, std.posix.getenv("STWO_RV64_RECURSION_CACHE_LIMIT"), Store.dir() != null)) |limit| {
+                std.debug.assert(persistent == self);
+                releasePersistent();
+                std.debug.print("GPU_RECURSION_CACHE_RELEASE entries={d} limit={d}\n", .{ count, limit });
+                return;
+            }
+            return self.retireEpoch();
+        }
         const a = self.a;
         self.deinitContents();
         a.destroy(self);
@@ -1068,4 +1077,21 @@ test "leaf install current ticket capacity keeps boundaries and rejects impossib
     try std.testing.expect(declarations[2].bridges.ls_dword == null);
     declarations[2].geometry.cpu_log = 63;
     try std.testing.expectError(error.InvalidExecutionGeometry, P.shareCurrentCpuClasses(std.testing.allocator, declarations[2..3], censuses[2..3], layout));
+}
+
+fn epochReleaseLimit(count: usize, value: ?[]const u8, class_store: bool) ?usize {
+    if (class_store) return null;
+    const limit = std.fmt.parseUnsigned(usize, value orelse return null, 10) catch return null;
+    return if (limit != 0 and count >= limit) limit else null;
+}
+
+test "epoch release limit respects threshold and class store" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(?usize, null), epochReleaseLimit(100, null, false));
+    try expect(@as(?usize, null), epochReleaseLimit(100, "invalid", false));
+    try expect(@as(?usize, null), epochReleaseLimit(100, "0", false));
+    try expect(@as(?usize, null), epochReleaseLimit(89, "90", false));
+    try expect(@as(?usize, 90), epochReleaseLimit(90, "90", false));
+    try expect(@as(?usize, 1), epochReleaseLimit(2, "1", false));
+    try expect(@as(?usize, null), epochReleaseLimit(100, "90", true));
 }

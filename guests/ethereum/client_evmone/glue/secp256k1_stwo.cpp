@@ -288,9 +288,7 @@ inline Proj acc_get() {
     return p;
 }
 inline void acc_double() {
-    // RCB addition is complete for equal points. Both inputs must exist in RAM.
-    __builtin_memcpy_inline(g_acc.w + 12, g_acc.w, 96);
-    stwo::ecall(stwo::kSecpAddWords, g_acc.w);
+    stwo::ecall(stwo::kSecpDoubleWords, g_acc.w);
 }
 inline void acc_add(const Proj& q) {
     std::memcpy(&g_acc.w[12], q.x.v, 32);
