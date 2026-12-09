@@ -247,6 +247,28 @@ pub fn mainSpillFloorWords() ?u64 {
     return gib << 28; // words
 }
 
+/// STWO_RV64_OVERLAP2_PERSISTENT_PER_NODE_WORDS=<words> (admission overlap):
+/// the deferred recursion persistent reserve grows to at least <words> per
+/// recursion node (leaf/fold/root) of the largest admitted roster. Measured
+/// growth: 80M words for 7 nodes, 197-266M for 37-46 (wide g6), 493-520M for
+/// the 80-node narrow blocks, i.e. < 7M words per node. Unset/0: the flat
+/// STWO_RV64_OVERLAP2_PERSISTENT_WORDS reserve only.
+pub fn deferredReserveWords(flat: u64, rosters: []const []const SlabClass) u64 {
+    const v = std.posix.getenv("STWO_RV64_OVERLAP2_PERSISTENT_PER_NODE_WORDS") orelse return flat;
+    const per = std.fmt.parseInt(u64, v, 10) catch return flat;
+    var nodes: u64 = 0;
+    for (rosters) |roster| {
+        var n: u64 = 0;
+        for (roster) |r| switch (r.id.kind) {
+            .leaf, .fold, .root => n += 1,
+            else => {},
+        };
+        nodes = @max(nodes, n);
+    }
+    const scaled = std.math.mul(u64, nodes, per) catch return flat;
+    return std.mem.alignForward(u64, @max(flat, scaled), 1 << 20);
+}
+
 /// Service-lifetime pinned spill buffer (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
 /// reserved at service start like the PREGPU batch pinned pool). An install
 /// whose spill fits adopts it and returns it at release; otherwise the lane
@@ -514,6 +536,12 @@ pub const Owner = struct {
         // Placement puts at most ceil(S / devices) segments' MAIN on one GPU
         // when every GPU's region holds that many (LPT, capacity-bounded).
         const per_gpu_segments = std.math.divCeil(u64, config.max_segments, workers.len) catch unreachable;
+        if (config.deferred_recursion) {
+            const reserve = deferredReserveWords(config.deferred_persistent_words, config.slab_rosters);
+            if (reserve != config.deferred_persistent_words) std.debug.print("GPU_OVERLAP2_RESERVE flat_words={d} scaled_words={d}\n", .{ config.deferred_persistent_words, reserve });
+            self.config.deferred_persistent_words = reserve;
+        }
+        const deferred_words = self.config.deferred_persistent_words;
         const roster_main: ?MainWords = if (workers.len == 1 and config.slab_rosters.len != 0 and config.main_resident_words == 0) try nativeMainWords(&self.classes, config.slab_rosters) else null;
         // Lanes whose Setup started (a failed Setup is released too: Release
         // frees exactly what was allocated).
@@ -521,7 +549,7 @@ pub const Owner = struct {
         errdefer for (self.lanes[0..attempted]) |*l| self.releaseLane(l);
         for (self.lanes, 0..) |*l, d| {
             const main_words = if (config.main_resident_words != 0) config.main_resident_words else if (roster_main) |roster| roster.required else (std.math.mul(u64, largest_main, per_gpu_segments) catch return error.ResourceSizeOverflow);
-            const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) config.deferred_persistent_words else 0);
+            const class_words = try Memory.addWords(try self.classCacheWords(@intCast(d)), if (config.deferred_recursion) deferred_words else 0);
             const capacity = try self.laneCapacity(l.worker, d);
             var inputs = M.Inputs{ .device = @intCast(d), .capacity_words = capacity, .class_cache_words = class_words, .graph_exec_words = config.graph_exec_words, .main_resident_words = main_words, .phase_a_peak_words = @max(config.phase_a_peak_words, peaks[0]), .phase_b_peak_words = @max(config.phase_b_peak_words, peaks[1]), .slab_words = self.config.slab_words, .reserve_words = config.reserve_words, .arena_cap_words = config.arena_cap_words };
             l.spill_host_words = 0;
@@ -540,7 +568,7 @@ pub const Owner = struct {
                         // The reserve for still-building recursion classes
                         // does not fit beside this block: wait for them and
                         // account them exactly, as the serial install does.
-                        std.log.warn("M8 GPU-native memory plan device {d}: {s} with deferred reserve {d}; joining recursion classes", .{ d, @errorName(first), config.deferred_persistent_words });
+                        std.log.warn("M8 GPU-native memory plan device {d}: {s} with deferred reserve {d}; joining recursion classes", .{ d, @errorName(first), deferred_words });
                         try self.primeDeferred(l.worker, d);
                         peaks = self.classPeaks();
                         inputs.class_cache_words = try self.classCacheWords(@intCast(d));
