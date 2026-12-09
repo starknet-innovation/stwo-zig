@@ -105,6 +105,25 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
         var reserve = Reserve{ .jobs = defaults.max_jobs_per_device, .words = pinned };
         for (workers[0..made]) |w| try w.call(.{ .ctx = &reserve, .run = Reserve.run });
     }
+    // STWO_RV64_M8_MAIN_SPILL: reserve the pinned MAIN spill buffer at
+    // service start, before readiness (STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB,
+    // default 20; 0 = allocate per install).
+    if (S.mainSpillFloorWords() != null and made == 1) {
+        const words: usize = @intCast((try envUnsigned("STWO_RV64_M8_MAIN_SPILL_RESERVE_GIB", 20)) << 28);
+        const Spill = struct {
+            ops: *const @TypeOf(libs.ops),
+            words: usize,
+            fn run(raw: *anyopaque, _: *W.Worker) anyerror!void {
+                const r: *@This() = @ptrCast(@alignCast(raw));
+                try S.reserveSpillHost(r.ops, r.words);
+            }
+        };
+        var spill = Spill{ .ops = &libs.ops, .words = words };
+        var spill_timer = try std.time.Timer.start();
+        if (words != 0) try workers[0].call(.{ .ctx = &spill, .run = Spill.run });
+        if (Preparation.trace()) std.debug.print("GPU_ADMISSION_TRACE phase=spill_reserve words={d} ns={d}\n", .{ words, spill_timer.read() });
+    }
+    defer S.releaseSpillHost(&libs.ops);
     const setup_worker: ?*W.Worker = if (two_phase) try W.Worker.create(a, &libs.ops, .{ .device = config.devices[0], .arena_words = @intCast(setup_words), .pinned_slot_words = (8 << 30) / 4, .pinned_lazy = true, .plan_from_env = false, .reuse_frees = reuse == 1 }) else null;
     defer if (setup_worker) |w| w.destroy();
     // The persistent recursion owner (cached classes on the workers above)

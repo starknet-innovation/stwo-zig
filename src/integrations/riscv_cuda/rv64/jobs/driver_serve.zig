@@ -31,6 +31,10 @@
 const std = @import("std");
 /// Service teardown: free the request lanes kept across epochs.
 pub const releaseKeptLanes = @import("driver_install.zig").releaseKeptLanes;
+/// MAIN spill: pinned host buffer reserved at service start.
+pub const reserveSpillHost = @import("driver_install.zig").reserveSpillHost;
+pub const releaseSpillHost = @import("driver_install.zig").releaseSpillHost;
+pub const mainSpillFloorWords = @import("driver_install.zig").mainSpillFloorWords;
 const G = @import("gpu_native.zig");
 const W = @import("worker.zig");
 const O = @import("ops.zig");

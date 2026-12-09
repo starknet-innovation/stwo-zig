@@ -42,6 +42,8 @@ pub const Node = struct {
     cost: u64 = 1,
     rank: u8 = 0,
     phase_b: bool = false,
+    /// Stage2 only: lower keys enqueue first (MAIN spill restore order).
+    stage2_key: u32 = 0,
 };
 
 pub const Segment = struct {
@@ -49,6 +51,8 @@ pub const Segment = struct {
     main_words: u64 = 0,
     stage1_cost: u64 = 1,
     stage2_cost: u64 = 1,
+    /// MAIN spill (driver_memory.spillLayout): Stage2s with lower keys run first.
+    stage2_key: u32 = 0,
 };
 
 pub const Truth = struct {
@@ -224,7 +228,7 @@ pub fn build(a: std.mem.Allocator, shape: Shape) !Dag {
     for (0..S) |s| {
         stage2[s] = at;
         edges[e] = seal;
-        nodes[at] = .{ .kind = .stage2, .ordinal = @intCast(s), .proof = .{ .kind = .native_segment, .ordinal = @intCast(s) }, .deps = edges[e..][0..1], .cost = shape.segments[s].stage2_cost, .rank = 3 };
+        nodes[at] = .{ .kind = .stage2, .ordinal = @intCast(s), .proof = .{ .kind = .native_segment, .ordinal = @intCast(s) }, .deps = edges[e..][0..1], .cost = shape.segments[s].stage2_cost, .rank = 3, .stage2_key = shape.segments[s].stage2_key };
         e += 1;
         at += 1;
     }
@@ -435,6 +439,7 @@ fn before(x: Node, y: Node, xi: u32, yi: u32, tail: []const u64) bool {
     const kx = kindRank(x.kind);
     const ky = kindRank(y.kind);
     if (kx != ky) return kx < ky;
+    if (x.kind == .stage2 and y.kind == .stage2 and x.stage2_key != y.stage2_key) return x.stage2_key < y.stage2_key;
     return xi < yi;
 }
 
@@ -683,6 +688,35 @@ test "dag: main_resident capacity steers segment placement and fails closed when
     try testing.expectEqual(@as(u64, 12), dag.main_words[0]);
     try testing.expectEqual(@as(u64, 6), dag.main_words[1]);
     try testing.expectError(error.GpuNativeMainResidentExhausted, build(testing.allocator, .{ .devices = 2, .segments = &segs, .main_capacity = &.{ 6, 6 } }));
+}
+
+test "dag: MAIN spill keys order Stage2s (lower key first), Stage1s stay in segment order" {
+    const segs = [_]Segment{ .{ .stage2_key = 2 }, .{ .stage2_key = 1 }, .{}, .{} };
+    const rec = [_]RecursionNode{ .{ .segments = &.{ 0, 1 } }, .{ .segments = &.{ 2, 3 } }, .{ .children = &.{ 0, 1 } } };
+    var dag = try build(testing.allocator, .{ .devices = 1, .segments = &segs, .recursion = &rec, .root = 2 });
+    defer dag.deinit();
+    var s1: [4]u32 = undefined;
+    var s2: [4]u32 = undefined;
+    var n1: usize = 0;
+    var n2: usize = 0;
+    var last_stage2: usize = 0;
+    var first_node: usize = dag.order.len;
+    for (dag.device_order[0], 0..) |i, k| switch (dag.nodes[i].kind) {
+        .stage1 => {
+            s1[n1] = dag.nodes[i].ordinal;
+            n1 += 1;
+        },
+        .stage2 => {
+            s2[n2] = dag.nodes[i].ordinal;
+            n2 += 1;
+            last_stage2 = k;
+        },
+        .node => first_node = @min(first_node, k),
+        else => {},
+    };
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, &s1);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 1, 0 }, &s2);
+    try testing.expect(last_stage2 < first_node);
 }
 
 test "dag: recursion nodes follow their children; independent truths fill the seal barrier" {
