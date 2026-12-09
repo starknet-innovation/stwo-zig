@@ -112,7 +112,43 @@ pub const Inventory = struct {
         const first_ids = try a.alloc([@import("../types.zig").FAMILIES]u32, setups.len);
         errdefer a.free(first_ids);
         var next: [@import("../types.zig").FAMILIES]u64 = @splat(1);
-        for (setups, requests, 0..) |setup, request, i| {
+        if (boundParallel() and setups.len > 1) {
+            // STWO_RV64_ADMISSION_BOUND_PARALLEL: first ids are a prefix sum
+            // (serial); every segment's expected worker is independent.
+            for (requests, 0..) |request, i| {
+                for (next, &first_ids[i]) |id, *out| out.* = std.math.cast(u32, id) orelse return error.GlobalGkrManifestOrdinal;
+                for (&next, request.calls) |*id, calls| id.* = try std.math.add(u64, id.*, calls);
+            }
+            const errs = try a.alloc(?anyerror, setups.len);
+            defer a.free(errs);
+            @memset(errs, null);
+            const Par = struct {
+                fn run(env: Scope.Envelope, al: std.mem.Allocator, ss: []const *const R.CpuSetup, rq: []const P.Request, fi: [][@import("../types.zig").FAMILIES]u32, cfg: Config, fx: ?FixedSets.Headers, out: []Manifest.ExpectedWorker, er: []?anyerror, begin: usize, stride: usize) void {
+                    var i = begin;
+                    while (i < ss.len) : (i += stride) {
+                        const header = if (fx) |authority| authority.at(i) else null;
+                        out[i] = localCpuExpectedWithHeader(env, al, ss[i], rq[i], @intCast(i), fi[i], cfg, header) catch |err| {
+                            er[i] = err;
+                            continue;
+                        };
+                    }
+                }
+            };
+            const n_threads: usize = @min(setups.len, 12);
+            var threads: [12]?std.Thread = @splat(null);
+            for (0..n_threads) |k| threads[k] = std.Thread.spawn(.{ .stack_size = 16 << 20 }, Par.run, .{ envelope, a, setups, requests, first_ids, config, fixed, workers, errs, k, n_threads }) catch null;
+            for (0..n_threads) |k| if (threads[k]) |t| t.join() else Par.run(envelope, a, setups, requests, first_ids, config, fixed, workers, errs, k, n_threads);
+            var first_err: ?anyerror = null;
+            for (errs, 0..) |e, i| {
+                if (e) |err| {
+                    if (first_err == null) first_err = err;
+                } else {
+                    instances[done] = @constCast(workers[i].local_instances.?);
+                    done += 1;
+                }
+            }
+            if (first_err) |err| return err;
+        } else for (setups, requests, 0..) |setup, request, i| {
             for (next, &first_ids[i]) |id, *out| out.* = std.math.cast(u32, id) orelse return error.GlobalGkrManifestOrdinal;
             const header = if (fixed) |authority| authority.at(i) else null;
             workers[i] = try localCpuExpectedWithHeader(envelope, a, setup, request, @intCast(i), first_ids[i], config, header);
@@ -180,6 +216,13 @@ pub fn localCpuExpectedForEnvelope(envelope: Scope.Envelope, a: std.mem.Allocato
     try W.validateCandidateConfig(config);
     if (W.candidateProfile(config) != header.profile) return error.WideCandidateProfileMismatch;
     return localCpuExpectedWithHeader(envelope, a, setup, request, ordinal, first, config, header);
+}
+
+/// STWO_RV64_ADMISSION_BOUND_PARALLEL=1: build per-segment expected workers
+/// of the bound inventory in parallel (default off).
+fn boundParallel() bool {
+    const v = std.posix.getenv("STWO_RV64_ADMISSION_BOUND_PARALLEL") orelse return false;
+    return std.mem.eql(u8, v, "1");
 }
 
 fn localCpuExpectedWithHeader(envelope: Scope.Envelope, a: std.mem.Allocator, setup: *const R.CpuSetup, request: P.Request, ordinal: u32, first: [@import("../types.zig").FAMILIES]u32, config: Config, header: ?Fixed.ProducerHeader) !Manifest.ExpectedWorker {
