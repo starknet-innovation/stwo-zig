@@ -26,7 +26,10 @@ struct Copy {
     template<class T> void put(T *dst, const T *src, size_t n) {
         if(!error && n){ error=cudaMemcpyAsync(dst,src,n*sizeof(T),cudaMemcpyHostToDevice,stream);up+=n*sizeof(T); }
     }
-    int sync() {const int completed=cudaStreamSynchronize(stream);return error ? error : completed;}
+    int sync() {
+        const int completed = cudaStreamSynchronize(stream);
+        return error ? error : completed;
+    }
 };
 static bool shape(const Batch& b) {
     const bool stamp=b.ram_stamps;

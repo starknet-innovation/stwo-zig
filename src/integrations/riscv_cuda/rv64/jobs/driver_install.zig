@@ -880,7 +880,7 @@ pub const Owner = struct {
             self.install_allocations += 1;
             var slab: ?[*]u32 = null;
             var adopted = false;
-            const kept: ?Kept = takeKept(w);
+            const kept = if (self.config.retain_lanes) takeKept(w) else null;
             if (kept) |k| {
                 if (k.half >= l.plan.slab_words) {
                     adopted = true;
@@ -891,7 +891,7 @@ pub const Owner = struct {
                 // A fresh slab gets headroom (adoptable by a slightly larger
                 // block); falls back to the exact plan size when the device
                 // cannot hold it.
-                const roomy = slabHeadroom(l.plan.slab_words);
+                const roomy = if (self.config.retain_lanes) slabHeadroom(l.plan.slab_words) else l.plan.slab_words;
                 if (roomy > l.plan.slab_words and ex.alloc_u32_long(w.context, @intCast(2 * roomy), &slab) == 0 and slab != null) {
                     fresh_half = @intCast(roomy);
                 } else {
