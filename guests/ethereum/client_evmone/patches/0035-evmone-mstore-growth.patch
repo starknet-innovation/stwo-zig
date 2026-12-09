@@ -1,0 +1,65 @@
+--- a/lib/evmone/instructions.hpp
++++ b/lib/evmone/instructions.hpp
+@@ -141,6 +141,7 @@
+ /// - making mload()/mstore()/mstore8() too costly to inline.
+ ///
+ /// TODO: This function should be moved to Memory class.
++template <bool word_store = false>
+ [[gnu::noinline]] inline int64_t grow_memory(
+     int64_t gas_left, Memory& memory, uint64_t new_size) noexcept
+ {
+@@ -155,11 +156,13 @@
+ 
+     gas_left -= cost;
+     if (gas_left >= 0) [[likely]]
+-        memory.grow(static_cast<size_t>(new_words * word_size));
++        memory.grow(static_cast<size_t>(new_words * word_size),
++            word_store && new_size % word_size == 0 ? word_size : 0);
+     return gas_left;
+ }
+ 
+ /// Check memory requirements of a reasonable size.
++template <bool word_store = false>
+ inline bool check_memory(
+     int64_t& gas_left, Memory& memory, const uint256& offset, uint64_t size) noexcept
+ {
+@@ -172,7 +175,7 @@
+     const auto new_size = static_cast<uint64_t>(offset) + size;
+     if (new_size > memory.size())
+     {
+-        gas_left = grow_memory(gas_left, memory, new_size);
++        gas_left = grow_memory<word_store>(gas_left, memory, new_size);
+         if (gas_left < 0) [[unlikely]]
+             return false;
+     }
+@@ -1081,7 +1084,7 @@
+     const auto& index = stack.pop();
+     const auto& value = stack.pop();
+ 
+-    if (!check_memory(gas_left, state.memory, index, 32))
++    if (!check_memory<true>(gas_left, state.memory, index, 32))
+         return {EVMC_OUT_OF_GAS, gas_left};
+ 
+ #ifdef INTX_BE_BYTEWISE
+--- a/lib/evmone/execution_state.hpp
++++ b/lib/evmone/execution_state.hpp
+@@ -193,7 +193,7 @@
+     /// Grows the memory to the given size. The extent is filled with zeros.
+     ///
+     /// @param new_size  New memory size. Must be larger than the current size and multiple of 32.
+-    void grow(size_t new_size) noexcept
++    void grow(size_t new_size, size_t overwritten_tail = 0) noexcept
+     {
+         // Restriction for future changes. EVM always has memory size as multiple of 32 bytes.
+         INTX_REQUIRE(new_size % 32 == 0);
+@@ -213,7 +213,9 @@
+ 
+             allocate_capacity();
+         }
+-        std::memset(&m_data[m_size], 0, new_size - m_size);
++        const auto clear_size = new_size - m_size - overwritten_tail;
++        if (clear_size != 0)
++            std::memset(&m_data[m_size], 0, clear_size);
+         m_size = new_size;
+     }
+ 

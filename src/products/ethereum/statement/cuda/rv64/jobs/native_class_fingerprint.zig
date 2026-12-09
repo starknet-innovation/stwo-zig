@@ -79,7 +79,32 @@ pub const Fingerprint = struct {
         // ---- Stage 1: Spec ----
         const g = &cl.gkr;
         try fp.value("s1.gkr.variables", true, g.variables);
-        try fp.value("s1.gkr.traversal", true, g.traversal);
+        {
+            // GKR Plan arrays are sized for the maximum and their tails are
+            // `undefined` (gkr.Plan.initMode): hashing the whole struct made
+            // every class key nondeterministic (same block, same shape ->
+            // different key per process), so no class was ever reused.
+            // Hash exactly the initialized parts.
+            const t = &g.traversal;
+            var k = FC.Key.init("s1.gkr.traversal");
+            k.value(t.mode);
+            k.int(t.count);
+            k.int(t.layers);
+            k.value(t.variables);
+            for (t.oracles[0..t.count], t.variables[0..t.count]) |o, v| {
+                k.value(o.frontier);
+                const first: usize = if (t.mode == .retained_tree or v == 1) 0 else 1;
+                const last: usize = if (t.mode == .recomputed_frontier and v == 1) 1 else v;
+                for (o.tree[first..last]) |pair| k.value(pair);
+                k.value(o.scratch_a);
+                k.value(o.scratch_b);
+                k.value(o.sums);
+            }
+            for (t.layer[0..t.layers]) |l| k.value(l);
+            inline for (.{ "state", "batch_state", "roots", "projected", "eq" }) |name| k.value(@field(t.*, name));
+            k.int(t.total_words);
+            try fp.put("s1.gkr.traversal", true, &k);
+        }
         try fp.value("s1.gkr.v3", true, g.v3);
         try fp.value("s1.gkr.relation_count", true, g.relation_count);
         try fp.value("s1.gkr.byte_cap", true, g.byte_cap);
@@ -120,7 +145,7 @@ pub const Fingerprint = struct {
         try fp.value("s1.request.prefix", false, g.prefix);
         try fp.value("s1.instances", true, cl.instances);
         try fp.value("s1.fixed_shapes", true, cl.fixed_shapes);
-        try fp.words("s1.fixed_host", true, cl.fixed_storage);
+        if (cl.fixed_region_key) |region_key| try fp.value("s1.fixed_region", true, region_key) else try fp.words("s1.fixed_host", true, cl.fixed_storage);
         try fp.value("s1.fixed_root", true, cl.fixed_root);
         try fp.value("s1.main_shapes", true, cl.main_shapes);
         try fp.value("s1.beta", true, cl.beta);
@@ -129,6 +154,7 @@ pub const Fingerprint = struct {
         try fp.value("s1.binding.lane_logs", true, cl.bind_plan.lane_logs);
         try fp.value("s1.binding.offsets", true, cl.bind_plan.offsets);
         try fp.value("s1.binding.output_words", true, cl.bind_plan.output_words);
+        try fp.value("s1.binding.retained_words", true, cl.bind_plan.retainedWords());
     }
     fn addStage2(fp: *Fingerprint, cl: *const Class) !void {
         const a = fp.a;

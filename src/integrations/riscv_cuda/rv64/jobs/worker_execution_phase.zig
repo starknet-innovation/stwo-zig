@@ -179,17 +179,19 @@ pub fn installPlanArena(self: *Worker, phase_a_words: usize, phase_b_words: usiz
     if (phase_a_words == 0 or phase_a_words % Records.Arena.granule != 0 or phase_b_words < phase_a_words or phase_b_words % Records.Arena.granule != 0) return error.InvalidArena;
     if (self.arena_buffer) |p| try O.check(self.ops.exec.free_u32(self.context, p));
     self.arena_buffer = null;
+    self.arena = .{ .reuse = self.config.reuse_frees };
+    self.last_enqueued = null;
     var block: ?[*]u32 = null;
-    try O.check(self.ops.exec.alloc_u32_long(self.context, phase_b_words, &block));
+    try O.checkDeviceAllocation(self.ops.exec.alloc_u32_long(self.context, phase_b_words, &block));
     self.arena_buffer = block orelse return error.CudaArenaFailed;
     self.arena = .{ .base = @intFromPtr(block.?), .words = phase_a_words, .reuse = self.config.reuse_frees };
     self.config.arena_words = phase_b_words;
     self.plan_phase_words = .{ phase_a_words, phase_b_words };
     self.plan_phase_b = false;
-    self.last_enqueued = null;
     self.mutex.lock();
     self.plan_phase_epochs = .{ self.arena_epoch + 1, self.arena_epoch + 2 };
     self.arena_epoch = self.plan_phase_epochs[0];
+    self.parked = false;
     self.mutex.unlock();
     return .{ .ptr = block.? + phase_a_words, .words = phase_b_words - phase_a_words };
 }
@@ -246,10 +248,11 @@ pub fn runBatch(self: *Worker, b: *Records.Batch) void {
     self.warm_persistent_only = b.require_warm_persistent;
     defer self.warm_persistent_only = false;
     const slots = self.batch_slots[b.parity];
-    if (b.jobs.len > slots.len) return failBatch(b, error.BatchExceedsReservedSlots, 0);
-    b.pinned_used = 0;
+    if (b.slot_base > slots.len or b.jobs.len > slots.len - b.slot_base) return failBatch(b, error.BatchExceedsReservedSlots, 0);
+    if (b.pinned_base > self.batch_pinned[b.parity].len) return failBatch(b, error.JobFootprintExceedsBatchPinned, 0);
+    b.pinned_used = b.pinned_base;
     b.memory_serializations = 0;
-    b.slots = slots[0..b.jobs.len];
+    b.slots = slots[b.slot_base..][0..b.jobs.len];
     setPhase(self, false);
     if (b.preamble) |h| h.run(h.ctx, self) catch |err| return failBatch(b, err, 0);
     var staged: ?*Records.Slot = null;

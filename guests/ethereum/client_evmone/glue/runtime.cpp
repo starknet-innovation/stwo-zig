@@ -136,12 +136,14 @@ extern char __heap_end[];
 
 static char* g_next = nullptr;
 static char* g_tx_low = nullptr;  // per-transaction arena grows down from the top
+static char* g_tx_watermark = nullptr;  // lowest address ever returned by the transaction arena
 static void* g_free[96];          // free list heads per size class
 
 static inline void heap_init() {
     if (!g_next) {
         g_next = __heap_start;
         g_tx_low = __heap_end;
+        g_tx_watermark = __heap_end;
     }
 }
 
@@ -233,6 +235,7 @@ void* zeg_tx_arena_alloc(size_t size) noexcept {
 }
 void zeg_tx_arena_reset() noexcept {
     heap_init();
+    if (g_tx_low < g_tx_watermark) g_tx_watermark = g_tx_low;
     g_tx_low = __heap_end;
 }
 size_t stwo_heap_used() noexcept {
@@ -246,8 +249,16 @@ void* memset(void* dst, int c, size_t n);
 void* malloc(size_t size) { return heap_alloc(size); }
 void free(void* p) { heap_free(p); }
 void* calloc(size_t n, size_t size) {
-    void* p = heap_alloc(n * size);
-    memset(p, 0, n * size);
+    size_t bytes;
+    if (__builtin_mul_overflow(n, size, &bytes)) return nullptr;
+    if (bytes > static_cast<size_t>(__heap_end - __heap_start)) out_of_memory();
+    heap_init();
+    char* const old_top = g_next;
+    char* const p = heap_alloc(bytes);
+    // The guest starts with zero-filled heap memory. A bumped allocation
+    // may intersect a prior transaction arena after reset, or originate
+    // from a free list. Both cases require ordinary clearing.
+    if (p < old_top || p + bytes > g_tx_watermark) memset(p, 0, bytes);
     return p;
 }
 void* realloc(void* ptr, size_t size) {

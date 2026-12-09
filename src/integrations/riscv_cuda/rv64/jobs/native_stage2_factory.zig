@@ -133,6 +133,16 @@ pub const Factory = struct {
             _ = try cache.warm(f.key, .{ .ctx = f, .build = Builder.build });
         }
     }
+    pub fn resourcePeak(self: *const Factory) !usize {
+        var peak: usize = 0;
+        var it = self.classes.valueIterator();
+        while (it.next()) |pool| {
+            var job = WarmClass{ .a = self.a, .class = pool.*.instances.items[0], .sym = self.sym };
+            peak = @max(peak, try job.footprint().peakWords());
+        }
+        return peak;
+    }
+
     pub fn warmDevices(self: *Factory, workers: []const *Worker) !void {
         var it = self.classes.valueIterator();
         while (it.next()) |pool| {
@@ -193,7 +203,13 @@ pub const Factory = struct {
         if (r.flat) |fe| {
             const fs = try self.a.create(Schema.FlatScript);
             errdefer self.a.destroy(fs);
-            fs.* = try Schema.FlatScript.build(self.a, r.profile, r.execution, fe, ctx.exchange);
+            // A chained policy (non-zero chain identity) seals the chi chain the
+            // receiver derives (manifest.chainDigestFor), not the flat digest.
+            const chained = !std.mem.allEqual(u8, &self.identity, 0);
+            fs.* = if (chained)
+                try Schema.FlatScript.buildChained(self.a, Schema.sealConstants(self.identity, r.execution, @intCast(r.roster.len), G.Exchange.flagTag(ctx.generation)), r.roster, fe, ctx.exchange)
+            else
+                try Schema.FlatScript.build(self.a, r.profile, r.execution, fe, ctx.exchange);
             flat = fs;
         }
         errdefer if (flat) |f| {
