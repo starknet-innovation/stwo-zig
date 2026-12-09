@@ -831,7 +831,7 @@ pub fn serve(a: std.mem.Allocator, library: []const u8, manifest_path: []const u
     // classes are built beside the request's native/truth jobs. Their FIXED
     // commitments run on a setup worker (own streams and arena on GPU 0),
     // sized here, before any memory plan measures the device.
-    const overlap2 = (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1 and setup_mode == .device_geometry and made == 1;
+    const overlap2 = (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1 and setup_mode == .device_geometry and (made == 1 or (made == 2 and (try envUnsigned("STWO_RV64_DUAL_OVERLAP", 0)) == 1));
     if (!overlap2 and (try envUnsigned("STWO_RV64_ADMISSION_OVERLAP2", 0)) == 1) std.debug.print("GPU_OVERLAP2 disabled setup_mode={s} devices={d}\n", .{ @tagName(setup_mode), made });
     const setup_words: u64 = std.mem.alignForward(u64, try envUnsigned("STWO_RV64_OVERLAP2_SETUP_WORDS", 1 << 30), W.Arena.granule);
     // STWO_RV64_ADMISSION_PREGPU: reserve the request batch slots and their

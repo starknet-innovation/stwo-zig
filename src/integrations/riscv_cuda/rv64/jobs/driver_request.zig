@@ -366,7 +366,7 @@ pub const InFlight = struct {
         if (S == 0 or S > drv.config.max_segments) return error.GpuNativeSegmentsExceedPlan;
         const devices: u32 = @intCast(drv.lanes.len);
         if (req.deferred_recursion and !drv.config.deferred_recursion) return error.GpuNativeDeferredRecursionNotInstalled;
-        if (req.deferred_recursion and devices != 1) return error.GpuNativeDeferredRecursionMultiGpu;
+        if (req.deferred_recursion and devices > 2) return error.GpuNativeDeferredRecursionMultiGpu;
         self.deferred = req.deferred_recursion;
         // classes (fail closed on a miss: never built on the request path)
         const native_cls = try a.alloc(*const G.ClassEntry, S);
@@ -783,17 +783,7 @@ pub const InFlight = struct {
     }
 
     fn runDeferred(self: *InFlight) !void {
-        const drv = &self.driver.resources;
-        const Runner = struct {
-            fn runBatch(raw: *anyopaque, w: *W.Worker) anyerror!void {
-                const h: *Hook = @ptrCast(@alignCast(raw));
-                w.runBatch(&h.f.batches_b[h.device]);
-            }
-        };
-        // One GPU (plan refuses a deferred multi-GPU request).
-        drv.lanes[0].worker.call(.{ .ctx = &self.hooks_b[0], .run = Runner.runBatch }) catch |err| {
-            W.Worker.failBatch(&self.batches_b[0], err, 0);
-        };
+        self.dispatch(true);
         for (self.batches_b, 0..) |b, d| {
             self.receipt.device_enqueue_ns[d] += b.enqueue_ns;
             self.receipt.device_gate_ns[d] += b.gate_wait_ns;
@@ -821,38 +811,47 @@ pub const InFlight = struct {
         for (sl.entries, sl.ids) |e, id| if (isRecursion(id.kind)) try O.check(drv.peer_ops.fill_u32(slab.ptr + e.encoded_offset, 0, 1, stream));
     }
 
-    fn run(self: *InFlight) !void {
-        var timer = std.time.Timer.start() catch unreachable;
-        defer self.receipt.enqueue_ns = timer.read();
+    fn dispatch(self: *InFlight, comptime second: bool) void {
         const drv = &self.driver.resources;
+        const batches = if (second) self.batches_b else self.batches;
+        const hooks = if (second) self.hooks_b else self.hooks;
         const final = self.dag.?.final_device;
         const Runner = struct {
             /// Worker thread of GPU `h.device`: its whole batch, then release
             /// the final GPU's device-side join whatever happened.
             fn runBatch(raw: *anyopaque, w: *W.Worker) anyerror!void {
                 const h: *Hook = @ptrCast(@alignCast(raw));
-                w.runBatch(&h.f.batches[h.device]);
+                const active = if (second) h.f.batches_b else h.f.batches;
+                w.runBatch(&active[h.device]);
                 h.f.tail_done[h.device].set();
             }
         };
         // Non-final GPUs: posted to their own worker threads (no thread is
         // created on the request path); the final GPU's batch runs on its
         // worker while they enqueue.
+        for (&self.tail_done) |*event| event.reset();
         var was_posted: [G.max_devices]bool = @splat(false);
         for (0..drv.lanes.len) |d| {
             if (d == final) continue;
-            drv.lanes[d].worker.post(.{ .ctx = &self.hooks[d], .run = Runner.runBatch }, &self.posted[d]) catch |err| {
+            drv.lanes[d].worker.post(.{ .ctx = &hooks[d], .run = Runner.runBatch }, &self.posted[d]) catch |err| {
                 // Never ran: poison its jobs so no consumer latch blocks.
-                W.Worker.failBatch(&self.batches[d], err, 0);
+                W.Worker.failBatch(&batches[d], err, 0);
                 self.tail_done[d].set();
                 continue;
             };
             was_posted[d] = true;
         }
-        drv.lanes[final].worker.call(.{ .ctx = &self.hooks[final], .run = Runner.runBatch }) catch |err| {
-            W.Worker.failBatch(&self.batches[final], err, 0);
+        drv.lanes[final].worker.call(.{ .ctx = &hooks[final], .run = Runner.runBatch }) catch |err| {
+            W.Worker.failBatch(&batches[final], err, 0);
         };
         for (0..drv.lanes.len) |d| if (was_posted[d]) drv.lanes[d].worker.awaitCall(&self.posted[d]) catch {};
+    }
+
+    fn run(self: *InFlight) !void {
+        var timer = std.time.Timer.start() catch unreachable;
+        defer self.receipt.enqueue_ns = timer.read();
+        const drv = &self.driver.resources;
+        self.dispatch(false);
         self.ran = true;
         for (self.batches, 0..) |b, d| {
             self.receipt.device_enqueue_ns[d] = b.enqueue_ns;
