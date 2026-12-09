@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     }
     std::printf("recover agree ok=%d agree-fail=%d; hinted accept=%d reject=%d; mismatches=%d\n", agree_ok,
                 agree_fail, hint_ok, hint_bad, mismatches);
-    if (stwo_host_secp_double_calls || (agree_ok && !stwo_host_secp_add_calls)) {
+    if (!agree_ok || !stwo_host_secp_add_calls || !stwo_host_secp_double_calls) {
         std::fprintf(stderr, "unexpected secp truth requests: ADD=%llu DOUBLE=%llu\n",
                      static_cast<unsigned long long>(stwo_host_secp_add_calls),
                      static_cast<unsigned long long>(stwo_host_secp_double_calls));

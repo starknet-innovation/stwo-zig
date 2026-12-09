@@ -5324,6 +5324,33 @@
         "versioned_files": 437
       },
       "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_ethereum_statement",
+      "base_commit": "0afbe28c1e1e5f085df9b6f89fdc1754d3d64fe1",
+      "before": {
+        "code_files": 434,
+        "code_lines": 82144,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 6,
+        "dependencies": 20,
+        "rv64_registry_flags": 21,
+        "versioned_files": 437
+      },
+      "after": {
+        "code_files": 434,
+        "code_lines": 82170,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 6,
+        "dependencies": 20,
+        "rv64_registry_flags": 22,
+        "versioned_files": 437
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549843024"
     }
   ]
 }

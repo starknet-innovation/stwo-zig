@@ -81,13 +81,13 @@
   },
   "budget": {
     "code_files": 434,
-    "code_lines": 82144,
+    "code_lines": 82170,
     "generated_code_files": 0,
     "generated_code_lines": 0,
     "script_files": 0,
     "api_entries": 6,
     "dependencies": 20,
-    "rv64_registry_flags": 21,
+    "rv64_registry_flags": 22,
     "versioned_files": 437
   }
 }
