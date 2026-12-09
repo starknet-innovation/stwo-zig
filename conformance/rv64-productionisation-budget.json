@@ -5162,6 +5162,168 @@
         "versioned_files": 436
       },
       "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7126827090"
+    },
+    {
+      "package": "stwo_cuda_backend",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 437,
+        "code_lines": 95899,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 9,
+        "dependencies": 3,
+        "rv64_registry_flags": 6,
+        "versioned_files": 457
+      },
+      "after": {
+        "code_files": 437,
+        "code_lines": 96093,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 9,
+        "dependencies": 3,
+        "rv64_registry_flags": 6,
+        "versioned_files": 457
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_circuit_cpu_integration",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 69,
+        "code_lines": 11078,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 9,
+        "dependencies": 8,
+        "rv64_registry_flags": 1,
+        "versioned_files": 72
+      },
+      "after": {
+        "code_files": 69,
+        "code_lines": 11081,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 9,
+        "dependencies": 8,
+        "rv64_registry_flags": 1,
+        "versioned_files": 72
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_riscv_cpu_integration",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 955,
+        "code_lines": 140191,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 1,
+        "api_entries": 93,
+        "dependencies": 9,
+        "rv64_registry_flags": 19,
+        "versioned_files": 967
+      },
+      "after": {
+        "code_files": 956,
+        "code_lines": 140350,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 1,
+        "api_entries": 93,
+        "dependencies": 9,
+        "rv64_registry_flags": 19,
+        "versioned_files": 968
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_riscv_rv64_pipeline",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 56,
+        "code_lines": 9807,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 4,
+        "dependencies": 6,
+        "rv64_registry_flags": 0,
+        "versioned_files": 59
+      },
+      "after": {
+        "code_files": 56,
+        "code_lines": 9812,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 4,
+        "dependencies": 6,
+        "rv64_registry_flags": 0,
+        "versioned_files": 59
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_riscv_cuda_integration",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 358,
+        "code_lines": 92258,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 8,
+        "dependencies": 9,
+        "rv64_registry_flags": 22,
+        "versioned_files": 363
+      },
+      "after": {
+        "code_files": 358,
+        "code_lines": 93919,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 8,
+        "dependencies": 9,
+        "rv64_registry_flags": 22,
+        "versioned_files": 363
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
+    },
+    {
+      "package": "stwo_ethereum_statement",
+      "base_commit": "1a6cc72f3364b0c02649a10550feeac6f69aeb26",
+      "before": {
+        "code_files": 433,
+        "code_lines": 80270,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 6,
+        "dependencies": 20,
+        "rv64_registry_flags": 21,
+        "versioned_files": 436
+      },
+      "after": {
+        "code_files": 434,
+        "code_lines": 82144,
+        "generated_code_files": 0,
+        "generated_code_lines": 0,
+        "script_files": 0,
+        "api_entries": 6,
+        "dependencies": 20,
+        "rv64_registry_flags": 21,
+        "versioned_files": 437
+      },
+      "decision": "https://github.com/starknet-innovation/stwo-zig/issues/506#issuecomment-7549717964"
     }
   ]
 }
