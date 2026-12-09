@@ -13,7 +13,7 @@ const Wire = @import("../wire.zig");
 const Manifest = @import("manifest.zig");
 const Canon = @import("../native_schema/canonical.zig");
 const Rungs = @import("../native_schema/rungs.zig");
-const FixedSet = @import("fixed_authority_set.zig").Set;
+const FixedSets = @import("fixed_authority_set.zig");
 const W = @import("worker_protocol.zig");
 const Config = @import("stwo_core").pcs.ForField(@import("stwo_core").fields.om31.OM31).PcsConfig;
 
@@ -37,9 +37,38 @@ pub fn versionIdentity(v: Version) ![32]u8 {
     return switch (v) {
         .flat => error.NativeChainMissing,
         .m5_chain_v1 => Canon.versionIdentity(Canon.RUNGS),
-        .m6_v2_strict => Canon.versionIdentityV2(Canon.RUNGS, .strict_local),
+        .m6_v2_strict => Canon.versionIdentityV2Table(Rungs.R, .strict_local, rungTableDigest()),
         .m6_v2_gkr => Canon.versionIdentityV2(Canon.RUNGS, .native_gkr),
     };
+}
+/// SHA-256 of the strict rung table (native_schema/rungs.zig): every CPU
+/// family's rung vectors and every truth family's (aux, logs), in table
+/// order, with their lengths. Bound into the v2-strict version identity.
+pub fn rungTableDigest() [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("rv64-m6-native/v2-strict/rung-table\x00");
+    const word = struct {
+        fn f(hh: *std.crypto.hash.sha2.Sha256, w: u32) void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, w, .little);
+            hh.update(&b);
+        }
+    }.f;
+    word(&h, Rungs.R);
+    word(&h, @intCast(Rungs.CPU.len));
+    for (Rungs.CPU) |e| {
+        word(&h, @intFromEnum(e.family));
+        word(&h, @intCast(e.rungs.len));
+        for (e.rungs) |v| for (v) |w| word(&h, w);
+    }
+    word(&h, @intCast(Rungs.TRUTH.len));
+    for (Rungs.TRUTH) |e| {
+        word(&h, @intFromEnum(e.family));
+        word(&h, e.aux);
+        word(&h, @intCast(e.logs.len));
+        for (e.logs) |l| word(&h, l);
+    }
+    return h.finalResult();
 }
 /// v1: first class rung (table order) whose vector holds the declaration.
 /// v2 (strict roster): the unique rung whose vector EQUALS the declaration.
@@ -103,8 +132,12 @@ fn vk(family: Canon.Family, rung: u32, structure: [32]u8, fixed_root: [32]u8, bi
     }
     return (Canon.NativeVk{ .family = @intFromEnum(family), .rung = rung, .suite = zero, .fixed_identity = fixed_identity, .fixed_root = fixed_root, .profile_identity = profile_identity, .structure = structure }).hash();
 }
-pub fn assign(setups: []const *const R.CpuSetup, truths: []const R.Truth, requests: []const P.Request, first_ids: []const [T.FAMILIES]u32, workers: []Manifest.ExpectedWorker, config: Config, fixed: ?*const FixedSet) !void {
+pub fn assign(setups: []const *const R.CpuSetup, truths: []const R.Truth, requests: []const P.Request, first_ids: []const [T.FAMILIES]u32, workers: []Manifest.ExpectedWorker, config: Config, fixed: ?*const FixedSets.Set) !void {
     _ = config;
+    return assignHeaders(setups, truths, requests, first_ids, workers, if (fixed) |set| .{ .receiver = set } else null);
+}
+
+pub fn assignHeaders(setups: []const *const R.CpuSetup, truths: []const R.Truth, requests: []const P.Request, first_ids: []const [T.FAMILIES]u32, workers: []Manifest.ExpectedWorker, fixed: ?FixedSets.Headers) !void {
     const v = try version();
     const strict = v.strictRoster();
     if (strict and fixed == null) return error.NativeChainFixedAuthorityMissing;

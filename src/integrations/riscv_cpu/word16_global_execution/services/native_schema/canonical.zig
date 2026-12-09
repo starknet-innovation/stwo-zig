@@ -235,6 +235,16 @@ pub fn versionIdentityV2(rungs: u32, mode: GkrMode) Digest {
     h.words(&.{ 2, LOCAL_RELATIONS, GLOBAL_RELATIONS, rungs, @intFromEnum(Family.mb), 1, @intFromEnum(mode) });
     return h.final();
 }
+/// v2 identity bound to a generated rung table: the v2 words, a table flag
+/// and the table digest. A producer and a receiver built from different
+/// strict rung tables then disagree at the chain IV (every chi), instead of
+/// sharing one version tag over different class rosters.
+pub fn versionIdentityV2Table(rungs: u32, mode: GkrMode, table: Digest) Digest {
+    var h = Hasher.init(.version_v2);
+    h.words(&.{ 2, LOCAL_RELATIONS, GLOBAL_RELATIONS, rungs, @intFromEnum(Family.mb), 1, @intFromEnum(mode), 1 });
+    h.digest(table);
+    return h.final();
+}
 /// Geometry layout flags word of a v2 class (bit i = flag i below). Under v2
 /// `omit_empty_division` is always false (division is committed at its rung
 /// log), so the word is a class constant of the production layout.

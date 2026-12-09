@@ -94,13 +94,17 @@ const Inventory = union(enum) {
 };
 /// Existing setup-based admission retains its exact checks, with no allocation.
 pub fn validateRequests(setups: []const *const Setup, requests: []const Old.Request, expected: Expected) !void {
-    return validateInventory(.{ .setups = setups }, requests, expected);
+    return validateInventory(.classic, .{ .setups = setups }, requests, expected);
 }
 /// Concrete rootless caller supplies independently expected immutable owners.
 pub fn validateMaterials(materials: []const *const Materials, requests: []const Old.Request, expected: Expected) !void {
-    return validateInventory(.{ .materials = materials }, requests, expected);
+    return validateMaterialsFor(.classic, materials, requests, expected);
 }
-fn validateInventory(inventory: Inventory, requests: []const Old.Request, expected: Expected) !void {
+pub const Projection = @import("../word16_execution/geometry.zig").Geometry.Projection;
+pub fn validateMaterialsFor(projection: Projection, materials: []const *const Materials, requests: []const Old.Request, expected: Expected) !void {
+    return validateInventory(projection, .{ .materials = materials }, requests, expected);
+}
+fn validateInventory(projection: Projection, inventory: Inventory, requests: []const Old.Request, expected: Expected) !void {
     if (inventory.len() == 0 or inventory.len() > 65535 or inventory.len() != requests.len or expected.total_steps == 0) return error.InvalidGlobalExecutionRoster;
     if (expected.max_total_steps == 0 or expected.total_steps > expected.max_total_steps) return error.GlobalExecutionBudgetExceeded;
     if (expected.admission.max_prefix_steps == 0 or expected.admission.max_prefix_steps >= 1 << 23) return error.InvalidExecutionBudget;
@@ -110,7 +114,7 @@ fn validateInventory(inventory: Inventory, requests: []const Old.Request, expect
         const materials = inventory.at(index);
         try materials.suite.validate();
         if (!materials.suite.eql(inventory.at(0).suite)) return error.MixedWord16PcsSuites;
-        try materials.geometry.validate();
+        try projection.validate(materials.geometry);
         try r.cpu.validate(materials.geometry.cpu_log);
         if (r.cpu.steps > expected.admission.max_prefix_steps) return error.ExecutionPrefixBudgetExceeded;
         if (r.memory.ls_count > r.cpu.steps) return error.InvalidExecutionMemoryCount;
@@ -118,7 +122,7 @@ fn validateInventory(inventory: Inventory, requests: []const Old.Request, expect
         if (!std.mem.eql(u8, &materials.program.identity, &expected.program_identity)) return error.GlobalExecutionProgramMismatch;
         _ = materials.geometry.lsCounts(r.memory.ls_count) catch return error.GlobalMemoryCapacity;
         if (r.memory.initial.len >= @as(usize, 1) << @intCast(materials.geometry.initialLog()) or r.memory.terminal.len >= @as(usize, 1) << @intCast(materials.geometry.terminalLog())) return error.GlobalMemoryCapacity;
-        @import("../word16_execution/protocol.zig").validateArithmeticRequests(materials.geometry, r) catch return error.GlobalArithmeticCapacity;
+        @import("../word16_execution/protocol.zig").validateArithmeticRequestsFor(projection, materials.geometry, r) catch return error.GlobalArithmeticCapacity;
         if (index == 0) {
             if (r.cpu.initial_pc != expected.admission.initial_pc or !std.mem.eql(u64, &r.cpu.initial_registers, &expected.admission.initial_registers)) return error.UntrustedGlobalGenesis;
         } else {
@@ -144,7 +148,32 @@ fn validateInventory(inventory: Inventory, requests: []const Old.Request, expect
 pub fn validatePublicBoundary(admission: Admission, initial: []const A.memory.closed_ram.types.Cell, terminal: []const A.memory.closed_ram.types.Cell, cpu_count: usize) !void {
     if (cpu_count == 0 or cpu_count > 65535) return error.InvalidGlobalExecutionRoster;
     if (initial.len != terminal.len) return error.GlobalTouchedSetMismatch;
-    for (initial, terminal, 0..) |b, e, i| {
+    // Large boundaries: every cell gets the same checks, split over disjoint
+    // ranges; the lowest failing range's error is returned, which is the
+    // error the serial scan reports first.
+    const chunks: usize = if (initial.len >= 1 << 16) 16 else 1;
+    if (chunks == 1) return boundaryRange(admission, initial, terminal, cpu_count, 0, initial.len);
+    var results: [16]anyerror!void = @splat({});
+    var pool: [16]?std.Thread = @splat(null);
+    const step = (initial.len + chunks - 1) / chunks;
+    const Run = struct {
+        fn run(ad: Admission, ic: []const A.memory.closed_ram.types.Cell, tc: []const A.memory.closed_ram.types.Cell, n: usize, lo: usize, hi: usize, out: *anyerror!void) void {
+            out.* = boundaryRange(ad, ic, tc, n, lo, hi);
+        }
+    };
+    for (0..chunks) |k| {
+        const lo = @min(initial.len, k * step);
+        const hi = @min(initial.len, lo + step);
+        pool[k] = std.Thread.spawn(.{}, Run.run, .{ admission, initial, terminal, cpu_count, lo, hi, &results[k] }) catch blk: {
+            Run.run(admission, initial, terminal, cpu_count, lo, hi, &results[k]);
+            break :blk null;
+        };
+    }
+    for (pool) |t| if (t) |th| th.join();
+    for (results) |r| try r;
+}
+fn boundaryRange(admission: Admission, initial: []const A.memory.closed_ram.types.Cell, terminal: []const A.memory.closed_ram.types.Cell, cpu_count: usize, lo: usize, hi: usize) !void {
+    for (initial[lo..hi], terminal[lo..hi], lo..) |b, e, i| {
         if (b.address & 7 != 0 or (i != 0 and initial[i - 1].address >= b.address) or e.address != b.address) return error.GlobalTouchedSetMismatch;
         if (b.state.epoch != 0 or b.state.tick != 0 or b.state.value != try admission.image.initialWord(b.address) or b.state.rights != try admission.image.wordRights(b.address)) return error.UntrustedGlobalMemoryInitialization;
         if (e.state.rights != b.state.rights or e.state.epoch > cpu_count) return error.InvalidGlobalMemoryTerminal;

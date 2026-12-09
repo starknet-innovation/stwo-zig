@@ -731,6 +731,11 @@ fn canonFitStrict(d: W.CpuDeclaration, actual: Canon.CpuVector, rung: Canon.CpuV
             if (r == 0) return null;
             continue; // division committed (all padding) at the rung log
         }
+        // Sponge presence is exact: an empty sponge request carries no IO11
+        // first ID (protocol.admit requires first_id == 0) while a present
+        // sponge role requires first_id != 0, so an all-padding sponge
+        // instance is not provable. Such a segment needs a sponge-free rung.
+        if ((c == 36 or c == 37) and (a == 0) != (r == 0)) return null;
         if (a != 0 and (r == 0 or r < a)) return null;
     }
     for (PAIRS, counts) |p, count| {

@@ -5,9 +5,11 @@ test {
 test "canon-native generated rung table has R rungs per family and ascending truth logs" {
     const std = @import("std");
     const Rungs = @import("word16_global_execution/services/native_schema/rungs.zig");
-    try std.testing.expectEqual(@as(u32, 4), Rungs.R);
+    // The table is generated data (R may grow); native-GKR's single-shard
+    // family is built from the first and last families rung by rung.
+    try std.testing.expect(Rungs.R >= 4);
     for (Rungs.CPU) |e| {
-        try std.testing.expect(e.rungs.len >= 1 and e.rungs.len <= Rungs.R);
+        try std.testing.expectEqual(@as(usize, Rungs.R), e.rungs.len);
         for (e.rungs) |v| try std.testing.expect(v[0] >= 5 and v[0] <= 23);
     }
     for (Rungs.TRUTH) |e| for (e.logs[1..], 0..) |l, i| try std.testing.expect(l > e.logs[i]);
@@ -158,6 +160,7 @@ test "corpus NV05 rv64-m6-native/v2: the version identity hashes LOCAL_RELATIONS
     const Canon = @import("word16_global_execution/services/native_schema/canonical.zig");
     const Chain = @import("word16_global_execution/services/gkr_local/chain.zig");
     const v2 = Canon.versionIdentityV2(Canon.RUNGS, .strict_local);
+    const Rungs = @import("word16_global_execution/services/native_schema/rungs.zig");
     var h9 = Canon.Hasher.init(.version_v2);
     h9.words(&.{ 2, 9, Canon.GLOBAL_RELATIONS, Canon.RUNGS, 32, 1, 0 });
     try std.testing.expect(!std.mem.eql(u8, &h9.final(), &v2));
@@ -166,7 +169,14 @@ test "corpus NV05 rv64-m6-native/v2: the version identity hashes LOCAL_RELATIONS
     try std.testing.expectEqual(h10.final(), v2);
     try std.testing.expect(!std.mem.eql(u8, &v2, &Canon.versionIdentityV2(Canon.RUNGS, .native_gkr)));
     try std.testing.expect(!std.mem.eql(u8, &v2, &Canon.versionIdentity(Canon.RUNGS)));
-    try std.testing.expectEqual(v2, try Chain.versionIdentity(.m6_v2_strict));
+    // The served v2-strict identity additionally binds the generated rung
+    // table (R and its digest): a receiver built from another table refuses.
+    const served = try Chain.versionIdentity(.m6_v2_strict);
+    try std.testing.expectEqual(Canon.versionIdentityV2Table(Rungs.R, .strict_local, Chain.rungTableDigest()), served);
+    try std.testing.expect(!std.mem.eql(u8, &v2, &served));
+    var other = Chain.rungTableDigest();
+    other[0] ^= 1;
+    try std.testing.expect(!std.mem.eql(u8, &served, &Canon.versionIdentityV2Table(Rungs.R, .strict_local, other)));
     try std.testing.expectError(error.NativeChainMissing, Chain.versionIdentity(.flat));
 }
 test "corpus NV04 rv64-m6-native/v2: lambda_k (local GKR digest / marginals) is bound by rho under v2 exactly as under v1" {
@@ -192,7 +202,7 @@ test "corpus NV04 rv64-m6-native/v2: lambda_k (local GKR digest / marginals) is 
 test "corpus NV01 golden rv64-m6-native/v2: Zig version identity and every class structure equal the Python reference vectors" {
     const std = @import("std");
     const Canon = @import("word16_global_execution/services/native_schema/canonical.zig");
-    const Chain = @import("word16_global_execution/services/gkr_local/chain.zig");
+    const Reference = @import("word16_global_execution/services/native_schema/native_v2_reference_rungs.zig");
     const a = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, @embedFile("word16_global_execution/services/native_schema/native_v2_vectors.json"), .{});
     defer parsed.deinit();
@@ -212,14 +222,23 @@ test "corpus NV01 golden rv64-m6-native/v2: Zig version identity and every class
     for (root.get("cpu").?.array.items) |e| {
         const o = e.object;
         const fam: Canon.Family = @enumFromInt(@as(u32, @intCast(o.get("family").?.integer)));
-        try std.testing.expectEqual(try hexOf(o.get("structure_v2").?.string), try Chain.cpuClassStructure(fam, @intCast(o.get("rung").?.integer), flags));
+        const rung: u32 = @intCast(o.get("rung").?.integer);
+        const vector = for (Reference.CPU) |r| {
+            if (r.family == fam) break r.rungs[rung];
+        } else return error.TestReferenceFamilyMissing;
+        try std.testing.expectEqual(try hexOf(o.get("structure_v2").?.string), Canon.cpuStructureV2(fam, rung, vector, flags));
         n += 1;
     }
     for (root.get("truth").?.array.items) |e| {
         const o = e.object;
         const fam: Canon.Family = @enumFromInt(@as(u32, @intCast(o.get("family").?.integer)));
-        try std.testing.expectEqual(try hexOf(o.get("structure_v2").?.string), try Chain.truthClassStructure(fam, @intCast(o.get("rung").?.integer), @intCast(o.get("aux").?.integer)));
+        const rung: u32 = @intCast(o.get("rung").?.integer);
+        const aux: u32 = @intCast(o.get("aux").?.integer);
+        const log = for (Reference.TRUTH) |r| {
+            if (r.family == fam and r.aux == aux) break r.logs[rung];
+        } else return error.TestReferenceFamilyMissing;
+        try std.testing.expectEqual(try hexOf(o.get("structure_v2").?.string), Canon.structureDigestV2(@intFromEnum(fam), rung, &.{ 0, 1 }, &.{ log, aux }, 0));
         n += 1;
     }
-    try std.testing.expectEqual(@as(usize, 46), n); // every class of the R = 4 table
+    try std.testing.expectEqual(@as(usize, 46), n); // every class of the R = 4 reference table
 }
