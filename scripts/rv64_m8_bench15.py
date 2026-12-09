@@ -712,11 +712,15 @@ def live_basket(args):
     overlay = arm_environment('gpu-native', paths)
     overlay.update(STWO_RV64_M8_TRUTH_SPLIT='1', STWO_RV64_M8_OUTER_CLASS_PLAN='1')
     overlay.update(extra_environment(args.env))
+    if args.gpus == 2:
+        if args.guest_execution != 'cuda':
+            raise ValueError('two-device live proving requires CUDA guest execution')
+        overlay['STWO_RV64_GUEST_PEER_INGRESS'] = '1'
     environment = {**stack.arm_environment(preset, 'baseline', paths), **overlay}
     if environment['STWO_RV64_M8_GPU_NATIVE'] != '1' or 'STWO_RV64_GPU_HOST_RETAINED' in environment:
         raise ValueError('live benchmark requires the GPU-native scheduler and device-resident proofs')
     validate_service_environment(environment, paths, pins)
-    manifest = dict(source_root=str(ROOT), assets=paths, preset=preset, gpus=1, device_cap_bytes=args.device_cap_bytes,
+    manifest = dict(source_root=str(ROOT), assets=paths, preset=preset, gpus=args.gpus, device_cap_bytes=args.device_cap_bytes,
                     guest_execution=args.guest_execution)
     cmd, tag = stack.command(manifest, 'baseline', 0, stream, False, f'live-{time.time_ns()}', live_blocks=blocks)
     cmd.extend(['--quiet-mode', args.quiet_mode, '--receiver-workers', str(args.receiver_workers)])
@@ -732,10 +736,13 @@ def live_basket(args):
         print(json.dumps({'status': 'PREFLIGHT_PASSED', 'blocks': len(blocks), 'service_root': str(service_root)}))
         return
     hardware = subprocess.check_output(
-        ['nvidia-smi', '-i', '0', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
+        ['nvidia-smi', '-i', ','.join(map(str, range(args.gpus))), '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
         timeout=10, text=True).strip()
-    name, memory_mib = hardware.rsplit(',', 1)
-    config['gpu'] = dict(name=name.strip(), memory_mib=int(memory_mib))
+    devices = [line.rsplit(',', 1) for line in hardware.splitlines()]
+    if len(devices) != args.gpus:
+        raise ValueError('incomplete GPU inventory')
+    config['gpus'] = [dict(name=name.strip(), memory_mib=int(memory)) for name, memory in devices]
+    config['gpu'] = config['gpus'][0]
     atomic(args.out / 'config.json', config)
     with (args.out / 'service.log').open('w') as log:
         subprocess.run(cmd, cwd=ROOT, env=dict(stack.clean_environment(os.environ), RV64_M3_ROOT=str(service_root)),
@@ -743,9 +750,10 @@ def live_basket(args):
     validate_assets(paths, pins)
     if pin_workload(service_root / 'inputs', blocks, load(args.workload), guest_execution=args.guest_execution) != workload:
         raise RuntimeError('live workload changed during the run')
-    result = accepted_run(run, blocks, pins, args.quiet_mode == 'enforce', require_native=True,
+    result = accepted_run(run, blocks, pins, args.quiet_mode == 'enforce', require_native=True, devices=args.gpus,
                           guest_census=census if args.guest_execution == 'cuda' else None)
     result['gpu'] = config['gpu']
+    result['gpus'] = config['gpus']
     atomic(args.out / 'live.json', result)
     if args.compare_cpu:
         from scripts.rv64.rv64_live_service import compare_cpu
@@ -810,6 +818,7 @@ def main():
     r.add_argument('--smoke', action='store_true', help=f'one round on {SMOKE_BLOCK}, diagnostic quiet mode; walls unqualified')
     r.add_argument('--request-timeout', type=float, default=240)
     live = sub.add_parser('live', help='one GPU-native service with a fresh receiver for every root')
+    live.add_argument('--gpus', type=int, choices=(1, 2), default=1, help='GPUs cooperating on each ticket')
     live.add_argument('--assets', required=True, type=Path)
     live.add_argument('--workload', required=True, type=Path, help='per-block maintained guest execution census JSON')
     live.add_argument('--out', required=True, type=Path, help='new output directory')

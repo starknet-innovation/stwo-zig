@@ -140,9 +140,9 @@ def require_measurement_blocks(args):
     (scripts/rv64_m8_bench15.py) serves exactly one M3-basket block per service."""
     if getattr(args, "live", False):
         basket = {j["block"] for j in P.plan_template()["jobs"]}
-        if (args.gpus != 1 or args.warm or args.repeat not in (1, 2) or args.receive != "all" or
+        if (args.gpus not in (1, 2) or (args.gpus == 2 and getattr(args, "guest_execution", "cpu") != "cuda") or args.warm or args.repeat not in (1, 2) or args.receive != "all" or
                 not args.blocks or len(set(args.blocks)) != len(args.blocks) or not set(args.blocks) <= basket):
-            raise SystemExit("live benchmark requires one GPU, distinct pinned blocks, fresh receivers and no prewarming")
+            raise SystemExit("live benchmark requires one GPU or two CUDA guest GPUs, distinct pinned blocks, fresh receivers and no prewarming")
         return
     large = [block for block in args.blocks if block not in P.DEV_BLOCKS]
     if not large:
@@ -394,8 +394,8 @@ def daemon(args):
     tickets = None
     selection = plan["resident_environment"].setdefault("STWO_RV64_M8_GPU_NATIVE", "1")
     native_live = args.live and selection == "1"
-    if getattr(args, "guest_execution", "cpu") == "cuda" and (not native_live or args.gpus != 1):
-        raise ValueError("CUDA guest execution requires the single-device native live service")
+    if getattr(args, "guest_execution", "cpu") == "cuda" and (not native_live or args.gpus not in (1, 2)):
+        raise ValueError("CUDA guest execution requires a one- or two-device native live service")
     if args.live and not native_live:
         manifest, tickets = live_manifest(plan)
         (run / "admissions").mkdir()

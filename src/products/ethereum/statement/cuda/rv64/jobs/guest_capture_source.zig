@@ -63,6 +63,7 @@ pub const Source = struct {
     fixed_setup_bytes: usize,
     inputs_options: RequestInputs.Options = .{},
     guest: ?GuestDevice = null,
+    peer_ingress: bool = false,
     guest_executor: ?Guest.CaptureWorker = null,
     guest_binding: ?*CaptureBinding.Binding = null,
     /// One capture work pool per in-flight request (TLS-bound on its capture
@@ -129,7 +130,10 @@ pub const Source = struct {
         if (m.resources == .object) if (m.resources.object.get("guest_execution")) |mode| {
             if (mode != .string) return error.InvalidEthereumGuestExecutionMode;
             if (std.mem.eql(u8, mode.string, "cuda")) {
-                if (devices.len != 1) return error.CudaGuestRequiresOneDevice;
+                if (devices.len != 1) {
+                    if (devices.len != 2 or !std.process.hasEnvVarConstant("STWO_RV64_GUEST_PEER_INGRESS")) return error.CudaGuestRequiresOneDevice;
+                    self.peer_ingress = true;
+                }
                 if (libraries.ops.exec.circle_twiddles == null) return error.MissingTraceCommitSymbol;
                 if (!CPU.rv64_gkr_fixed_authority.usesRootIdentity(CPU.rv64_om31_security_candidate.configFor(self.profile)))
                     return error.UnsupportedCudaFixedAuthority;
@@ -373,6 +377,8 @@ pub const Source = struct {
                 evidence.state_readback_bytes += 4 * @sizeOf(u32);
                 if (state.memory_events != 0) evidence.state_readback_bytes += Guest.Service.result_words * @sizeOf(u32) + @sizeOf(Guest.Bulk.Result);
                 var loan = try session.loanCompact();
+                // A remote worker unpacks from its own copy of the records and seeds.
+                if (self.peer_ingress) loan.decoded = null;
                 loan.ram = inputs.ram;
                 loan.bulk = inputs.bulk;
                 loan.services = inputs.services;

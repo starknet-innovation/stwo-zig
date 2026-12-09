@@ -44,6 +44,7 @@ pub const Device = struct {
     symbols: Jobs.native_commit.Symbols,
     capacity: Jobs.api.SetupCapacity,
     tables: *const Tables,
+    peer: ?*Device = null,
     mutex: std.Thread.Mutex = .{},
     sealed: std.AutoHashMapUnmanaged([32]u8, FixedSeed.Sealed) = .empty,
     worker_epoch: u64 = 0,
@@ -78,6 +79,17 @@ pub const Device = struct {
     }
 
     pub fn sealEvaluations(self: *Device, a: std.mem.Allocator, columns: []const Column, descriptor: Fixed.CommitmentDescriptor, custody: [32]u8, source_beta: ?u32) !FixedSeed.Sealed {
+        const primary = try self.sealLocal(a, columns, descriptor, custody, source_beta);
+        if (self.peer) |peer| {
+            const replica = try peer.sealLocal(a, columns, descriptor, custody, source_beta);
+            if (primary.words != replica.words or !std.meta.eql(primary.key, replica.key) or
+                !std.meta.eql(primary.root, replica.root) or !std.meta.eql(primary.source_root, replica.source_root))
+                return error.FixedReplicaMismatch;
+        }
+        return primary;
+    }
+
+    fn sealLocal(self: *Device, a: std.mem.Allocator, columns: []const Column, descriptor: Fixed.CommitmentDescriptor, custody: [32]u8, source_beta: ?u32) !FixedSeed.Sealed {
         var timer = std.time.Timer.start() catch unreachable;
         var job = try FixedSeed.Job.initEvaluations(a, columns, descriptor, custody, &self.symbols, source_beta);
         defer job.deinit();
