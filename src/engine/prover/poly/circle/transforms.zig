@@ -497,6 +497,19 @@ pub fn interpolateIntoBufferWithTwiddles(
     if (!normalization_fused) scaleM31(coeffs, n_inv);
 }
 
+// Only the serial canonical batch has been qualified. Keep pooled,
+// small, noncanonical and non-AVX512 transforms on the existing path.
+fn wideBatch(comptime inverse: bool, batch: []const []M31, domain: CircleDomain, tree: M31TwiddleTree, pool: ?*WorkPool, scale: M31) bool {
+    const cpu = @import("builtin").cpu;
+    if (comptime cpu.arch != .x86_64 or !std.Target.x86.featureSetHas(cpu.features, .avx512f)) return false;
+    const log = domain.logSize() - @as(u32, if (inverse) 0 else 1);
+    const t = if (inverse) tree.itwiddles else tree.twiddles;
+    if (pool != null or log < 16 or log > 24 or !domain.isCanonic() or t.len < domain.size() / 2) return false;
+    for (batch) |col| if (col.len != domain.size()) return false;
+    for (batch) |col| @import("fft_wide.zig").transform(inverse, false, col, t, log, scale);
+    return true;
+}
+
 /// Interpolates a batch in place while sharing twiddle traversal.
 pub fn interpolateBuffersWithTwiddles(
     coeffs_batch: []const []M31,
@@ -556,6 +569,7 @@ pub fn interpolateBuffersWithTwiddlesWithPool(
     }
 
     const n_inv = M31.fromCanonical(@intCast(coeffs_batch[0].len)).inv() catch return PolyError.SingularSystem;
+    if (wideBatch(true, coeffs_batch, domain, twiddle_tree, pool, n_inv)) return;
     const line_log_size = domain.half_coset.logSize();
     const itwiddle_len = twiddle_tree.itwiddles.len;
     const fuse_bottom = line_log_size >= 3;
@@ -708,6 +722,7 @@ pub fn evaluateExtensionBuffersWithTwiddlesWithPool(
         }
         return evaluateBuffersWithTwiddles(values_batch, domain, twiddle_tree);
     }
+    if (wideBatch(false, values_batch, domain, twiddle_tree, pool, M31.one())) return;
     try evaluateBuffersTailLayers(values_batch, domain, twiddle_tree, 1, true, pool);
 }
 
