@@ -16,23 +16,23 @@ const Tree = tw.TwiddleTree([]F);
 fn view(t: Tree) tw.TwiddleTree([]const F) {
     return .init(t.root_coset, t.twiddles, t.itwiddles);
 }
-const Reference = struct {
+pub const Reference = struct {
     src: Domain,
     dst: Domain,
     a: Tree,
     b: Tree,
-    fn init(log: u32) !Reference {
+    pub fn init(log: u32) !Reference {
         const src = core.poly.circle.canonic.CanonicCoset.new(log).circleDomain();
         const dst = core.poly.circle.canonic.CanonicCoset.new(log + 1).circleDomain();
         var a = try tw.precomputeM31(alloc, src.half_coset);
         errdefer tw.deinitM31(alloc, &a);
         return .{ .src = src, .dst = dst, .a = a, .b = try tw.precomputeM31(alloc, dst.half_coset) };
     }
-    fn deinit(self: *Reference) void {
+    pub fn deinit(self: *Reference) void {
         tw.deinitM31(alloc, &self.a);
         tw.deinitM31(alloc, &self.b);
     }
-    fn run(self: *const Reference, input: []const F, out: []F) !void {
+    pub fn run(self: *const Reference, input: []const F, out: []F) !void {
         const low = out[0..input.len];
         @memcpy(low, input);
         try poly.interpolateIntoBufferWithTwiddles(low, self.src, view(self.a));
@@ -65,7 +65,7 @@ test "canonical extension agrees on basis vectors and dense inputs" {
     }
 }
 
-fn fill(input: []F, seed: u64) void {
+pub fn fill(input: []F, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed);
     for (input) |*v| v.* = F.fromU64(prng.random().int(u32));
 }
@@ -112,7 +112,7 @@ fn Newton(comptime n: usize) type {
 
 // Natural powers a*q^j visit the first half on even j and the conjugate
 // half in reverse on odd j. The buffers additionally use bit reversal.
-fn index(comptime n: usize, j: usize) usize {
+pub fn index(comptime n: usize, j: usize) usize {
     const pos = if (j % 2 == 0) j / 2 else n - 1 - j / 2;
     return @bitReverse(pos) >> (@bitSizeOf(usize) - @ctz(@as(usize, n)));
 }
@@ -201,7 +201,7 @@ fn Plan(comptime n: usize) type {
 }
 
 const Path = enum { circle, newton, fused, blocked };
-fn cpuNs() !u64 {
+pub fn cpuNs() !u64 {
     const t = try std.posix.clock_gettime(.THREAD_CPUTIME_ID);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
