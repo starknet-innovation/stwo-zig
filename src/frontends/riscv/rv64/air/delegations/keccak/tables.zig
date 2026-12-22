@@ -68,18 +68,18 @@ pub const Trace = struct {
         if (storage == .borrowed) try Storage.exclude(&.{.{ .values = storage.borrowed, .cells = n }}, std.mem.sliceAsBytes(counts));
         const fixed = try a.alloc(M, 7 * n);
         errdefer a.free(fixed);
-        @memset(fixed, M.zero());
         const multiplicities = try a.alloc(u32, n);
         errdefer a.free(multiplicities);
         const main = try storage.acquire(n);
         errdefer storage.release(main);
-        for (counts, 0..) |count, i| {
-            const r = physical(i, log);
+        for (multiplicities, counts) |*m, count| m.* = @intCast(count);
+        // Stream all eight destinations in physical order. Only the count read scatters.
+        for (main, 0..) |*out, r| {
+            const i = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
             const tuple = try tupleAt(policy, kind, i);
             for (tuple, 0..) |v, c| fixed[c * n + r] = v;
             fixed[6 * n + r] = M.fromCanonical(@intFromBool(i == 0));
-            main[r] = M.fromCanonical(@intCast(count));
-            multiplicities[i] = @intCast(count);
+            out.* = M.fromCanonical(multiplicities[i]);
         }
         return .{ .allocator = a, .kind = kind, .log_size = log, .fixed = fixed, .main = main, .main_allocator = storage.allocator(), .owns_main = storage == .owned, .multiplicities = multiplicities, .policy = policy };
     }

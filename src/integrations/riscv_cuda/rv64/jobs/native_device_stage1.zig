@@ -597,10 +597,7 @@ pub const WarmJob = struct {
             try s.upload(try p.buffer.slice(c.fixed.coefficient_cells + 8, 8), &c.spec.fixed_root);
         }
         // Twiddle towers (persistent, keyed by log inside each stage call).
-        const placeholders = try self.a.alloc(C.Input, c.main.shapes.len);
-        defer self.a.free(placeholders);
-        for (placeholders) |*i| i.* = .{ .device = @ptrFromInt(@alignOf(u32)) };
-        try self.main.stage(s, placeholders);
+        try self.main.stageDevice(s, c.main.shapes.len);
         try self.gkr.stageCommitted(s);
         try self.binding.stage(self.a, s);
     }

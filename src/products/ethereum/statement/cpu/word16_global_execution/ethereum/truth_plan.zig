@@ -125,6 +125,17 @@ pub fn keccakSingle(options: KeccakTruthOptions, calls: u32, max_log: u32) ?Kecc
     if (!options.uniform_throughput and clog <= max_log and (best == null or keccakTruthCells(.triple_v2, clog) <= keccakTruthCells(throughput, tlog))) best = .{ .calls = calls, .log = clog, .policy = .triple_v2 };
     return best;
 }
+// Price the same padding canonicalTruths installs. Keep raw logs on the
+// pieces so admission and unsupported-profile errors stay with their owners.
+fn plannedCells(o: KeccakTruthOptions, policy: KeccakPolicy, log: u32) u64 {
+    if (o.rung_bound and o.uniform_throughput) {
+        for (@import("stwo_riscv_cpu_integration").rv64_native_rungs.TRUTH) |entry| {
+            if (entry.family != .truth_keccak or entry.aux != W.keccakProfileWord(policy)) continue;
+            for (entry.logs) |height| if (height >= log) return keccakTruthCells(policy, height);
+        }
+    }
+    return keccakTruthCells(policy, log);
+}
 /// v3 truth sizing of a remainder of at most one full shard: the cheapest
 /// split into at most `depth` spans (each but the last a full throughput
 /// truth of some log >= 13), counting every proof's tables. Committed cells
@@ -134,7 +145,7 @@ pub fn keccakBestSplit(options: KeccakTruthOptions, calls: u32, max_log: u32, de
     if (keccakSingle(options, calls, max_log)) |piece| {
         best.pieces[0] = piece;
         best.len = 1;
-        best.cells = keccakTruthCells(piece.policy, piece.log);
+        best.cells = plannedCells(options, piece.policy, piece.log);
     }
     if (depth <= 1) return best;
     const throughput = options.throughput();
@@ -144,8 +155,8 @@ pub fn keccakBestSplit(options: KeccakTruthOptions, calls: u32, max_log: u32, de
         if (capacity == 0 or capacity >= calls) break;
         const rest = keccakBestSplit(options, calls - capacity, max_log, depth - 1);
         if (rest.len == 0) continue;
-        const cells = keccakTruthCells(throughput, log) + rest.cells;
-        if (cells < best.cells) {
+        const cells = plannedCells(options, throughput, log) + rest.cells;
+        if (cells < best.cells or (options.rung_bound and options.uniform_throughput and cells == best.cells and rest.len + 1 < best.len)) {
             best.cells = cells;
             best.pieces[0] = .{ .calls = capacity, .log = log, .policy = throughput };
             @memcpy(best.pieces[1..][0..rest.len], rest.pieces[0..rest.len]);
@@ -198,7 +209,17 @@ pub fn appendKeccakV3(a: std.mem.Allocator, out: *std.ArrayList(W.TruthDeclarati
             next = try std.math.add(u32, next, max_keccak);
             continue;
         }
-        const split = keccakBestSplit(options, remaining, leaf_log, if (options.coalesce_families) 1 else 3);
+        // Never buy padded-cell savings with extra recursive leaves. Keep
+        // the original declaration on ties to avoid needless class churn.
+        var raw = options;
+        raw.rung_bound = false;
+        var split = keccakBestSplit(raw, remaining, leaf_log, if (options.coalesce_families) 1 else 3);
+        if (options.rung_bound and options.uniform_throughput and split.len > 1) {
+            const candidate = keccakBestSplit(options, remaining, leaf_log, split.len);
+            var cost: u64 = 0;
+            for (split.pieces[0..split.len]) |piece| cost += plannedCells(options, piece.policy, piece.log);
+            if (candidate.cells < cost or (candidate.cells == cost and candidate.len < split.len)) split = candidate;
+        }
         if (split.len == 0) return error.EthereumTruthCapacityExceeded;
         for (split.pieces[0..split.len]) |piece| {
             try A.crypto.keccak.layout.validateGeometryFor(piece.policy.geometry(), piece.calls, next, piece.log);
@@ -301,43 +322,20 @@ pub fn truthsForServiceCounts(a: std.mem.Allocator, total: [ST.FAMILIES]u32, opt
     var out: std.ArrayList(W.TruthDeclaration) = .{};
     errdefer out.deinit(a);
     try appendKeccakSecp(a, &out, total[0..3].*, max_log, options);
-    // SHA-256: one compression per row plus a padding row; bounded log13 spans.
-    const sha256 = total[@intFromEnum(ST.Family.sha256)];
-    const capacity: u32 = (@as(u32, 1) << @intCast(@import("stwo_riscv_cpu_integration").rv64_execution.services.sha256.roster.MAX_LOG)) - 1;
-    var next: u32 = 1;
-    while (next <= sha256) {
-        const calls: u32 = @min(capacity, sha256 - next + 1);
-        try out.append(a, .{ .family = .sha256, .first_id = next, .calls = calls, .logs = .{ try A.crypto.sha256.layout.logSize(calls), 0 } });
-        next = try std.math.add(u32, next, calls);
-    }
-    // arith256_mod: one call per row plus a padding row (>= 256 rows for the
-    // local BYTE table); bounded log16 spans.
-    const arith = total[@intFromEnum(ST.Family.arith256_mod)];
-    const arith_capacity: u32 = (@as(u32, 1) << @intCast(@import("stwo_riscv_cpu_integration").rv64_execution.services.arith256.roster.MAX_LOG)) - 1;
-    next = 1;
-    while (next <= arith) {
-        const calls: u32 = @min(arith_capacity, arith - next + 1);
-        try out.append(a, .{ .family = .arith256_mod, .first_id = next, .calls = calls, .logs = .{ try A.crypto.arith256.layout.logSize(calls), 0 } });
-        next = try std.math.add(u32, next, calls);
-    }
-    // Curve/field families 5..11: one call per row plus a padding row
-    // (>= 256 rows for the local BYTE table); bounded log16 spans.
-    const CR = @import("stwo_riscv_cpu_integration").rv64_execution.services.curves.roster;
-    const curve_capacity: u32 = (@as(u32, 1) << @intCast(CR.MAX_LOG)) - 1;
-    for (total[ST.FIRST_CURVE..], 0..) |curve_total, c| {
-        const family: ST.Family = @enumFromInt(ST.FIRST_CURVE + c);
-        next = 1;
-        while (next <= curve_total) {
-            const calls: u32 = @min(curve_capacity, curve_total - next + 1);
-            try out.append(a, .{ .family = family, .first_id = next, .calls = calls, .logs = .{ try CR.logSize(ST.curveOp(family).?, calls), 0 } });
+    // SHA-256, modular arithmetic and curves all reserve one padding row.
+    for (ST.V3) |family| {
+        const count = total[@intFromEnum(family)];
+        const capacity = (@as(u32, 1) << @intCast(sourceMaxLog(family))) - 1;
+        var next: u32 = 1;
+        while (next <= count) {
+            const calls: u32 = @min(capacity, count - next + 1);
+            try out.append(a, .{ .family = family, .first_id = next, .calls = calls, .logs = try nonKeccakLogs(family, calls) });
             next = try std.math.add(u32, next, calls);
         }
     }
     return out.toOwnedSlice(a);
 }
-/// Producer geometry only: complete family spans start at1. Existing source
-/// receiver admission is applied before returning; capacity failure never
-/// silently restores a split roster. CPU geometry/authority is unchanged.
+/// Start each family at ID 1. Fail admission rather than silently splitting.
 pub fn oneTruthPerFamily(a: std.mem.Allocator, total: [@import("stwo_riscv_cpu_integration").rv64_services_types.FAMILIES]u32, options: KeccakTruthOptions) ![]W.TruthDeclaration {
     if (!options.v3) return error.OneTruthPerFamilyRequiresV3;
     var out: std.ArrayList(W.TruthDeclaration) = .empty;
@@ -361,21 +359,15 @@ pub fn oneTruthPerFamily(a: std.mem.Allocator, total: [@import("stwo_riscv_cpu_i
 /// Wire logs of one non-Keccak V3 truth over `calls` (the single-truth sizing
 /// of `oneTruthPerFamily`; source caps return OneTruthPerFamilySourceCapacity).
 pub fn nonKeccakLogs(family: @import("stwo_riscv_cpu_integration").rv64_services_types.Family, calls: u32) ![2]u32 {
-    return switch (family) {
-        .keccak => error.NotV3Truth,
-        .add, .double => .{ try SecpRow.logSize(if (family == .add) .add else .double, calls), SecpRow.PROFILE_WORD },
-        .sha256 => block: {
-            const log = try A.crypto.sha256.layout.logSize(calls);
-            if (log > @import("stwo_riscv_cpu_integration").rv64_execution.services.sha256.roster.MAX_LOG) return error.OneTruthPerFamilySourceCapacity;
-            break :block .{ log, 0 };
-        },
-        .arith256_mod => block: {
-            const log = try A.crypto.arith256.layout.logSize(calls);
-            if (log > @import("stwo_riscv_cpu_integration").rv64_execution.services.arith256.roster.MAX_LOG) return error.OneTruthPerFamilySourceCapacity;
-            break :block .{ log, 0 };
-        },
-        else => .{ try @import("stwo_riscv_cpu_integration").rv64_execution.services.curves.roster.logSize(ST.curveOp(family).?, calls), 0 },
+    const log = switch (family) {
+        .keccak => return error.NotV3Truth,
+        .add, .double => return .{ try SecpRow.logSize(if (family == .add) .add else .double, calls), SecpRow.PROFILE_WORD },
+        .sha256 => try A.crypto.sha256.layout.logSize(calls),
+        .arith256_mod => try A.crypto.arith256.layout.logSize(calls),
+        else => return .{ try @import("stwo_riscv_cpu_integration").rv64_execution.services.curves.roster.logSize(ST.curveOp(family).?, calls), 0 },
     };
+    if (log > sourceMaxLog(family)) return error.OneTruthPerFamilySourceCapacity;
+    return .{ log, 0 };
 }
 /// Source cap (roster MAX_LOG) of one V3 truth of `family`.
 pub fn sourceMaxLog(family: @import("stwo_riscv_cpu_integration").rv64_services_types.Family) u32 {
@@ -395,10 +387,7 @@ pub fn topRungLog(table: anytype, family: @import("stwo_riscv_cpu_integration").
     }
     return null;
 }
-/// The single coalesced truth of `family`, or null where the D2 profile
-/// refuses it: source capacity, V3 shape/geometry, or (rung_bound) no
-/// admissible canonical rung. The returned declaration is exactly the one
-/// `oneTruthPerFamily` emits.
+/// Return the single D2 declaration when capacity, shape and rung checks pass.
 pub fn admittedSingle(family: @import("stwo_riscv_cpu_integration").rv64_services_types.Family, calls: u32, rung_bound: bool) ?W.TruthDeclaration {
     const logs = nonKeccakLogs(family, calls) catch return null;
     const declaration = W.TruthDeclaration{ .family = family, .first_id = 1, .calls = calls, .logs = logs };
@@ -409,11 +398,8 @@ pub fn admittedSingle(family: @import("stwo_riscv_cpu_integration").rv64_service
     }
     return declaration;
 }
-/// Consecutive spans of `family` covering IDs 1..calls in order: full spans of
-/// 2^cap - 1 calls (one padding row each; cap = source MAX_LOG, also bounded
-/// by the family's top canonical rung when `rung_bound`), then the remainder
-/// at its own smallest log. Each span is an ordinary admitted V3 geometry
-/// (validated by the same `truthDeclaration` the single truth passes).
+/// Cover IDs 1..calls in order with admitted V3 spans. Reserve one padding
+/// row per span and size the tail at its smallest log.
 pub fn appendSplitFamily(a: std.mem.Allocator, out: *std.ArrayList(W.TruthDeclaration), family: @import("stwo_riscv_cpu_integration").rv64_services_types.Family, calls: u32, rung_bound: bool) !void {
     var cap = sourceMaxLog(family);
     if (rung_bound) {
@@ -423,15 +409,13 @@ pub fn appendSplitFamily(a: std.mem.Allocator, out: *std.ArrayList(W.TruthDeclar
     }
     const capacity: u32 = (@as(u32, 1) << @intCast(cap)) - 1;
     var next: u32 = 1;
-    var left = calls;
-    while (left > 0) {
-        const span = @min(capacity, left);
+    while (next <= calls) {
+        const span = @min(capacity, calls - next + 1);
         const logs = try nonKeccakLogs(family, span);
         const declaration = W.TruthDeclaration{ .family = family, .first_id = next, .calls = span, .logs = logs };
         try @import("stwo_riscv_cpu_integration").rv64_execution.services.scope.truthDeclaration(declaration);
         try out.append(a, declaration);
         next = try std.math.add(u32, next, span);
-        left -= span;
     }
 }
 /// Preserve Keccak's admitted bounded shards; combine each other family into
@@ -442,9 +426,7 @@ pub fn coalesceTruthFamilies(a: std.mem.Allocator, total: [@import("stwo_riscv_c
     errdefer out.deinit(a);
     try appendKeccakSecp(a, &out, .{ total[0], 0, 0 }, max_log, options);
     if (options.split_families) {
-        // Per family, in family order (the receiver's span order): the single
-        // admitted truth where the profile plans it today, bounded spans only
-        // where it refuses.
+        // Keep receiver order and split only if a single proof is inadmissible.
         for (std.enums.values(ST.Family)[1..], total[1..]) |family, calls| {
             if (calls == 0) continue;
             if (admittedSingle(family, calls, options.rung_bound)) |declaration| {
@@ -461,6 +443,22 @@ pub fn coalesceTruthFamilies(a: std.mem.Allocator, total: [@import("stwo_riscv_c
     return out.toOwnedSlice(a);
 }
 
+test "strict Keccak tails charge canonical padding before choosing recursive leaves" {
+    const strict = KeccakTruthOptions{ .v3 = true, .uniform_throughput = true, .rung_bound = true };
+    const p = strict.throughput();
+    const large = keccakBestSplit(strict, 15906, 18, 3);
+    try std.testing.expectEqual(1, large.len);
+    try std.testing.expectEqual(keccakTruthCells(p, 18), large.cells);
+    const small = keccakBestSplit(strict, 1261, 18, 3);
+    try std.testing.expectEqual(2, small.len);
+    try std.testing.expectEqual(2 * keccakTruthCells(p, 14), small.cells);
+    try std.testing.expectEqual(keccakTruthCells(p, 16), keccakBestSplit(strict, 1261, 18, 1).cells);
+    var tail: std.ArrayList(W.TruthDeclaration) = .empty;
+    defer tail.deinit(std.testing.allocator);
+    try appendKeccakV3(std.testing.allocator, &tail, .{ 3358, 0, 0 }, 18, strict);
+    try std.testing.expectEqual(1, tail.items.len);
+    try std.testing.expectEqual(3358, tail.items[0].calls);
+}
 test "resident Keccak pairs preserve exact ID coverage without widening a partial shard" {
     const a = std.testing.allocator;
     const o = KeccakTruthOptions{ .v3 = true, .uniform_throughput = true, .coalesce_families = true };

@@ -260,10 +260,8 @@ pub const Stage2 = struct {
             if (region.fresh) return error.TruthClassNotWarmed;
             self.fixed_tree.persistent = region;
         } else try self.fixed_tree.stage(s, self.fixed_inputs);
-        const inputs = try placeholders(self.a, @max(c.main_logs.len, c.inter_logs.len));
-        defer self.a.free(inputs);
-        try self.main_plan.stage(s, inputs[0..c.main_logs.len]);
-        try self.inter_plan.stage(s, inputs[0..c.inter_logs.len]);
+        try self.main_plan.stageDevice(s, c.main_logs.len);
+        try self.inter_plan.stageDevice(s, c.inter_logs.len);
         for (c.roles, 0..) |r, i| self.twiddles[i] = try I.stageTwiddles(self.a, s, r.interaction.log);
         try self.composition.stage(s);
         try self.composition.bindPcsTables(&self.pcs);
@@ -650,12 +648,6 @@ pub fn mainInputs(class: *const K.Class, buffer: api.DeviceBuffer, out: []C.Inpu
 
 pub fn statusVerdict(sym: *const Schema.Symbols, e: *api.Enqueue, status: api.DeviceBuffer, claims: ?api.DeviceBuffer, zero: ?api.DeviceBuffer, c: Schema.StatusConstants, verdict: api.DeviceBuffer) !void {
     try check(sym.status(e.ctx(), 0, status.ptr, if (claims) |b| b.ptr else null, if (zero) |b| b.ptr else null, &c, verdict.ptr));
-}
-
-pub fn placeholders(a: std.mem.Allocator, n: usize) ![]C.Input {
-    const inputs = try a.alloc(C.Input, n);
-    @memset(inputs, .{ .device = @ptrFromInt(@alignOf(u32)) });
-    return inputs;
 }
 
 pub fn tableOf(c: *const K.Class) Table {

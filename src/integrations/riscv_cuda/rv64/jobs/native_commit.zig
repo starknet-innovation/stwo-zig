@@ -129,19 +129,11 @@ pub const CommitPlan = struct {
         errdefer a.free(logs);
         const host_offsets = try a.alloc(usize, shapes.len);
         errdefer a.free(host_offsets);
-        for (order, 0..) |*i, k| i.* = k;
-        const Sort = struct {
-            s: []const Shape,
-            fn less(self: @This(), x: usize, y: usize) bool {
-                return self.s[x].log_size < self.s[y].log_size or (self.s[x].log_size == self.s[y].log_size and x < y);
-            }
-        };
-        std.mem.sort(usize, order, Sort{ .s = own }, Sort.less);
+        if (!@import("../trace_stream_plan.zig").orderByHeight(own, order, 3, 28 - beta)) return error.UnsupportedTraceCommitGeometry;
         var cells: usize = 0;
         var max_log: u32 = 0;
         for (order, logs) |original, *log| {
             const s = own[original];
-            if (s.log_size < 3 or s.log_size + beta > 28) return error.UnsupportedTraceCommitGeometry;
             offsets[original] = cells;
             cells = try std.math.add(usize, cells, @as(usize, 1) << @intCast(s.log_size));
             max_log = @max(max_log, s.log_size);
@@ -166,27 +158,36 @@ pub const CommitPlan = struct {
     }
     /// Phase-1 arena words (logs + staged host columns); twiddles are persistent.
     pub fn stagedWords(self: *const CommitPlan, host_words: usize) usize {
-        return self.logs.len + host_words + if (self.beta == 1) 0 else 7 * self.logs.len + 64;
+        return host_words + if (self.beta == 1) self.logs.len else 7 * self.logs.len + 64;
     }
-    /// Phase 1: class twiddles (persistent, keyed by eval log), the log vector
-    /// and every host-encoded column (`inputs[i].host`, original order).
-    pub fn stage(self: *CommitPlan, s: *api.Stager, inputs: []const Input) !void {
-        if (inputs.len != self.shapes.len) return error.TraceCommitInputCount;
+    /// All-device commits need no placeholder host inputs or offsets.
+    pub fn stageDevice(self: *CommitPlan, s: *api.Stager, columns: usize) !void {
+        if (columns != self.shapes.len) return error.TraceCommitInputCount;
         const tw = try s.persistent(Circle.pairKey(self.eval_log), self.twiddleWords());
         if (tw.fresh and self.require_warm) return error.GpuNativeTwiddlesNotWarmed;
         if (tw.fresh) try Circle.fill(self.a, s, tw.buffer, self.eval_log, .both);
         self.twiddles = tw.buffer;
-        const logs = try s.alloc(self.logs.len);
-        try s.upload(logs, self.logs);
-        self.logs_device = logs;
+        self.host_staged = null;
+        try self.stageLayout(s);
+    }
+    fn stageLayout(self: *CommitPlan, s: anytype) !void {
         self.placement = s.placement;
-        if (self.beta != 1) {
+        if (self.beta == 1) {
+            const logs = try s.alloc(self.logs.len);
+            try s.upload(logs, self.logs);
+            self.logs_device = logs;
+        } else {
             const words = try s.pinned(7 * self.logs.len);
             self.addressedDescriptors(s.placement, words);
             const d = try s.alloc(words.len);
             try s.upload(d, words);
             self.descriptors_device = d;
+            // Compact LDE reads the same sorted logs as the addressed tail.
+            self.logs_device = try d.slice(6 * self.logs.len, self.logs.len);
         }
+    }
+    pub fn stage(self: *CommitPlan, s: *api.Stager, inputs: []const Input) !void {
+        try self.stageDevice(s, inputs.len);
         var host_words: usize = 0;
         for (inputs, self.shapes, self.host_offsets) |input, shape, *offset| {
             offset.* = host_words;
@@ -194,7 +195,6 @@ pub const CommitPlan = struct {
             if (input.host.len != @as(usize, 1) << @intCast(shape.log_size)) return error.InvalidTraceCommitInput;
             host_words += input.host.len;
         }
-        self.host_staged = null;
         if (host_words != 0) {
             const staged = try s.alloc(host_words);
             for (inputs, self.host_offsets) |input, offset| if (input.device == null) try s.upload(try staged.slice(offset, input.host.len), input.host);
@@ -523,6 +523,35 @@ test "commit plan sorts by height stably and lays out the compact coefficient im
     try std.testing.expectEqual(@as(u32, 6), plan.eval_log);
     try std.testing.expectEqual(@as(usize, (2 * 64 - 1) * 8), plan.tree_words);
     try std.testing.expectError(error.UnsupportedTraceCommitGeometry, CommitPlan.init(std.testing.allocator, &.{.{ .log_size = 5, .encoding = .coefficients }}, 5));
+}
+
+test "compact and addressed LDE share a single staged log vector" {
+    const Stage = struct {
+        placement: api.Placement,
+        host: [14]u32 = undefined,
+        device: [14]u32 = undefined,
+        uploads: usize = 0,
+        fn alloc(self: *@This(), n: usize) !api.DeviceBuffer {
+            return .{ .ptr = &self.device, .words = n };
+        }
+        fn pinned(self: *@This(), n: usize) ![]u32 {
+            return self.host[0..n];
+        }
+        fn upload(self: *@This(), dst: api.DeviceBuffer, src: []const u32) !void {
+            @memcpy(dst.ptr[0..dst.words], src);
+            self.uploads += 1;
+        }
+    };
+    for (1..5) |beta| for ([_]api.Placement{ .top, .bottom }) |placement| {
+        var plan = try CommitPlan.init(std.testing.allocator, &.{ .{ .log_size = 5, .encoding = .evaluations }, .{ .log_size = 3, .encoding = .coefficients } }, @intCast(beta));
+        defer plan.deinit();
+        var s = Stage{ .placement = placement };
+        try plan.stageLayout(&s);
+        try std.testing.expectEqual(1, s.uploads);
+        const logs = plan.logs_device.?;
+        try std.testing.expectEqualSlices(u32, &.{ 3, 5 }, logs.ptr[0..logs.words]);
+        if (beta > 1) try std.testing.expect(logs.ptr == plan.descriptors_device.?.ptr + 12);
+    };
 }
 
 test "beta 2 descriptors address coefficients and evaluations from the lower buffer per placement" {

@@ -178,7 +178,7 @@ fn words(a: std.mem.Allocator, owned: *std.ArrayListUnmanaged([]u32), n: usize) 
     return out;
 }
 
-/// Compact input words per call (rv64/truth_source.zig compactInputs).
+/// Compact input words per call in the device witness ABI.
 pub fn compactWordsPerCall(truth: Truth) !usize {
     return switch (truth) {
         .keccak => 50,
@@ -617,8 +617,7 @@ fn fixedIdentity(columns: []const FixedColumn, log_blowup: u32) ![32]u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Compact inputs (host packing of the captured advice; rv64/truth_source.zig
-// compactInputs, byte for byte).
+// Compact inputs shared by the resident source and native job paths.
 // ---------------------------------------------------------------------------
 pub const Advice = @typeInfo(@FieldType(S.Prepare, "advice")).pointer.child;
 
@@ -631,9 +630,25 @@ const CompactWriter = struct {
     written: usize = 0,
 
     fn append(self: *CompactWriter, calls: anytype) void {
-        const start = @max(self.begin, self.offset);
-        const stop = @min(self.end, self.offset + calls.len);
-        if (start < stop) for (calls[start - self.offset .. stop - self.offset]) |*call| {
+        if (self.offset >= self.end) return;
+        const offset = self.offset;
+        self.offset += calls.len;
+        const start = @max(self.begin, offset);
+        const stop = @min(self.end, self.offset);
+        if (start >= stop) return;
+        const span = calls[start - offset .. stop - offset];
+        // Sponge inputs are dense arrays. Only copy whole states on little
+        // endian hosts. Packets with trailing fields still use the scalar ABI.
+        const Item = @TypeOf(span[0]);
+        if (comptime @typeInfo(Item) == .array and @import("builtin").cpu.arch.endian() == .little) {
+            if (@sizeOf(Item) == self.per_call * 4) {
+                const dst = self.output[self.written * self.per_call ..][0 .. span.len * self.per_call];
+                @memcpy(std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(span));
+                self.written += span.len;
+                return;
+            }
+        }
+        for (span) |*call| {
             const values = if (@typeInfo(@TypeOf(call.*)) == .array) call else &call.before;
             const dst = self.output[self.written * self.per_call ..][0..self.per_call];
             for (values[0 .. self.per_call / 2], 0..) |value, i| {
@@ -641,8 +656,7 @@ const CompactWriter = struct {
                 dst[2 * i + 1] = @truncate(value >> 32);
             }
             self.written += 1;
-        };
-        self.offset += calls.len;
+        }
     }
 };
 
@@ -688,6 +702,17 @@ test "truth compact ingress reads only its span across packet and sponge chunks"
     writer.append(sponge[0..]);
     try std.testing.expectEqual(@as(usize, 3), writer.written);
     try std.testing.expectEqualSlices(u32, &.{ 0x34, 0x12, 6, 0, 8, 0 }, &output);
+}
+
+test "compact ingress copies only complete dense states within the requested range" {
+    const states = [_][2]u64{ .{ 3, 4 }, .{ 0x11223344_55667788, 9 }, .{ 11, 12 }, .{ 13, 14 } };
+    var output: [8]u32 = @splat(0);
+    var writer = CompactWriter{ .output = &output, .per_call = 4, .begin = 1, .end = 3 };
+    writer.append(states[0..2]);
+    writer.append(states[2..]);
+    writer.append(states[0..]);
+    try std.testing.expectEqual(2, writer.written);
+    try std.testing.expectEqualSlices(u32, &.{ 0x55667788, 0x11223344, 9, 0, 11, 0, 12, 0 }, &output);
 }
 
 test "truth class is fully analyzed" {

@@ -232,10 +232,6 @@ const enqueueWitness = @import("truth_stage2_job.zig").enqueueWitness;
 
 const statusVerdict = @import("truth_stage2_job.zig").statusVerdict;
 
-/// Placeholder device inputs for `CommitPlan.stage` (every column is a device
-/// view at enqueue).
-const placeholders = @import("truth_stage2_job.zig").placeholders;
-
 // ---------------------------------------------------------------------------
 // Stage 1
 // ---------------------------------------------------------------------------
@@ -316,9 +312,7 @@ pub const Stage1 = struct {
     pub fn stage(self: *Stage1, s: *api.Stager) !void {
         const b = try stageCompact(s, self.compact, self.compact_device);
         self.staged_compact = b;
-        const inputs = try placeholders(self.a, self.class.main_logs.len);
-        defer self.a.free(inputs);
-        try self.main_plan.stage(s, inputs);
+        try self.main_plan.stageDevice(s, self.class.main_logs.len);
         try self.span.open(self.timing);
     }
     pub fn enqueue(self: *Stage1, e: *api.Enqueue) !void {

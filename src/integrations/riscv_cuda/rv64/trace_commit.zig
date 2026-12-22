@@ -423,14 +423,7 @@ const Job = struct {
         defer a.free(order);
         const offsets = try a.alloc(usize, r.columns.len);
         defer a.free(offsets);
-        for (order, 0..) |*i, k| i.* = k;
-        const Sort = struct {
-            columns: []const D.TraceColumn,
-            fn less(s: @This(), x: usize, y: usize) bool {
-                return s.columns[x].log_size < s.columns[y].log_size or (s.columns[x].log_size == s.columns[y].log_size and x < y);
-            }
-        };
-        std.mem.sort(usize, order, Sort{ .columns = r.columns }, Sort.less);
+        if (!StreamPlan.orderByHeight(r.columns, order, 0, 28 - beta)) return error.InvalidTraceCommitRequest;
         var coefficient_cells: usize = 0;
         var max_log: u32 = 0;
         for (order) |original| {

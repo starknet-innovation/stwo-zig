@@ -59,11 +59,8 @@ pub const Job = struct {
             if (c.source_fixed_root != null) return error.TruthClassNotWarmed;
             try self.fixed.stage(s, self.inputs);
         }
-        const inputs = try self.a.alloc(C.Input, @max(c.main_logs.len, c.inter_logs.len));
-        defer self.a.free(inputs);
-        @memset(inputs, .{ .device = @ptrFromInt(@alignOf(u32)) });
-        try self.main.stage(s, inputs[0..c.main_logs.len]);
-        try self.inter.stage(s, inputs[0..c.inter_logs.len]);
+        try self.main.stageDevice(s, c.main_logs.len);
+        try self.inter.stageDevice(s, c.inter_logs.len);
         try self.composition.stage(s);
         for (c.roles) |r| _ = try I.stageTwiddles(self.a, s, r.interaction.log);
         const od = try s.persistent(c.oods.key(c.key), c.oods.words.len);
