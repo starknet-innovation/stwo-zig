@@ -57,18 +57,24 @@ pub fn logSizeFor(geometry: Geometry, calls: usize) !u32 {
 /// is independent of honest host-generated counters and precedes allocation.
 pub const LookupMass = struct { chi: u64 = 0, xor5: u64 = 0, io: u64 = 0, bytes: u64 = 0 };
 pub fn lookupMass(calls: usize) !LookupMass {
+    return massFor(.triple_v2, calls);
+}
+fn massFor(comptime policy: @import("batch_policy.zig").Policy, calls: usize) !LookupMass {
     const slots: u64 = @intCast(try std.math.divCeil(usize, calls, 2));
     return .{
-        .chi = std.math.mul(u64, slots, 24 * 1600) catch return error.KeccakLookupMassExceeded,
-        .xor5 = std.math.mul(u64, slots, 24 * 320) catch return error.KeccakLookupMassExceeded,
+        .chi = std.math.mul(u64, slots, 24 * policy.chiLookups()) catch return error.KeccakLookupMassExceeded,
+        .xor5 = std.math.mul(u64, slots, 24 * policy.xor5Lookups()) catch return error.KeccakLookupMassExceeded,
         .io = std.math.mul(u64, @intCast(calls), 2 * 25) catch return error.KeccakLookupMassExceeded,
     };
 }
 pub fn admitRoster(component_calls: []const usize, byte_request_counts: []const u64) !LookupMass {
+    return admitFor(.triple_v2, component_calls, byte_request_counts);
+}
+fn admitFor(comptime policy: @import("batch_policy.zig").Policy, component_calls: []const usize, byte_request_counts: []const u64) !LookupMass {
     const modulus = @import("stwo_core").fields.m31.Modulus;
     var total = LookupMass{};
     for (component_calls) |calls| {
-        const mass = try lookupMass(calls);
+        const mass = try massFor(policy, calls);
         total.chi = std.math.add(u64, total.chi, mass.chi) catch return error.KeccakLookupMassExceeded;
         total.xor5 = std.math.add(u64, total.xor5, mass.xor5) catch return error.KeccakLookupMassExceeded;
         total.io = std.math.add(u64, total.io, mass.io) catch return error.KeccakLookupMassExceeded;
@@ -86,25 +92,10 @@ pub fn admitRoster(component_calls: []const usize, byte_request_counts: []const 
 /// Each table row's multiplicity is bounded by its bus mass, so mass < p
 /// rules out multiplicity wrap; the compact bound already implies this one.
 pub fn lookupMassThroughput(calls: usize) !LookupMass {
-    const slots: u64 = @intCast(try std.math.divCeil(usize, calls, 2));
-    const P = @import("batch_policy.zig");
-    return .{
-        .chi = std.math.mul(u64, slots, 24 * P.THROUGHPUT_CHI) catch return error.KeccakLookupMassExceeded,
-        .xor5 = std.math.mul(u64, slots, 24 * P.THROUGHPUT_XOR5) catch return error.KeccakLookupMassExceeded,
-        .io = std.math.mul(u64, @intCast(calls), 2 * 25) catch return error.KeccakLookupMassExceeded,
-    };
+    return massFor(.throughput_v1, calls);
 }
 pub fn admitThroughputRoster(component_calls: []const usize) !LookupMass {
-    const modulus = @import("stwo_core").fields.m31.Modulus;
-    var total = LookupMass{};
-    for (component_calls) |calls| {
-        const mass = try lookupMassThroughput(calls);
-        total.chi = std.math.add(u64, total.chi, mass.chi) catch return error.KeccakLookupMassExceeded;
-        total.xor5 = std.math.add(u64, total.xor5, mass.xor5) catch return error.KeccakLookupMassExceeded;
-        total.io = std.math.add(u64, total.io, mass.io) catch return error.KeccakLookupMassExceeded;
-        if (total.chi >= modulus or total.xor5 >= modulus or total.io >= modulus) return error.KeccakLookupMassExceeded;
-    }
-    return total;
+    return admitFor(.throughput_v1, component_calls, &.{});
 }
 pub fn validateGeometry(calls: usize, first_id: u32, log: u32) !void {
     return validateGeometryFor(.pair29, calls, first_id, log);

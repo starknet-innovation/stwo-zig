@@ -240,7 +240,6 @@ pub const InstalledCache = struct {
     }
 };
 
-
 pub const InstallTiming = struct {
     preprocessed_ns: u64 = 0,
     fixed_commit_ns: u64 = 0,

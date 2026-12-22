@@ -7,7 +7,7 @@ const L = @import("layout.zig");
 const Column = @import("stwo_prover_engine").air.accumulation.ColumnAccumulator;
 const M = core.fields.m31.M31;
 const F = E.PackedBase;
-const S = E.PackedSecure;
+const rows = @import("../packed_rows.zig");
 const LANES = E.LANES;
 
 pub fn evaluate(component: *const C.Component, columns: []const []const M, start: usize, end: usize, inverses: []const M, output: *Column) !void {
@@ -25,7 +25,7 @@ pub fn evaluate(component: *const C.Component, columns: []const []const M, start
         var values: [256]F = undefined;
         var pm: [66]F = @splat(F.zero());
         var pi: [116]F = @splat(F.zero());
-        for (columns, 0..) |column, i| values[i] = load(column, begin, count);
+        for (columns, 0..) |column, i| values[i] = rows.load(column, begin, count);
         var indices: [LANES]usize = undefined;
         for (indices[0..count], 0..) |*index, i| index.* = core.utils.previousBitReversedCircleDomainIndex(begin + i, component.log_size, component.log_size + 1);
         for (1..3) |tree| {
@@ -42,36 +42,6 @@ pub fn evaluate(component: *const C.Component, columns: []const []const M, start
         std.debug.assert(sink.count == component.nConstraints());
         var denominators: [LANES]M = @splat(M.zero());
         for (denominators[0..count], 0..) |*value, lane| value.* = inverses[(begin + lane) >> @intCast(component.log_size)];
-        accumulate(output, begin, count, accumulator.accumulation.mulBase(F.fromLanes(denominators)));
-    }
-}
-fn load(column: []const M, start: usize, count: usize) F {
-    if (count == LANES) return F.load(column.ptr + start);
-    var values: [LANES]M = @splat(M.zero());
-    @memcpy(values[0..count], column[start..][0..count]);
-    return F.fromLanes(values);
-}
-fn accumulate(output: *Column, start: usize, count: usize, value: S) void {
-    const coordinates = value.coordinates();
-    if (output.next_fresh_index) |next| {
-        if (next == start) {
-            for (output.col.columns, coordinates) |column, coordinate| {
-                if (count == LANES) {
-                    coordinate.store(column.ptr + start);
-                } else {
-                    for (0..count) |i| column[start + i] = coordinate.lane(i);
-                }
-            }
-            output.next_fresh_index = start + count;
-            return;
-        }
-        output.next_fresh_index = null;
-    }
-    for (output.col.columns, coordinates) |column, coordinate| {
-        if (count == LANES) {
-            F.load(column.ptr + start).add(coordinate).store(column.ptr + start);
-        } else {
-            for (0..count) |i| column[start + i] = column[start + i].add(coordinate.lane(i));
-        }
+        rows.accumulate(output, begin, count, accumulator.accumulation.mulBase(F.fromLanes(denominators)));
     }
 }

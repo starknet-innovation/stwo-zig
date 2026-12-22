@@ -1,16 +1,15 @@
-//! Post-construction native lookup counts. One retained tuple/index authority
-//! feeds private worker histograms; only a completely checked merge is returned.
+//! Compact and throughput histograms share the row gate, checked keys and
+//! private worker merge. Only the compact profile stores its bins inline.
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("stwo_core");
 const engine = @import("stwo_prover_engine");
 const Shared = @import("../../providers/native_fill.zig");
 const M = core.fields.m31.M31;
-const L = @import("layout.zig");
 const T = @import("trace.zig");
 const physical = @import("../../witness.zig").physical;
-const tables = @import("stwo_riscv_precompiles").air.keccakf_tables;
-const tuple_algebra = @import("stwo_riscv_precompiles").air.keccakf_lookup_tuples;
+const E = @import("equations.zig");
+const Indices = @import("packed_row.zig").Indices;
 const work = engine.work_pool;
 pub const HISTOGRAM_BYTES_PER_WORKER: usize = (8192 + 1024) * @sizeOf(u64);
 pub const Profile = struct { workers: usize = 1, round_rows: u64 = 0, chi_queries: u64 = 0, xor5_queries: u64 = 0 };
@@ -26,89 +25,13 @@ pub const Counts = struct {
     }
     /// Explicit serial control uses the same row/tuple/index computation.
     pub fn serial(trace: *const T.Trace) !Counts {
-        try trace.validateMetadata();
-        return serialValidated(trace);
-    }
-    fn serialValidated(trace: *const T.Trace) !Counts {
-        var result = Counts{};
-        try addRange(trace, 0, trace.metadata.len, &result.chi, &result.xor5);
-        return result;
+        return fromTraceWithOptions(trace, .{});
     }
     fn countImpl(trace: *const T.Trace, options: Options, fail_after: ?usize) !Counts {
         try trace.validateMetadata();
-        if (options.profile) |p| p.* = .{};
-        const n: usize = trace.metadata.len;
-        const workers = if (options.pool) |p| @min(p.workerCount(), @max(1, n / 4096)) else 1;
-        if (workers == 1) {
-            const result = try serialValidated(trace);
-            if (options.profile) |p| {
-                for (result.chi) |v| p.chi_queries += v;
-                for (result.xor5) |v| p.xor5_queries += v;
-                p.round_rows = p.chi_queries / L.STATE;
-            }
-            return result;
-        }
-        // This scan preserves the existing native gate exactly, including
-        // arbitrary retained flags/fixed values used by adversarial controls.
-        var active_rows: u64 = 0;
-        for (0..n) |logical| {
-            if (trace.metadata[logical].flags & 1 == 0) continue;
-            const r = physical(logical, trace.log_size);
-            for (0..24) |round| if (!trace.fixed[(2 + round) * trace.size() + r].isZero()) {
-                active_rows += 1;
-                break;
-            };
-        }
-        const mass: [2]u64 = .{ try std.math.mul(u64, active_rows, L.STATE), try std.math.mul(u64, active_rows, L.PARITY) };
-        if (options.profile) |p| p.* = .{ .workers = workers, .round_rows = active_rows, .chi_queries = mass[0], .xor5_queries = mass[1] };
-        if (active_rows == 0) {
-            if (options.profile) |p| p.workers = 1;
-            return .{};
-        }
-        var failure = std.atomic.Value(u16).init(0);
-        const context = CountContext{ .trace = trace, .failure = &failure };
         var result = Counts{};
-        const a = options.allocator orelse trace.allocator;
-        const produced = if (comptime builtin.is_test) if (fail_after) |after|
-            Shared.testing.failSubmission(Adapter, a, context, n, .{ &result.chi, &result.xor5 }, mass, options.pool.?, after)
-        else
-            Shared.fill(Adapter, a, context, n, .{ &result.chi, &result.xor5 }, mass, options.pool) else Shared.fill(Adapter, a, context, n, .{ &result.chi, &result.xor5 }, mass, options.pool);
-        produced catch |err| {
-            if (failure.load(.acquire) != 0) return @errorFromInt(failure.load(.acquire));
-            if (err == error.WorkerBudgetUnavailable) {
-                if (options.profile) |p| p.workers = 1;
-                return serialValidated(trace);
-            }
-            return err;
-        };
-        if (failure.load(.acquire) != 0) return @errorFromInt(failure.load(.acquire));
+        try countInto(false, trace, .{ &result.chi, &result.xor5 }, options, fail_after);
         return result;
-    }
-    fn addRange(trace: *const T.Trace, start: usize, end: usize, chi: []u64, xor5: []u64) !void {
-        const n = trace.size();
-        for (start..end) |logical| {
-            const r = physical(logical, trace.log_size);
-            var selectors: [24]M = undefined;
-            var active = false;
-            for (&selectors, 0..) |*s, i| {
-                s.* = trace.fixed[(2 + i) * n + r];
-                active = active or !s.isZero();
-            }
-            active = active and (trace.metadata[logical].flags & 1 != 0);
-            if (!active) continue;
-            const main = try trace.metadataRow(logical);
-            const next = try trace.metadataRow((logical + 1) % n);
-            for (0..L.STATE) |event| {
-                const tuple = tuple_algebra.chi(M, main[0..L.STATE], main[L.STATE..L.ACTIVE_A], next[0..L.STATE], &selectors, event);
-                const index = try tables.index(.chi, &tuple);
-                chi[index] += 1;
-            }
-            for (0..L.PARITY) |event| {
-                const tuple = tuple_algebra.xor5(M, main[0..L.STATE], main[L.STATE..L.ACTIVE_A], event);
-                const index = try tables.index(.xor5, &tuple);
-                xor5[index] += 1;
-            }
-        }
     }
     pub const testing = if (builtin.is_test) struct {
         pub fn failSubmission(trace: *const T.Trace, options: Options, after: usize) !Counts {
@@ -116,14 +39,70 @@ pub const Counts = struct {
         }
     } else struct {};
 };
-const CountContext = struct { trace: *const T.Trace, failure: *std.atomic.Value(u16) };
-const Adapter = struct {
-    pub const BINS = [_]usize{ 8192, 1024 };
-    pub const Context = CountContext;
-    pub fn prepare(_: Context) void {}
-    pub fn rows(context: Context, start: usize, end: usize, counts: []u64) void {
-        Counts.addRange(context.trace, start, end, counts[0..8192], counts[8192..]) catch |err| {
-            _ = context.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
-        };
+
+/// The caller validates the metadata and supplies zeroed bins. A leased wave
+/// publishes only after joining and checking the total for both tables.
+pub fn countInto(comptime throughput: bool, trace: *const T.Trace, bins: [2][]u64, options: Options, fail_after: ?usize) !void {
+    const A = Adapter(throughput);
+    const policy = comptime if (throughput) E.BatchPolicy.throughput_v1 else E.BatchPolicy.triple_v2;
+    if (options.profile) |p| p.* = .{};
+    const n = trace.metadata.len;
+    const workers = if (options.pool) |p| @min(p.workerCount(), @max(1, n / 4096)) else 1;
+    // Any nonzero selector activates counting, even for noncanonical
+    // retained flags/fixed values. LogUp separately uses the selector sum.
+    var active_rows: u64 = 0;
+    for (0..n) |logical| active_rows += @intFromBool(activeSelectors(trace, logical) != null);
+    const mass = [2]u64{ try std.math.mul(u64, active_rows, policy.chiLookups()), try std.math.mul(u64, active_rows, policy.xor5Lookups()) };
+    if (active_rows == 0) return;
+    if (options.profile) |p| p.* = .{ .workers = workers, .round_rows = active_rows, .chi_queries = mass[0], .xor5_queries = mass[1] };
+    if (workers == 1) return A.addRange(trace, 0, n, bins);
+    var failure = std.atomic.Value(u16).init(0);
+    const context = A.Context{ .trace = trace, .failure = &failure };
+    const a = options.allocator orelse trace.allocator;
+    const produced = if (builtin.is_test and fail_after != null)
+        Shared.testing.failSubmission(A, a, context, n, bins, mass, options.pool.?, fail_after.?)
+    else
+        Shared.fill(A, a, context, n, bins, mass, options.pool);
+    produced catch |err| {
+        if (failure.load(.acquire) != 0) return @errorFromInt(failure.load(.acquire));
+        if (err != error.WorkerBudgetUnavailable) return err;
+        if (options.profile) |p| p.workers = 1;
+        for (bins) |values| @memset(values, 0);
+        return A.addRange(trace, 0, n, bins);
+    };
+    if (failure.load(.acquire) != 0) return @errorFromInt(failure.load(.acquire));
+}
+
+fn activeSelectors(trace: *const T.Trace, logical: usize) ?[24]M {
+    if (trace.metadata[logical].flags & 1 == 0) return null;
+    const r = physical(logical, trace.log_size);
+    var selectors: [24]M = undefined;
+    var active = false;
+    for (&selectors, 0..) |*s, i| {
+        s.* = trace.fixed[(2 + i) * trace.size() + r];
+        active = active or !s.isZero();
     }
-};
+    return if (active) selectors else null;
+}
+fn Adapter(comptime throughput: bool) type {
+    const policy = if (throughput) E.BatchPolicy.throughput_v1 else E.BatchPolicy.triple_v2;
+    return struct {
+        pub const BINS = [_]usize{ 1 << policy.tableLog(.chi), 1 << policy.tableLog(.xor5) };
+        pub const Context = struct { trace: *const T.Trace, failure: *std.atomic.Value(u16) };
+        pub fn prepare(_: Context) void {}
+        pub fn rows(context: Context, start: usize, end: usize, counts: []u64) void {
+            addRange(context.trace, start, end, .{ counts[0..BINS[0]], counts[BINS[0]..] }) catch |err| {
+                _ = context.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
+            };
+        }
+        fn addRange(trace: *const T.Trace, start: usize, end: usize, bins: [2][]u64) !void {
+            var keys: Indices(throughput) = undefined;
+            for (start..end) |logical| {
+                const selectors = activeSelectors(trace, logical) orelse continue;
+                try keys.fill(trace, logical, &selectors);
+                for (keys.chi) |index| bins[0][index] += 1;
+                for (keys.xor5) |index| bins[1][index] += 1;
+            }
+        }
+    };
+}
