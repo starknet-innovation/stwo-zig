@@ -82,22 +82,38 @@ __global__ void __launch_bounds__(STWO_T6_SUBTREE_BLOCK) subtree_levels_kernel(
     }
 }
 
-// All remaining layers of a small subtree in one CTA: layer sizes halve and
-// every layer is separated by a block barrier (global writes of the block are
-// visible to the block after __syncthreads). `outputs` is the contiguous run
-// of layers that follows `previous`.
+// Only cross-warp layers need a block barrier. Within the last warp
+// publish each level for openings, then forward both children in registers.
 template <bool Prefixed>
 __global__ void __launch_bounds__(STWO_T6_TAIL_BLOCK) fused_tail_kernel(
     const Hash *previous, uint32_t previous_size, Hash *outputs) {
-    Hash *next = outputs;
-    for (uint32_t size = previous_size; size > 1; size >>= 1) {
-        const uint32_t next_size = size >> 1;
-        for (uint32_t i = threadIdx.x; i < next_size; i += blockDim.x)
-            store_hash(next + i, hash_children_for<Prefixed>(load_hash(previous + 2 * i),
-                                                             load_hash(previous + 2 * i + 1)));
+    const uint32_t lane = threadIdx.x;
+    uint32_t n = previous_size >> 1;
+    while (n > 32 || n > blockDim.x) {
+        for (uint32_t i = lane; i < n; i += blockDim.x)
+            store_hash(outputs + i, hash_children_for<Prefixed>(
+                load_hash(previous + 2 * i), load_hash(previous + 2 * i + 1)));
         __syncthreads();
-        previous = next;
-        next += next_size;
+        previous = outputs;
+        outputs += n;
+        n >>= 1;
+    }
+    if (lane >= n) return;
+    Hash left = load_hash(previous + 2 * lane), right = load_hash(previous + 2 * lane + 1);
+    while (true) {
+        const Hash parent = hash_children_for<Prefixed>(left, right);
+        store_hash(outputs + lane, parent);
+        if (n == 1) return;
+        const uint32_t mask = 0xffffffffu >> (32 - n);
+        const uint32_t src = (2 * lane) & (n - 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            left.words[j] = __shfl_sync(mask, parent.words[j], src);
+            right.words[j] = __shfl_sync(mask, parent.words[j], src + 1);
+        }
+        outputs += n;
+        n >>= 1;
+        if (lane >= n) return;
     }
 }
 

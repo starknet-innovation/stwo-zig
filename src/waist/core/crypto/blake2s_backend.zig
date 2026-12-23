@@ -668,7 +668,7 @@ pub const Blake2sHasher = struct {
 
     fn compressWords(self: *Self, m: *const [16]u32, is_last: bool) void {
         const f0: u32 = if (is_last) 0xFFFF_FFFF else 0;
-        @import("blake2s_observer.zig").observe(&self.h, m, self.t0, self.t1, f0);
+        if (!@inComptime()) @import("blake2s_observer.zig").observe(&self.h, m, self.t0, self.t1, f0);
         switch (self.selection.effective) {
             .simd => compressSimd(&self.h, m, self.t0, self.t1, f0),
             .scalar => compressScalar(&self.h, m, self.t0, self.t1, f0),
@@ -686,7 +686,7 @@ fn gScalar(v: *[16]u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) 
 }
 
 fn compressScalar(h: *[8]u32, m: *const [16]u32, t0: u32, t1: u32, f0: u32) void {
-    if (comptime builtin.is_test) _ = test_scalar_compressions.fetchAdd(1, .monotonic);
+    if (builtin.is_test and !@inComptime()) _ = test_scalar_compressions.fetchAdd(1, .monotonic);
     var v: [16]u32 = undefined;
     var i: usize = 0;
     while (i < 8) : (i += 1) {

@@ -217,7 +217,10 @@ test "sparse cap binds queried paths and unopened subtrees with a fixed circuit 
             try std.testing.expectEqual(case == .honest, try ctx.isCircuitValid());
             if (counts) |c| try std.testing.expectEqualDeep(c, ctx.gate_counts) else counts = ctx.gate_counts;
         }
-        store[0][height - 1][0] ^= 1;
-        try std.testing.expectError(error.MerkleCapMismatch, merkle.hostSparseCap(Hasher, &cap, &pos, &leaves, &paths, height, levels[height][0]));
+        for (0..height) |l| {
+            store[pos.len - 1][l][0] ^= 1;
+            try std.testing.expectError(error.MerkleCapMismatch, merkle.hostSparseCap(Hasher, &cap, &pos, &leaves, &paths, height, levels[height][0]));
+            store[pos.len - 1][l][0] ^= 1;
+        }
     }
 }

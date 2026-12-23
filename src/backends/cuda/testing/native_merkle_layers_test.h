@@ -1,7 +1,7 @@
 // Included by the canonical CUDA commitment smoke after its arena and
 // independent CPU hash oracle. No production caller or additional launcher.
 bool test_merkle_layer_schedules(DeviceArena &arena) {
-    for (uint32_t log : {1u, 2u, 3u, 7u, 10u, 11u, 12u, 13u, 14u, 20u, 21u, 22u}) {
+    for (uint32_t log : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 20u, 21u, 22u}) {
         const uint32_t leaves = 1u << log;
         const size_t count = 2ull * leaves - 1;
         std::vector<Hash> expected(count), actual(count);
@@ -24,7 +24,10 @@ bool test_merkle_layer_schedules(DeviceArena &arena) {
         }
         for (int mode : {1, -2}) {
             stwo_blake2s_m8_merkle_fused_override(mode);
-            if (!arena.upload(device, expected.data(), leaves * sizeof(Hash)) ||
+            // Poison every interior digest so a missing store cannot inherit the oracle.
+            actual = expected;
+            for (size_t i = leaves; i < count; ++i) actual[i].words[0] ^= 1u;
+            if (!arena.upload(device, actual.data(), count * sizeof(Hash)) ||
                 !check(stwo_blake2s_merkle_layers_on(device, leaves, count, arena.stream), "fused tree") ||
                 !arena.read(actual.data(), device, count * sizeof(Hash)) ||
                 !check(stwo_exec_context_sync(arena.context), "fused tree wait")) return false;
