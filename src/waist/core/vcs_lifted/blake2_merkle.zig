@@ -71,7 +71,7 @@ fn Blake2sMerkleHasherProtocolGeneric(
         }
 
         pub fn hashChildren(children: Children) Hash {
-            return hashChildrenWithMode(defaultMode(), children);
+            return hashChildrenWithSeed(nodeSeed(), children);
         }
 
         pub fn hashChildrenWithMode(
@@ -94,7 +94,8 @@ fn Blake2sMerkleHasherProtocolGeneric(
         /// Pre-hashed node-domain separator state used to avoid reprocessing
         /// `NODE_PREFIX` for every parent hash on one Merkle layer.
         pub fn nodeSeed() NodeSeed {
-            return nodeSeedWithMode(defaultMode());
+            @setEvalBranchQuota(100000);
+            return comptime nodeSeedWithMode(.scalar);
         }
 
         pub fn nodeSeedWithMode(mode: blake2_hash.BackendMode) NodeSeed {
@@ -102,7 +103,8 @@ fn Blake2sMerkleHasherProtocolGeneric(
         }
 
         pub fn leafSeed() NodeSeed {
-            return leafSeedWithMode(defaultMode());
+            @setEvalBranchQuota(100000);
+            return comptime leafSeedWithMode(.scalar);
         }
 
         pub fn leafSeedWithMode(mode: blake2_hash.BackendMode) NodeSeed {

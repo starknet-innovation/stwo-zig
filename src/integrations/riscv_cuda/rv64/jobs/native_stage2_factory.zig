@@ -5,7 +5,6 @@ const api = @import("api.zig");
 const G = @import("gpu_native.zig");
 const MW = @import("native_manifest_wire.zig");
 const Worker = @import("worker.zig").Worker;
-const C = @import("native_commit.zig");
 const Gl = @import("native_global.zig");
 const Hooks = @import("native_device.zig").Stage2Hooks;
 const CPU = @import("stwo_riscv_cpu_integration");
@@ -296,10 +295,7 @@ const WarmClass = struct {
             try global.stage(self.a, s, &.{});
         };
         try c.composition.stage(s);
-        const inputs = try self.a.alloc(C.Input, c.inter.shapes.len);
-        defer self.a.free(inputs);
-        @memset(inputs, .{ .device = @ptrFromInt(@alignOf(u32)) });
-        try c.inter.stage(s, inputs);
+        try c.inter.stageDevice(s, c.inter.shapes.len);
     }
     pub fn enqueue(_: *WarmClass, _: *api.Enqueue) !void {}
     pub fn finish(_: *WarmClass, _: api.SlabView) !void {}

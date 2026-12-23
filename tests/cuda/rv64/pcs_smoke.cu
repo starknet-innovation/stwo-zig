@@ -6,6 +6,12 @@
 #include <cstring>
 using namespace stwo::cuda::rv64;
 constexpr uint32_t guard = 0xdeadbeefu;
+// Keep the host oracle independent of the device's lazy reductions and
+// Karatsuba schedule. Multiply directly in QM31[v] modulo v^2 - u.
+static OM31 reference_product(OM31 a, OM31 b) {
+    return {q::add(q::mul(a.c0, b.c0), mul_u(q::mul(a.c1, b.c1))),
+            q::add(q::mul(a.c0, b.c1), q::mul(a.c1, b.c0))};
+}
 static OM31 random_value(uint32_t seed) {
     uint32_t w[8];
     for (auto &x : w) {
@@ -25,10 +31,10 @@ static void same(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b,
         throw std::runtime_error(std::string("OM31 PCS mismatch: ") + label);
     }
 }
-static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulate) {
+static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulate, uint32_t pad) {
     Owner o(0);
     const uint32_t result_count = count >> steps;
-    const auto input = o.plane(count + 3, 8), output = o.plane(result_count + 5, 8),
+    const auto input = o.plane(count + pad, 8), output = o.plane(result_count + 5, 8),
                twiddles = o.plane(2 * count + 16, 1), alpha = o.plane(1, 8);
     std::vector<uint32_t> in(input.stride * 8, guard), out(output.stride * 8, guard),
         tw(twiddles.stride), av(8);
@@ -52,16 +58,9 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
     StwoCudaDependency ready{};
     CHECK(stwo_exec_context_dependency_record(o.ctx, 0, 0, &ready));
     CHECK(stwo_exec_context_dependency_wait(o.ctx, 1, &ready));
-    StwoRv64FriFold job{input,
-                        output,
-                        twiddles.words,
-                        tw.size(),
-                        alpha.words,
+    StwoRv64FriFold job{input, output, twiddles.words, tw.size(), alpha.words,
                         {1, count + 2, count + count / 2 + 3, count + count / 2 + count / 4 + 4},
-                        count,
-                        steps,
-                        uint32_t(circle),
-                        uint32_t(accumulate)};
+                        count, steps, uint32_t(circle), uint32_t(accumulate)};
     // All invalid descriptors must fail before enqueue, including late ranges.
     auto reject = [&](StwoRv64FriFold bad) {
         if (stwo_rv64_fri_fold_on(o.ctx, 1, &bad) != int(cudaErrorInvalidValue))
@@ -98,15 +97,15 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
             } else
                 x = tw[job.offsets[s] + i];
             next[i] = add(add(current[2 * i], current[2 * i + 1]),
-                          scale(mul(power, sub(current[2 * i], current[2 * i + 1])), x));
+                          scale(reference_product(power, sub(current[2 * i], current[2 * i + 1])), x));
         }
         current = std::move(next);
-        power = mul(power, power);
+        power = reference_product(power, power);
     }
     for (uint32_t i = 0; i < result_count; ++i) {
         auto v = current[i];
         if (accumulate)
-            v = add(v, mul(power, load(before.data(), output.stride, i)));
+            v = add(v, reference_product(power, load(before.data(), output.stride, i)));
         store(out.data(), output.stride, i, v);
     }
     same(o.read(output), out, "fold/guards");
@@ -114,10 +113,10 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
     CHECK(stwo_exec_context_dependency_release(o.ctx, &ready));
     o.close();
 }
-static void leaves(uint32_t count, uint32_t log, bool prefixed) {
+static void leaves(uint32_t count, uint32_t log, bool prefixed, uint32_t pad) {
     Owner o(0);
     const uint32_t n = count >> log;
-    const auto input = o.plane(count + 3, 8), output = o.plane(8 * n + 8, 1);
+    const auto input = o.plane(count + pad, 8), output = o.plane(8 * n + 8, 1);
     std::vector<uint32_t> in(input.stride * 8, guard), out(output.stride, guard);
     for (uint32_t i = 0; i < count; ++i)
         store(in.data(), input.stride, i, random_value(99 + i));
@@ -152,17 +151,20 @@ int main() {
         uint32_t cases = 0;
         for (uint32_t log : {1, 2, 3, 4, 5, 8, 10, 16}) {
             const uint32_t count = 1u << log;
-            for (uint32_t s = 1; s <= std::min(4u, log); ++s) {
-                exercise(count, s, false, false);
-                exercise(count, s, true, false);
-                cases += 2;
-            }
-            exercise(count, 1, true, true);
-            ++cases;
-            for (uint32_t l = 0; l <= std::min(4u, log); ++l) {
-                leaves(count, l, false);
-                leaves(count, l, true);
-                cases += 2;
+            // Exercise the vector path and the odd-stride fallback with guards.
+            for (uint32_t pad : {3u, 4u}) {
+                for (uint32_t s = 1; s <= std::min(4u, log); ++s) {
+                    exercise(count, s, false, false, pad);
+                    exercise(count, s, true, false, pad);
+                    cases += 2;
+                }
+                exercise(count, 1, true, true, pad);
+                ++cases;
+                for (uint32_t l = 0; l <= std::min(4u, log); ++l) {
+                    leaves(count, l, false, pad);
+                    leaves(count, l, true, pad);
+                    cases += 2;
+                }
             }
         }
         std::printf("{\"schema\":\"rv64-om31-pcs-smoke-v1\",\"cases\":%u,\"fold_steps\":[1,2,3,4],"

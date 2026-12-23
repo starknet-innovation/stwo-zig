@@ -135,7 +135,7 @@ pub const Context = struct {
         const owner = try a.create(Owner);
         errdefer a.destroy(owner);
         owner.* = .{ .allocator = a, .backend = self, .truth = request.truth, .scope = .{ .statement = request.expected.statement, .fixed = request.expected.fixed, .main = @splat(0), .ordinal = @intCast(request.expected.ordinal) }, .budget = request.budget, .pcs_config = request.config };
-        owner.inputs = try compactInputs(a, request);
+        owner.inputs = try @import("jobs/truth_class.zig").packCompact(a, request.truth, request.advice);
         owner.compact_words = owner.inputs.len;
         return .{ .context = owner, .seal_main = Owner.seal, .generate_interactions = Owner.generate, .release = Owner.destroy };
     }
@@ -379,100 +379,6 @@ const MainJob = struct {
 fn evalColumn(lease: N.Lease, offset: usize, log: u32) D.TraceColumn {
     return .{ .log_size = log, .encoding = .evaluations, .device = .{ .words = lease.words.? + offset, .count = @as(u64, 1) << @intCast(log), .context_token = lease.context_token, .generation = lease.generation } };
 }
-fn compactInputs(a: std.mem.Allocator, request: S.Prepare) ![]u32 {
-    const words: usize = if (request.truth == .keccak) 50 else if (request.truth == .sha256) 24 else if (request.truth == .arith256_mod) 40 else if (request.truth == .curve) curveWords(request.truth.curve.setup.op) else if (request.truth.secp_row.setup.kind == .add) 48 else 24;
-    const output = try a.alloc(u32, try std.math.mul(usize, request.truth.count(), words));
-    errdefer a.free(output);
-    const begin: usize = request.truth.first() - 1;
-    const end = begin + request.truth.count();
-    var offset: usize = 0;
-    var written: usize = 0;
-    if (request.truth == .keccak) {
-        for (request.advice.keccak) |chunk| for (chunk) |call| {
-            if (offset >= begin and offset < end) {
-                for (call.before, 0..) |value, i| {
-                    output[written * 50 + 2 * i] = @truncate(value);
-                    output[written * 50 + 2 * i + 1] = @truncate(value >> 32);
-                }
-                written += 1;
-            }
-            offset += 1;
-        };
-        for (request.advice.sponge) |chunk| for (chunk.inputs) |state| {
-            if (offset >= begin and offset < end) {
-                for (state, 0..) |value, i| {
-                    output[written * 50 + 2 * i] = @truncate(value);
-                    output[written * 50 + 2 * i + 1] = @truncate(value >> 32);
-                }
-                written += 1;
-            }
-            offset += 1;
-        };
-    } else {
-        const chunks = if (request.truth == .sha256) request.advice.sha256 else if (request.truth == .arith256_mod) request.advice.arith256_mod else if (request.truth == .curve) return compactCurve(request, output) else return compactSecp(a, request, output);
-        for (chunks) |chunk| for (chunk) |call| {
-            if (offset >= begin and offset < end) {
-                for (call.before[0 .. words / 2], 0..) |value, i| {
-                    output[written * words + 2 * i] = @truncate(value);
-                    output[written * words + 2 * i + 1] = @truncate(value >> 32);
-                }
-                written += 1;
-            }
-            offset += 1;
-        };
-    }
-    if (written != request.truth.count()) return error.InvalidDeviceTruthSpan;
-    return output;
-}
-
-fn curveWords(op: A.crypto.curves.spec.Op) usize {
-    return switch (op) {
-        inline else => |kind| A.crypto.curves.Layout(kind).PACKET_BYTES / 4,
-    };
-}
-fn compactCurve(request: S.Prepare, output: []u32) ![]u32 {
-    const index = @intFromEnum(request.truth.curve.setup.op) - 5;
-    const words = curveWords(request.truth.curve.setup.op);
-    const begin: usize = request.truth.first() - 1;
-    const end = begin + request.truth.count();
-    var offset: usize = 0;
-    var written: usize = 0;
-    for (request.advice.curves) |chunk| for (chunk[index]) |call| {
-        if (offset >= begin and offset < end) {
-            for (call.before[0 .. words / 2], 0..) |word, i| {
-                output[written * words + 2 * i] = @truncate(word);
-                output[written * words + 2 * i + 1] = @truncate(word >> 32);
-            }
-            written += 1;
-        }
-        offset += 1;
-    };
-    if (written != request.truth.count()) return error.InvalidDeviceTruthSpan;
-    return output;
-}
-
-fn compactSecp(a: std.mem.Allocator, request: S.Prepare, output: []u32) ![]u32 {
-    _ = a;
-    const kind: usize = if (request.truth.secp_row.setup.kind == .add) 0 else 1;
-    const words: usize = if (kind == 0) 48 else 24;
-    const begin: usize = request.truth.first() - 1;
-    const end = begin + request.truth.count();
-    var offset: usize = 0;
-    var written: usize = 0;
-    for (request.advice.secp) |chunk| for (chunk[kind]) |call| {
-        if (offset >= begin and offset < end) {
-            for (call.before[0 .. words / 2], 0..) |word, i| {
-                output[written * words + 2 * i] = @truncate(word);
-                output[written * words + 2 * i + 1] = @truncate(word >> 32);
-            }
-            written += 1;
-        }
-        offset += 1;
-    };
-    if (written != request.truth.count()) return error.InvalidDeviceTruthSpan;
-    return output;
-}
-
 test "device truth source factory exposes a typed owner without a CPU witness fallback" {
     var context: Context = undefined;
     const stage = context.stage();

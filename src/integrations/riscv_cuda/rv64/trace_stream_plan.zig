@@ -17,6 +17,54 @@
 //! and host-only so the same function predicts the peak for any geometry.
 const std = @import("std");
 
+/// Native, resident and recursive FFTs commit in (height, original index)
+/// order. Heights fit in a fixed histogram. No comparison sort or scratch heap.
+pub fn orderByHeight(columns: anytype, order: anytype, min_log: u32, max_log: u32) bool {
+    std.debug.assert(columns.len == order.len and max_log <= 28);
+    var next: [29]usize = @splat(0);
+    var previous: u32 = 0;
+    var sorted = true;
+    for (columns, 0..) |*column, i| {
+        const log = if (@TypeOf(column.*) == u32) column.* else column.log_size;
+        if (log < min_log or log > max_log) return false;
+        sorted = sorted and previous <= log;
+        previous = log;
+        next[log] += 1;
+        order[i] = @intCast(i);
+    }
+    if (sorted) return true;
+    var offset: usize = 0;
+    for (&next) |*slot| {
+        const count = slot.*;
+        slot.* = offset;
+        offset += count;
+    }
+    for (columns, 0..) |*column, i| {
+        const log = if (@TypeOf(column.*) == u32) column.* else column.log_size;
+        order[next[log]] = @intCast(i);
+        next[log] += 1;
+    }
+    return true;
+}
+
+test "commit order is stable for repeated heights and rejects invalid logs before indexing" {
+    var logs: [1925]u32 = undefined;
+    var order: [logs.len]usize = undefined;
+    for (&logs, 0..) |*log, i| log.* = @intCast(3 + (i * 11) % 25);
+    try std.testing.expect(orderByHeight(&logs, &order, 3, 27));
+    var index: usize = 0;
+    for (3..28) |height| for (logs, 0..) |log, i| {
+        if (log != height) continue;
+        try std.testing.expectEqual(i, order[index]);
+        index += 1;
+    };
+    try std.testing.expectEqual(logs.len, index);
+    for ([_]u32{ 2, 28, std.math.maxInt(u32) }) |invalid| {
+        logs[0] = invalid;
+        try std.testing.expect(!orderByHeight(&logs, &order, 3, 27));
+    }
+}
+
 /// Unfinalized Blake2s state per row: 8 hash words + 16 pending words.
 pub const state_words: usize = 24;
 /// Mixed-leaf launch descriptors carry at most this many segments.

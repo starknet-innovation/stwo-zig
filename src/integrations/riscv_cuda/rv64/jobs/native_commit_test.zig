@@ -31,7 +31,7 @@ const shapes = [_]C.Shape{
     .{ .log_size = 5, .encoding = .evaluations },
 };
 
-const Placement = enum { allocated, sorted, original, shared_evaluations };
+const Placement = enum { allocated, sorted, original, shared_evaluations, sorted_shared };
 const Probe = struct {
     placement: Placement,
     plan: *C.CommitPlan,
@@ -63,9 +63,9 @@ const Probe = struct {
     pub fn enqueue(self: *Probe, e: *api.Enqueue) !void {
         try e.channel.initFromCheckpoint(self.seed_buffer.?);
         const root = try e.slab.device.slice(0, 8);
-        const workspace = if (self.placement == .shared_evaluations) try e.alloc(self.plan.eval_cells) else null;
-        const committed = if (workspace != null)
-            try self.plan.enqueueUsingEvaluations(self.sym, e, &self.inputs, root, true, workspace)
+        const workspace = if (self.placement == .shared_evaluations or self.placement == .sorted_shared) try e.alloc(self.plan.eval_cells) else null;
+        const committed = if (self.placement == .shared_evaluations)
+            try self.plan.enqueueUsingEvaluations(self.sym, e, &self.inputs, root, true, workspace, null)
         else if (self.placement == .allocated)
             try self.plan.enqueueWithNodes(self.sym, e, &self.inputs, root, true, true)
         else blk: {
@@ -74,12 +74,12 @@ const Probe = struct {
             var offset: usize = 0;
             for (self.inputs, self.host, 0..) |input, words, i| {
                 const source = input.device orelse self.plan.host_staged.?.ptr + self.plan.host_offsets[i];
-                const dst = output.ptr + if (self.placement == .sorted) self.plan.offsets[i] else offset;
+                const dst = output.ptr + if (self.placement == .original) offset else self.plan.offsets[i];
                 try O.check(self.sym.copy_d2d(e.ctx(), dst, source, words.len * 4));
                 views[i] = .{ .device = dst };
                 offset += words.len;
             }
-            const result = try self.plan.enqueueInto(self.sym, e, &views, output, root, true);
+            const result = if (workspace != null) try self.plan.enqueueUsingEvaluations(self.sym, e, &views, root, false, workspace, output) else try self.plan.enqueueInto(self.sym, e, &views, output, root, true);
             if (result.coefficients.ptr != output.ptr) return error.CommitPlacement;
             break :blk result;
         };

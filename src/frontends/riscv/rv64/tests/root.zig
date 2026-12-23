@@ -17,6 +17,7 @@ test {
     _ = @import("../air/delegations/division/word16_product/packed_test.zig");
     _ = @import("../air/delegations/division/word16_product/source_test.zig");
     _ = @import("../air/delegations/division/word16_product/test.zig");
+    _ = @import("../air/delegations/keccak/tests/packed_lookup_test.zig");
     _ = @import("../air/delegations/keccak_sponge/tests.zig");
     _ = @import("../air/delegations/sha256/mod.zig");
     _ = @import("../air/delegations/sha256/native.zig");

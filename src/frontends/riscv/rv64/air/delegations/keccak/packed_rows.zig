@@ -84,25 +84,14 @@ pub fn gatherSecure(columns: []const []const M, indices: []const usize) S {
 }
 pub fn accumulate(output: *Column, start: usize, count: usize, value: S) void {
     const coordinates = value.coordinates();
-    if (output.next_fresh_index) |next| {
-        if (next == start) {
-            for (output.col.columns, coordinates) |column, coordinate| {
-                if (count == LANES) {
-                    coordinate.store(column.ptr + start);
-                } else {
-                    for (0..count) |i| column[start + i] = coordinate.lane(i);
-                }
-            }
-            output.next_fresh_index = start + count;
-            return;
-        }
-        output.next_fresh_index = null;
-    }
+    const fresh = output.next_fresh_index == start;
+    output.next_fresh_index = if (fresh) start + count else null;
     for (output.col.columns, coordinates) |column, coordinate| {
         if (count == LANES) {
-            F.load(column.ptr + start).add(coordinate).store(column.ptr + start);
-        } else {
-            for (0..count) |i| column[start + i] = column[start + i].add(coordinate.lane(i));
+            const result = if (fresh) coordinate else F.load(column.ptr + start).add(coordinate);
+            result.store(column.ptr + start);
+        } else for (column[start..][0..count], 0..) |*cell, i| {
+            cell.* = if (fresh) coordinate.lane(i) else cell.add(coordinate.lane(i));
         }
     }
 }

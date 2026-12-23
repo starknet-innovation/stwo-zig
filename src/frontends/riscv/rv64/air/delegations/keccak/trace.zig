@@ -6,7 +6,6 @@ const Storage = @import("../main_storage.zig");
 const core = @import("stwo_core");
 const M = core.fields.m31.M31;
 const L = @import("layout.zig");
-const witness = @import("stwo_riscv_precompiles").air.keccakf_witness;
 const authority = @import("stwo_riscv_precompiles").air.keccakf_authority;
 const physical = @import("../../witness.zig").physical;
 pub const State = authority.State;
@@ -45,7 +44,6 @@ pub const Trace = struct {
     }
     /// Native source-only attribution; the optional clock never enters AIR/FS.
     pub fn initWithLogProfiled(a: std.mem.Allocator, inputs: []const State, first_call_id: u32, log: u32, profile: *BuildProfile) !Trace {
-        profile.* = .{};
         return build(a, .{ .owned = a }, inputs, first_call_id, log, .{ .pool = engine.work_pool.currentScopedPool(), .profile = profile });
     }
     pub const BuildOptions = struct { pool: ?*engine.work_pool.WorkPool = null, profile: ?*BuildProfile = null, geometry: L.Geometry = .pair29 };
@@ -74,22 +72,9 @@ pub const Trace = struct {
         if (clock) |*c| _ = c.lap();
         var i: usize = 0;
         while (i < inputs.len) : (i += 2) {
-            const slot = try witness.buildSlot(inputs[i], if (i + 1 < inputs.len) inputs[i + 1] else null);
             const id: u32 = @intCast(@as(u64, first_call_id) + i);
-            const base = i / 2 * rows_per_pair;
-            switch (geometry) {
-                .pair29 => for (slot.rows, 0..) |row, group| {
-                    metadata[base + group] = PackedRow.fromNative(&row, id);
-                },
-                // pair27: complemented A input plane, v0..v24, complemented A
-                // output plane. The B planes (29-row rows 1 and 28) are dropped:
-                // B's bits are the b digits of v0 / v24.
-                .pair27 => {
-                    metadata[base] = complementPlane(PackedRow.fromNative(&slot.rows[0], id));
-                    for (slot.rows[2..27], 1..) |row, group| metadata[base + group] = PackedRow.fromNative(&row, id);
-                    metadata[base + 26] = complementPlane(PackedRow.fromNative(&slot.rows[27], id));
-                },
-            }
+            const rows = metadata[i / 2 * rows_per_pair ..][0..rows_per_pair];
+            writePair(rows, geometry, id, inputs[i], if (i + 1 < inputs.len) inputs[i + 1] else null);
         }
         if (profile) |p| p.metadata_ns += clock.?.lap();
         const main = try storage.acquire(L.MAIN * n);
@@ -118,18 +103,11 @@ pub const Trace = struct {
         return if (index < self.metadata.len) self.metadata[index].expand() else @splat(M.zero());
     }
     pub fn takeMain(self: *Trace) ![]M {
-        if (!self.owns_main) return error.BorrowedCryptoMain;
-        try self.validateMetadata();
-        if (self.main.len != L.MAIN * self.size()) return error.InvalidKeccakMainPhase;
-        const result = self.main;
-        self.main = &.{};
-        return result;
+        return Storage.detachKeccak(self, L.MAIN, true);
     }
     pub fn releaseMain(self: *Trace) !void {
-        try self.validateMetadata();
-        if (self.main.len != L.MAIN * self.size()) return error.InvalidCryptoMainPhase;
-        if (self.owns_main) (self.main_allocator orelse self.allocator).free(self.main);
-        self.main = &.{};
+        const data = try Storage.detachKeccak(self, L.MAIN, false);
+        if (self.owns_main) (self.main_allocator orelse self.allocator).free(data);
     }
     pub fn mainRow(self: *const Trace, logical: usize) [L.MAIN]M {
         var row: [L.MAIN]M = undefined;
@@ -163,19 +141,41 @@ fn phaseEnabled(phase: usize, complete: bool) bool {
     // wrapping them to the first active input would impose a false equation.
     return phase != 26 or complete;
 }
-/// A plane row (A bits in the a digit, b digit zero) with every bit inverted.
-fn complementPlane(row: PackedRow) PackedRow {
-    var out = row;
-    for (&out.state_a) |*w| w.* = ~w.*;
-    out.state_b = @splat(0);
-    return out;
+/// Materialize only the packed representation. An inactive B still runs the
+/// zero-input permutation, since the paired round equations cover both planes.
+fn writePair(rows: []PackedRow, geometry: L.Geometry, id: u32, a: State, b: ?State) void {
+    const left = authority.buildTrace(a);
+    const right = authority.buildTrace(b orelse @splat(0));
+    const base = PackedRow{ .id = id, .flags = if (b != null) 3 else 1 };
+    const first: usize = if (geometry == .pair29) 2 else 1;
+    for ([_]usize{ 0, authority.round_count }, [_]usize{ 0, rows.len - first }) |round, plane| {
+        rows[plane] = base;
+        rows[plane].state_a = left[round];
+        if (geometry == .pair27) {
+            for (&rows[plane].state_a) |*word| word.* = ~word.*;
+        } else {
+            rows[plane + 1] = base;
+            rows[plane + 1].state_a = right[round];
+        }
+    }
+    for (rows[first..][0 .. authority.round_count + 1], 0..) |*row, round| {
+        row.* = base;
+        row.state_a = left[round];
+        row.state_b = right[round];
+        if (round == authority.round_count) break;
+        inline for (0..5) |x| {
+            inline for (0..5) |y| {
+                row.parity_a[x] ^= row.state_a[authority.laneIndex(x, y)];
+                row.parity_b[x] ^= row.state_b[authority.laneIndex(x, y)];
+            }
+        }
+    }
 }
 /// Fixed columns of slot geometry `geometry` (pair29: `fixedColumnsForLog`).
 /// pair27 enables every phase: each of its equations that reads a
 /// neighbouring row is gated by the slot's active flag, and COMPLETE_SLOT
 /// already forces an incomplete tail slot inactive.
 pub fn fixedColumnsForLogGeometry(a: std.mem.Allocator, log: u32, geometry: L.Geometry) ![]M {
-    if (geometry == .pair29) return fixedColumnsForLog(a, log);
     if (log < 5 or log > 26) return error.InvalidKeccakComponentGeometry;
     const n = @as(usize, 1) << @intCast(log);
     const rows = geometry.rowsPerPair();
@@ -183,9 +183,10 @@ pub fn fixedColumnsForLogGeometry(a: std.mem.Allocator, log: u32, geometry: L.Ge
     @memset(data, M.zero());
     data[L.FIRST * n + physical(0, log)] = M.one();
     const complete_rows = n / rows * rows;
-    for (0..n) |logical| {
-        const r = physical(logical, log);
-        data[geometry.phaseColumn(logical % rows) * n + r] = M.one();
+    for (0..n) |r| {
+        const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
+        const phase = geometry.phaseColumn(logical % rows);
+        if (geometry == .pair27 or phaseEnabled(phase, logical < complete_rows)) data[phase * n + r] = M.one();
         data[L.SLOT_INDEX * n + r] = M.fromCanonical(@intCast(logical / rows));
         data[L.COMPLETE_SLOT * n + r] = M.fromCanonical(@intFromBool(logical < complete_rows));
     }
@@ -193,17 +194,5 @@ pub fn fixedColumnsForLogGeometry(a: std.mem.Allocator, log: u32, geometry: L.Ge
 }
 /// Immutable for one geometry. Request counts and call IDs occur only in main.
 pub fn fixedColumnsForLog(a: std.mem.Allocator, log: u32) ![]M {
-    if (log < 5 or log > 26) return error.InvalidKeccakComponentGeometry;
-    const n = @as(usize, 1) << @intCast(log);
-    const data = try a.alloc(M, L.FIXED * n);
-    @memset(data, M.zero());
-    data[L.FIRST * n + physical(0, log)] = M.one();
-    const complete_rows = n / L.ROWS_PER_PAIR * L.ROWS_PER_PAIR;
-    for (0..n) |logical| {
-        const r = physical(logical, log);
-        data[(logical % L.ROWS_PER_PAIR) * n + r] = M.fromCanonical(@intFromBool(phaseEnabled(logical % L.ROWS_PER_PAIR, logical < complete_rows)));
-        data[L.SLOT_INDEX * n + r] = M.fromCanonical(@intCast(logical / L.ROWS_PER_PAIR));
-        data[L.COMPLETE_SLOT * n + r] = M.fromCanonical(@intFromBool(logical < complete_rows));
-    }
-    return data;
+    return fixedColumnsForLogGeometry(a, log, .pair29);
 }

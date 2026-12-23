@@ -186,7 +186,7 @@ def gpu_inventory(devices):
     return {str(d): inventory[d] for d in devices}
 
 
-def check_trial(report, receiver, job, profile):
+def _check_execution(report, receiver, job, profile):
     if (receiver.get("accepted") is not True or receiver.get("completed_ethereum_block") is not True
             or report.get("completed_ethereum_block") is not True):
         raise ValueError("fresh full-block acceptance missing")
@@ -196,8 +196,24 @@ def check_trial(report, receiver, job, profile):
         raise ValueError("pinned output mismatch")
     if report["cpu_proofs"] != job["segments"]:
         raise ValueError("segment count differs from independently pinned execution")
+
+
+def check_trial(report, receiver, job, profile):
+    _check_execution(report, receiver, job, profile)
     if not report.get("keccak_uniform_throughput") or report.get("retained_main") is not None:
         raise ValueError("strict resident geometry/ownership mismatch")
+
+
+def check_parked_trial(report, receiver, job, profile):
+    """The CPU basket parks MAIN between native phases and releases it before recursion."""
+    _check_execution(report, receiver, job, profile)
+    store = report.get("retained_main") or {}
+    if (report.get("keccak_uniform_throughput") is not True or store.get("parking_enabled") is not True
+            or store.get("merkle_parking_enabled") is not True or store.get("total_bytes", 0) <= 0
+            or receiver.get("cpu_proofs") != job["segments"]
+            or report.get("total_steps") != job["terminal_instructions"]
+            or receiver.get("total_steps") != job["terminal_instructions"]):
+        raise ValueError("parked CPU geometry, execution length or ownership mismatch")
 
 
 def request_markers(log, block, count, repeat=2):
@@ -267,7 +283,14 @@ def recursive_snapshot(proof, leaf_count, grouped=False):
     final = f"fold-{len(nodes)-1:06}.proof" if physical_leaves > 1 else "leaf-000000.proof"
     if hashes["root.proof"] != hashes[final]:
         raise ValueError("root proof differs from the physical final node")
-    return {"proof_sha256": hashes, "tree_sha256": B.sha(directory / "tree.json")}
+    sizes = {name: (directory / name).stat().st_size for name in names}
+    if min(sizes.values()) <= 0:
+        raise ValueError("empty physical recursive proof")
+    # root.proof is a publication copy of the final node, never a second proof.
+    root_bytes = sizes.pop("root.proof")
+    physical = dict(leaf_proofs=physical_leaves, fold_proofs=expected - physical_leaves,
+                    fold_arity=arity, recursive_proof_bytes=sum(sizes.values()), root_bytes=root_bytes)
+    return {"proof_sha256": hashes, "tree_sha256": B.sha(directory / "tree.json"), "physical": physical}
 
 
 def planned_fold_count(leaves, arity):

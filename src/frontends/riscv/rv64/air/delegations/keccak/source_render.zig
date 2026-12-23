@@ -25,23 +25,14 @@ pub fn renderProfiled(metadata: []const PackedRow, main: []M, log: u32, pool: ?*
     // fixtures exercise identical placement and partial-submission cleanup.
     const min_rows: usize = if (builtin.is_test) ROWS else 4096;
     const workers = if (pool) |p| @min(p.workerCount(), @max(1, n / min_rows)) else 1;
-    if (workers == 1) {
-        var job = Job{ .metadata = metadata, .main = main, .log = log, .begin = 0, .end = n };
-        job.run();
-        return;
-    }
-    if (pool.?.stackSize() < MIN_STACK) return error.InvalidKeccakSourceWorkerStack;
-    // A concurrent proof may already own the scoped pool. Placement can always
-    // run on the caller without introducing a nested wait or changing bytes.
-    var lease = pool.?.acquire(try work.WorkerBudget.init(workers)) catch |err| switch (err) {
-        error.WorkerBudgetUnavailable => {
-            var job = Job{ .metadata = metadata, .main = main, .log = log, .begin = 0, .end = n };
-            job.run();
-            return;
-        },
+    if (workers > 1 and pool.?.stackSize() < MIN_STACK) return error.InvalidKeccakSourceWorkerStack;
+    // A leased pool may be busy. Use the caller for the entire job in that case.
+    var lease = if (workers == 1) null else pool.?.acquire(try work.WorkerBudget.init(workers)) catch |err| switch (err) {
+        error.WorkerBudgetUnavailable => null,
         else => return err,
     };
-    defer lease.deinit();
+    if (lease == null) return (Job{ .metadata = metadata, .main = main, .log = log, .begin = 0, .end = n }).run();
+    defer lease.?.deinit();
     if (used_workers) |out| out.* = workers;
     var jobs: [work.MAX_WORKERS]Job = undefined;
     const tiles = n / ROWS;
@@ -49,11 +40,11 @@ pub fn renderProfiled(metadata: []const PackedRow, main: []M, log: u32, pool: ?*
     var group = std.Thread.WaitGroup{};
     defer {
         group.wait();
-        lease.completeWave();
+        lease.?.completeWave();
     }
     for (jobs[1..workers], 0..) |*job, i| {
         if (comptime builtin.is_test) if (testing.fail_after_submissions == i) return error.InjectedKeccakSourceSubmissionFailure;
-        try lease.spawnWg(&group, Job.run, .{job});
+        try lease.?.spawnWg(&group, Job.run, .{job});
     }
     jobs[0].run();
 }
@@ -65,22 +56,44 @@ const Job = struct {
     end: usize,
     fn run(self: *const Job) void {
         const n = @as(usize, 1) << @intCast(self.log);
+        // Keep 64 columns hot for a whole tile. Streaming
+        // one line to each of 1923 columns per pass thrashes the TLB.
+        const tile = 128;
         var start = self.begin;
-        while (start < self.end) : (start += ROWS) {
-            var rows: [ROWS]PackedRow = undefined;
-            for (&rows, 0..) |*row, i| {
+        while (start < self.end) : (start += tile) {
+            var rows: [tile]PackedRow = undefined;
+            const window = rows[0..@min(tile, self.end - start)];
+            for (window, 0..) |*row, i| {
                 const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(start + i, self.log), self.log);
                 row.* = if (logical < self.metadata.len) self.metadata[logical] else .{};
             }
-            for (0..L.STATE) |c| {
-                for (&rows, self.main[c * n + start ..][0..ROWS]) |*row, *out|
-                    out.* = row.stateCell(c);
+            // Gather a whole 64-bit column group once, then expand sixteen rows together.
+            const V = @Vector(ROWS, u64);
+            const W = @Vector(ROWS, u32);
+            for (0..(L.STATE + L.PARITY) / 64) |word| {
+                for (0..window.len / ROWS) |block| {
+                    const at = block * ROWS;
+                    var a: V = undefined;
+                    var b: V = undefined;
+                    inline for (0..ROWS) |j| {
+                        a[j] = if (word < 25) window[at + j].state_a[word] else window[at + j].parity_a[word - 25];
+                        b[j] = if (word < 25) window[at + j].state_b[word] else window[at + j].parity_b[word - 25];
+                    }
+                    for (0..2) |half| {
+                        var lo: W = @truncate(a >> @splat(@as(u6, @intCast(half * 32))));
+                        var hi: W = @truncate(b >> @splat(@as(u6, @intCast(half * 32))));
+                        const ones: W = @splat(1);
+                        for (0..32) |bit| {
+                            const cells = (lo & ones) | ((hi & ones) << @splat(3));
+                            const col = word * 64 + half * 32 + bit;
+                            self.main[col * n + start + at ..][0..ROWS].* = @bitCast(cells);
+                            lo >>= @splat(1);
+                            hi >>= @splat(1);
+                        }
+                    }
+                }
             }
-            for (0..L.PARITY) |c| {
-                for (&rows, self.main[(L.STATE + c) * n + start ..][0..ROWS]) |*row, *out|
-                    out.* = row.parityCell(c);
-            }
-            for (&rows, 0..) |*row, i| {
+            for (window, 0..) |*row, i| {
                 self.main[L.ACTIVE_A * n + start + i] = M.fromCanonical(row.flags & 1);
                 self.main[L.ACTIVE_B * n + start + i] = M.fromCanonical((row.flags >> 1) & 1);
                 self.main[L.BASE_ID * n + start + i] = M.fromCanonical(row.id);

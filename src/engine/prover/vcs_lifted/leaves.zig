@@ -182,41 +182,70 @@ pub fn Operations(comptime H: type) type {
             }
         }
 
+        // A wide short group followed by only a few tall columns occurs
+        // in RV64 Keccak. Cache four prefix states on this worker's stack.
+        // A ticket may start or end inside any four-source interval.
+        fn buildLiftedPrefix(ctx: *const BatchedLeafRangeCtx) bool {
+            const columns = ctx.sorted_columns;
+            // Up to 15 shorter table columns can precede the wide group.
+            // The sixteenth column then necessarily belongs to that group.
+            if (columns.len <= 64) return false;
+            const base_log = columns[max_lifted_tail_columns].log_size;
+            if (base_log < 2 or ctx.max_log_size < base_log + 3) return false;
+            var front: usize = 0;
+            while (columns[front].log_size < base_log) front += 1;
+            var split = columns.len;
+            while (columns[split - 1].log_size > base_log) {
+                split -= 1;
+                if (columns.len - split > max_lifted_tail_columns) return false;
+            }
+            if (split - front < 64) return false;
+            const shift: std.math.Log2Int(usize) = @intCast(ctx.max_log_size - base_log);
+            var start = ctx.start;
+            while (start < ctx.end) {
+                const first = (start >> shift) & ~@as(usize, 3);
+                const end = @min(ctx.end, (first + 4) << shift);
+                var states = [_]H{ctx.seed_hasher} ** 4;
+                for (columns[0..front]) |column| {
+                    const lift: std.math.Log2Int(usize) = @intCast(base_log - column.log_size + 1);
+                    for (&states, first..) |*state, row| {
+                        const i = ((row >> lift) << 1) | (row & 1);
+                        state.updateLeaf(column.values[i..][0..1]);
+                    }
+                }
+                blake2_stream4.updateM31Columns4(&states, columns[front..split], first);
+                finalizeLiftedTailRange(&.{ .base_hashers = &states, .base_log_size = base_log, .base_start = first, .tail_columns = columns[split..], .final_log_size = ctx.max_log_size, .out = ctx.out, .start = start, .end = end });
+                start = end;
+            }
+            return true;
+        }
+
         fn buildLeavesBatchedRange4(ctx: *const BatchedLeafRangeCtx) void {
+            if (comptime blake2_stream4.supports(H)) {
+                if (buildLiftedPrefix(ctx)) return;
+            }
             if (comptime @hasDecl(H, "hashDirectLiftedM31LeavesWithSeed4")) {
                 if (ctx.start % 4 == 0 and ctx.end % 4 == 0) {
                     const seed = H.leafSeed();
                     var position = ctx.start;
+                    if (comptime blake2_stream4.supports(H)) {
+                        const B = @import("stwo_core").crypto.blake2s_backend.Blake2sHasher;
+                        const prefix = if (H.domainPrefixBytes() == 0) null else seed;
+                        position += B.writeLiftedLeaves(prefix, ctx.sorted_columns, position, ctx.max_log_size, ctx.out[position..ctx.end]);
+                    }
                     while (position < ctx.end) : (position += 4) {
-                        const hashes = H.hashDirectLiftedM31LeavesWithSeed4(seed, ctx.sorted_columns, position, ctx.max_log_size);
-                        inline for (0..4) |lane| ctx.out[position + lane] = hashes[lane];
+                        ctx.out[position..][0..4].* = H.hashDirectLiftedM31LeavesWithSeed4(seed, ctx.sorted_columns, position, ctx.max_log_size);
                     }
                     return;
                 }
             }
-
             if (comptime @hasDecl(H, "hashDirectM31LeavesWithSeed4")) {
-                var direct = true;
-                for (ctx.sorted_columns) |column| {
-                    if (column.log_size != ctx.max_log_size) {
-                        direct = false;
-                        break;
-                    }
-                }
-                if (direct) {
-                    buildLeavesDirectRange4(ctx);
-                    return;
-                }
+                // Columns are sorted by ascending height.
+                if (ctx.sorted_columns[0].log_size == ctx.max_log_size) return buildLeavesDirectRange4(ctx);
             }
-            const scratch = ctx.scratch orelse {
-                buildLeavesBatchedRangeScalar(ctx);
-                return;
-            };
+            const scratch = ctx.scratch orelse return buildLeavesBatchedRangeScalar(ctx, ctx.start);
             const bytes_per_leaf = ctx.sorted_columns.len * @sizeOf(M31);
-            if (bytes_per_leaf == 0 or 4 * bytes_per_leaf > scratch.len) {
-                buildLeavesBatchedRangeScalar(ctx);
-                return;
-            }
+            if (bytes_per_leaf == 0 or 4 * bytes_per_leaf > scratch.len) return buildLeavesBatchedRangeScalar(ctx, ctx.start);
 
             const seed = H.leafSeed();
             var position = ctx.start;
@@ -231,35 +260,16 @@ pub fn Operations(comptime H: type) type {
                 inline for (0..4) |lane| ctx.out[position + lane] = hashes[lane];
             }
 
-            while (position < ctx.end) : (position += 1) {
-                var hasher = ctx.seed_hasher;
-                for (ctx.sorted_columns) |column| {
-                    const shift_amt: std.math.Log2Int(usize) = @intCast(ctx.max_log_size - column.log_size + 1);
-                    const source_index = ((position >> shift_amt) << 1) + (position & 1);
-                    hasher.updateLeaf(column.values[source_index .. source_index + 1]);
-                }
-                ctx.out[position] = hasher.finalize();
-            }
+            buildLeavesBatchedRangeScalar(ctx, position);
         }
 
         fn buildLeavesDirectRange4(ctx: *const BatchedLeafRangeCtx) void {
             const seed = H.leafSeed();
             var position = ctx.start;
             while (position + 4 <= ctx.end) : (position += 4) {
-                const hashes = H.hashDirectM31LeavesWithSeed4(
-                    seed,
-                    ctx.sorted_columns,
-                    position,
-                );
-                inline for (0..4) |lane| ctx.out[position + lane] = hashes[lane];
+                ctx.out[position..][0..4].* = H.hashDirectM31LeavesWithSeed4(seed, ctx.sorted_columns, position);
             }
-            while (position < ctx.end) : (position += 1) {
-                var hasher = ctx.seed_hasher;
-                for (ctx.sorted_columns) |column| {
-                    hasher.updateLeaf(column.values[position .. position + 1]);
-                }
-                ctx.out[position] = hasher.finalize();
-            }
+            buildLeavesBatchedRangeScalar(ctx, position);
         }
 
         fn packBatchedLeafMessages(
@@ -293,8 +303,8 @@ pub fn Operations(comptime H: type) type {
             }
         }
 
-        fn buildLeavesBatchedRangeScalar(ctx: *const BatchedLeafRangeCtx) void {
-            var position = ctx.start;
+        fn buildLeavesBatchedRangeScalar(ctx: *const BatchedLeafRangeCtx, start: usize) void {
+            var position = start;
             while (position < ctx.end) : (position += 1) {
                 var hasher = ctx.seed_hasher;
                 for (ctx.sorted_columns) |column| {
@@ -399,6 +409,7 @@ pub fn Operations(comptime H: type) type {
 
         const LiftedTailRangeCtx = struct {
             base_hashers: []const H,
+            base_start: usize = 0,
             base_log_size: u32,
             tail_columns: []const ColumnRef,
             final_log_size: u32,
@@ -411,7 +422,7 @@ pub fn Operations(comptime H: type) type {
             const base_shift: std.math.Log2Int(usize) = @intCast(
                 ctx.final_log_size - ctx.base_log_size + 1,
             );
-            return ((position >> base_shift) << 1) + (position & 1);
+            return ((position >> base_shift) << 1) + (position & 1) - ctx.base_start;
         }
 
         fn fillLiftedTailValues(
@@ -545,18 +556,8 @@ pub fn Operations(comptime H: type) type {
 
         pub fn finalizeHashers(hashers: []H, out: []H.Hash) void {
             std.debug.assert(hashers.len == out.len);
-            if (hashers.len < parallel_min_nodes or builtin.single_threaded) {
-                if (comptime @hasDecl(H, "finalize4")) {
-                    finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                return;
-            }
-            finalizeHashersParallel(hashers, out);
-        }
-
-        fn finalizeHashersParallel(hashers: []H, out: []H.Hash) void {
-            std.debug.assert(hashers.len >= parallel_min_nodes);
-
+            const all = FinalizeRangeCtx{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len };
+            if (hashers.len < parallel_min_nodes or builtin.single_threaded) return finalizeRange(&all);
             const worker_count = blk: {
                 const capacity = hashers.len / parallel_min_nodes_per_worker;
                 if (capacity < 2) break :blk @as(usize, 1);
@@ -566,25 +567,8 @@ pub fn Operations(comptime H: type) type {
                 break :blk @min(@min(cpu_count, capacity), max_parallel_workers);
             };
 
-            if (worker_count <= 1) {
-                if (comptime @hasDecl(H, "finalize4")) {
-                    finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                return;
-            }
-
-            // Try to use the unified global pool first, then the Merkle shared pool.
-            const pool_ptr: *ThreadPool = blk: {
-                if (work_pool_mod.getGlobalPool()) |global_pool| {
-                    break :blk &global_pool.pool;
-                }
-                break :blk LayerOps.sharedThreadPool() orelse {
-                    if (comptime @hasDecl(H, "finalize4")) {
-                        finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                    } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                    return;
-                };
-            };
+            if (worker_count <= 1) return finalizeRange(&all);
+            const pool_ptr: *ThreadPool = if (work_pool_mod.getGlobalPool()) |pool| &pool.pool else LayerOps.sharedThreadPool() orelse return finalizeRange(&all);
 
             var contexts: [max_parallel_workers]FinalizeRangeCtx = undefined;
             const chunk_len = (hashers.len + worker_count - 1) / worker_count;

@@ -29,8 +29,7 @@ pub const Component = struct {
     }
     pub fn validate(self: *const Component) !void {
         if (self.base.kind != .permutation) return error.InvalidKeccakQuartetKind;
-        const p = self.parameters();
-        return p.validate();
+        return self.parameters().validate();
     }
     pub fn asProverComponent(self: *const Component) cp.ComponentProver {
         var result = Adapter.asProverComponent(self);
@@ -44,62 +43,49 @@ pub const Component = struct {
     fn evaluateParallelErased(ctx: *const anyopaque, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator, pool: *engine.work_pool.WorkPool) anyerror!void {
         const self: *const Component = @ptrCast(@alignCast(ctx));
         try self.validate();
-        const p = self.proverParameters();
-        return p.evaluateDomain(trace, accumulator, pool);
+        return self.proverParameters().evaluateDomain(trace, accumulator, pool);
     }
     pub fn fixedCount(self: *const Component) usize {
-        const p = self.parameters();
-        return p.fixedCount();
+        return self.parameters().fixedCount();
     }
     pub fn mainCount(self: *const Component) usize {
-        const p = self.parameters();
-        return p.mainCount();
+        return self.parameters().mainCount();
     }
     pub fn interactionCount(self: *const Component) usize {
-        const p = self.parameters();
-        return p.interactionCount();
+        return self.parameters().interactionCount();
     }
     pub fn nConstraints(self: *const Component) usize {
-        const p = self.parameters();
-        return p.nConstraints();
+        return self.parameters().nConstraints();
     }
     pub fn maxConstraintLogDegreeBound(self: *const Component) u32 {
-        const p = self.parameters();
-        return p.maxConstraintLogDegreeBound();
+        return self.parameters().maxConstraintLogDegreeBound();
     }
     pub fn compositionLogSplit(self: *const Component) u32 {
-        const p = self.parameters();
-        return p.compositionLogSplit();
+        return self.parameters().compositionLogSplit();
     }
     pub fn constraintDegreeBound(self: *const Component, index: usize) !u8 {
         try self.validate();
-        const p = self.parameters();
-        return p.constraintDegreeBound(index);
+        return self.parameters().constraintDegreeBound(index);
     }
     pub fn traceLogDegreeBounds(self: *const Component, a: std.mem.Allocator) !air.TraceLogDegreeBounds {
         try self.validate();
-        const p = self.parameters();
-        return p.traceLogDegreeBounds(a);
+        return self.parameters().traceLogDegreeBounds(a);
     }
     pub fn preprocessedColumnIndices(self: *const Component, a: std.mem.Allocator) ![]usize {
         try self.validate();
-        const p = self.parameters();
-        return p.preprocessedColumnIndices(a);
+        return self.parameters().preprocessedColumnIndices(a);
     }
     pub fn maskPoints(self: *const Component, a: std.mem.Allocator, point: Point, global_log: u32) !air.MaskPoints {
         try self.validate();
-        const p = self.parameters();
-        return p.maskPoints(a, point, global_log);
+        return self.parameters().maskPoints(a, point, global_log);
     }
     pub fn evaluateConstraintQuotientsAtPoint(self: *const Component, point: Point, mask: *const air.MaskValues, accumulator: *core.air.accumulation.PointEvaluationAccumulator, global_log: u32) !void {
         try self.validate();
-        const p = self.parameters();
-        return p.evaluateConstraintQuotientsAtPoint(point, mask, accumulator, global_log);
+        return self.parameters().evaluateConstraintQuotientsAtPoint(point, mask, accumulator, global_log);
     }
     pub fn evaluateConstraintQuotientsOnDomain(self: *const Component, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator) !void {
         try self.validate();
-        const p = self.proverParameters();
-        return p.evaluateDomain(trace, accumulator, null);
+        return self.proverParameters().evaluateDomain(trace, accumulator, null);
     }
 };
 fn emitQuartetQ(row: E.Row, interaction: []const Q, prior: Q, claim: Q, ch: E.Challenges, public: E.Public, sink: *V.Sink) void {

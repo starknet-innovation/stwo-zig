@@ -12,6 +12,13 @@
   },
   "entries": [
     {
+      "id": "rv64_packed_keccak_issue542",
+      "net_code_budget": 9,
+      "flags_added_budget": 0,
+      "scripts_added_budget": 0,
+      "positive_growth_justification": "Issue 542 keeps the packed RV64 Keccak trace, histogram and LogUp index order equivalent to the scalar AIR. Differential tests cover both slot geometries and malformed metadata. Revert the CPU implementation to restore scalar enumeration."
+    },
+    {
       "id": "rv64_adaptive_outer_arithmetic",
       "net_code_budget": 825,
       "flags_added_budget": 0,

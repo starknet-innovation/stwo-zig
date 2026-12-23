@@ -16,7 +16,7 @@ The top level holds only the developer entry points:
 | [`dev_test.py`](dev_test.py) | Local path-based developer test runner |
 | `ci.py` | CI driver (`--fast` is static; `--check-toolchains` checks declarations; `--installed-toolchains cpu\|oracles\|formal` executes and fingerprints the selected installed tools) |
 | `rv64_gate.sh` | RV64 / CUDA gate on the pod (implementation in `rv64/rv64_gate.py`) |
-| [rv64_m8_bench15.py](rv64_m8_bench15.py) | [15-block RV64 benchmark and live single-GPU service](../src/integrations/riscv_cuda/rv64/jobs/README.md) |
+| [rv64_m8_bench15.py](rv64_m8_bench15.py) | [Paired CPU benchmark](#paired-cpu-benchmark) and [live single-GPU service](../src/integrations/riscv_cuda/rv64/jobs/README.md) |
 
 Everything else lives in one area package, each a Python package
 (`__init__.py`) importable as `scripts.<area>.<module>`:
@@ -37,6 +37,34 @@ Everything else lives in one area package, each a Python package
 | `sm83/` | SM83 frontend gates and benchmarks |
 | `typed_air/` | typed-AIR performance protocol, captures and Zig lane |
 | `tests/` | the Python test suite (`python3 -m pytest -q scripts/tests`) |
+
+## Paired CPU benchmark
+
+Use a dedicated high-memory Linux worker with local scratch for parked MAIN
+and retained proofs. For both frozen revisions use the same Zig toolchain,
+host and settings. From each snapshot's `src/products/ethereum/statement` run
+`flock /tmp/stwo-zig-build.lock zig build -j1 build-rv64-ethereum-recursion-receiver -Doptimize=ReleaseFast`.
+In `assets.json` give each of `base` and `candidate` a full Git `commit`,
+the `binary` path to the resulting `rv64-word16-ethereum-recursion-receiver`
+and its `sha256`. The base executable verifies both arms in fresh processes.
+
+Place `guest.elf` and all 15 `<block>.bin` inputs beside `workload.json`.
+The workload supplies the v3 `guest` request fields, parked `resources`
+and `terminal_instructions` keyed by block from a separate execution run.
+The harness takes input digests, outputs and gas from the repository.
+Start with a clean environment and a new output directory.
+
+```sh
+python3 scripts/rv64_m8_bench15.py cpu --workload workload.json --check-only
+python3 scripts/rv64_m8_bench15.py cpu --workload workload.json --assets assets.json --rounds 3 --out paired
+```
+
+The first command only checks inputs. The second alternates build order,
+times execution through recursive publication including the native disk
+handoff, and records wall time through fresh verification separately.
+`cpu.json` and `cpu.md` require every pair to pass. Their mean and median
+weight all 15 blocks equally after taking each block's median across rounds.
+A failed attempt retains its evidence. Start a new run after resolving it.
 
 The [CI scope planner](repo/ci_scope_plan.py) derives focused lanes from changed paths and package ownership. The [package workspace checker](repo/check_package_workspace.py) reports environment-control counts and versioned Zig basenames. OP fixture and benchmark tooling lives in [`tools/opstack/`](../tools/opstack/README.md).
 

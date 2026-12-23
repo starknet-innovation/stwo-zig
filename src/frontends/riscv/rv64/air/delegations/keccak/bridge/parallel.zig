@@ -34,22 +34,7 @@ fn evaluateImpl(component: *const C.Component, evaluation: *const Eval, part: us
     for (scratch) |*value| value.* = if (simd) .{ .simd = undefined } else .{ .scalar = undefined };
     var jobs: [work.MAX_WORKERS]Job = undefined;
     for (jobs[0..workers], 0..) |*job, i| job.* = .{ .component = component, .evaluation = evaluation, .part = part, .output = output.*, .inverse = inverse, .scratch = &scratch[i], .simd = simd, .start = evaluation.size * i / workers, .end = evaluation.size * (i + 1) / workers };
-    if (workers == 1) {
-        jobs[0].run();
-        output.* = jobs[0].output;
-        return;
-    }
-    var lease = try pool.?.acquire(try work.WorkerBudget.init(workers));
-    defer lease.deinit();
-    var group = std.Thread.WaitGroup{};
-    defer {
-        group.wait();
-        lease.completeWave();
-    }
-    output.next_fresh_index = null;
-    for (jobs[0..workers]) |*job| job.output.next_fresh_index = null;
-    for (jobs[1..workers]) |*job| try lease.spawnWg(&group, Job.run, .{job});
-    jobs[0].run();
+    return @import("../parallel.zig").runJobs(pool, output, jobs[0..workers], Job.run);
 }
 const Job = struct {
     component: *const C.Component,

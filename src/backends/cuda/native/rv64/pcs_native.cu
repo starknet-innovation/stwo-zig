@@ -31,7 +31,6 @@ extern "C" int stwo_exec_context_memcpy_d2d_async(void *, void *, const void *,
 
 namespace {
 using rv64_pcs_pipeline::Words;
-namespace q = stwo::cuda::rv64::q;
 std::atomic<uint64_t> next_token{1}, next_generation{1};
 using Scope = std::array<uint32_t, 8>;
 bool nonzero(const Scope &s) {
@@ -46,31 +45,6 @@ Scope scope_of(const uint32_t *p) {
   Scope result{};
   std::copy(p, p + 8, result.begin());
   return result;
-}
-struct Point {
-  uint32_t x, y;
-};
-__device__ Point add(Point a, Point b) {
-  return {q::sub(q::mul(a.x, b.x), q::mul(a.y, b.y)),
-          q::add(q::mul(a.x, b.y), q::mul(a.y, b.x))};
-}
-__global__ void make_domain(uint32_t *out, uint32_t log, Point initial,
-                            Point step) {
-  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= (1u << log))
-    return;
-  const uint32_t index = __brev(row) >> (32 - log);
-  const bool conjugate = index >= (1u << (log - 1));
-  uint32_t exponent = index & ((1u << (log - 1)) - 1);
-  Point value = initial;
-  while (exponent) {
-    if (exponent & 1)
-      value = add(value, step);
-    step = add(step, step);
-    exponent >>= 1;
-  }
-  out[uint64_t(row) * 2] = value.x;
-  out[uint64_t(row) * 2 + 1] = conjugate ? q::sub(0, value.y) : value.y;
 }
 struct ResidentOwner {
   void *ctx = nullptr;
@@ -434,11 +408,8 @@ struct ResidentOwner {
     StwoRv64Plane result{ptr, words, 1, 0};
     void *raw = nullptr;
     CHECK(stwo_exec_context_lane_stream(ctx, 0, &raw));
-    make_domain<<<((1u << log) + 127) / 128, 128, 0,
-                  reinterpret_cast<cudaStream_t>(raw)>>>(
-        ptr, log, {parameters[0], parameters[1]},
-        {parameters[2], parameters[3]});
-    CHECK(cudaPeekAtLastError());
+    rv64_pcs_pipeline::launch_domain(ptr, log, parameters.data(),
+                                     reinterpret_cast<cudaStream_t>(raw));
     domains.push_back({log, key, result});
     allocated_bytes += words * 4;
     return result;

@@ -120,36 +120,29 @@ void n2b_continue(
     const M31 *input = inputs.column(column_index);
     M31 *column = columns.column(column_index);
     M31 values[1u << LogValues];
-    uint32_t input_count = 0;
+    // The coefficient entry point starts at stage one, with at most
+    // half a domain. Each leading zero butterfly just duplicates its
+    // lower operand. Keep all register indices compile-time constant.
+    uint32_t padding = 0;
     if constexpr (LoadCoefficients) {
-        const uint32_t input_log_size = input_log_sizes[column_index];
-        const uint32_t requested_count = input_log_size < 31u
-            ? 1u << input_log_size
-            : 0u;
-        const uint32_t coefficient_domain_size = 1u << (log_n - 1u);
-        input_count = requested_count < coefficient_domain_size
-            ? requested_count
-            : coefficient_domain_size;
-    }
-
+        const uint32_t log = input_log_sizes[column_index];
+        const uint32_t count = log < 31u ? 1u << log : 0u;
+        padding = log < log_n ? log_n - log : 1u;
 #pragma unroll
-    for (uint32_t i = 0; i < 1u << LogValues; ++i) {
-        const uint32_t input_index =
-            block_start + i * (min_stride << LogWarps) + offset;
-        if constexpr (LoadCoefficients) {
-            values[i] = input_index < input_count ? input[input_index] : 0u;
-        } else {
-            values[i] = input[input_index];
+        for (uint32_t i = 0; i < 1u << (LogValues - 1); ++i) {
+            const uint32_t g = block_start + i * (min_stride << LogWarps) + offset;
+            values[i] = values[i + (1u << (LogValues - 1))] = g < count ? input[g] : 0u;
         }
-    }
-
-    uint32_t layer_size = 1u << (min_stage - 1u);
-    uint32_t layer_offset =
-        (1u << (log_n - 1u)) - (1u << min_stage);
-    // Compile-time trip counts and strides keep values[] register-resident
-    // (a runtime bound makes nvcc demote it to a local stack).
+    } else {
 #pragma unroll
-    for (uint32_t step = 0; step < LogValues; ++step) {
+        for (uint32_t i = 0; i < 1u << LogValues; ++i)
+            values[i] = input[block_start + i * (min_stride << LogWarps) + offset];
+    }
+    constexpr uint32_t first = LoadCoefficients ? 1u : 0u;
+    uint32_t layer_size = 1u << (min_stage + first - 1u);
+    uint32_t layer_offset = (1u << (log_n - 1u)) - (1u << (min_stage + first));
+#pragma unroll
+    for (uint32_t step = first; step < LogValues; ++step) {
         const uint32_t stage = min_stage + step;
         const uint32_t log_stride = LogValues - 1u - step;
 #pragma unroll
@@ -158,6 +151,10 @@ void n2b_continue(
             const uint32_t inner_pair = pair >> log_stride;
             const uint32_t left = group + (inner_pair << (log_stride + 1u));
             const uint32_t right = left + (1u << log_stride);
+            if (LoadCoefficients && step < padding) {
+                values[right] = values[left];
+                continue;
+            }
             const uint32_t outer_pair =
                 (block_start + offset) >> (1u + log_n - stage);
             const M31 product = m31_mul(
@@ -373,6 +370,28 @@ __global__ void n2b_final_block(
         warp_index << log_values_per_warp, log_n, IncludeCircle, twiddles, column);
 }
 
+template <bool LoadCoefficients>
+inline cudaError_t launch_n2b_interval(
+    ColumnSlab<const M31> inputs, const uint32_t *logs, ColumnSlab<M31> columns,
+    uint32_t log_n, uint32_t count, uint32_t start, uint32_t stages,
+    const M31 *twiddles, cudaStream_t stream) {
+    if (!count || !start || (LoadCoefficients && !logs) ||
+        (stages != 6 && stages != 8) || start + stages - 1u >= log_n)
+        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
+    const uint32_t end = start + stages - 1u;
+    const uint32_t stride = 1u << (log_n - end);
+    if (stride < 32u) return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
+    const dim3 grid{stride / 32u, 1u << (start - 1u), count};
+    const dim3 block{32, 1u << (stages / 2)};
+    if (stages == 6)
+        n2b_continue<3, 3, LoadCoefficients><<<grid, block, 0, stream>>>(
+            inputs, logs, columns, log_n, start, end, twiddles);
+    else
+        n2b_continue<4, 4, LoadCoefficients><<<grid, block, 0, stream>>>(
+            inputs, logs, columns, log_n, start, end, twiddles);
+    return cudaPeekAtLastError();
+}
+
 inline cudaError_t launch_n2b_continue(
     ColumnSlab<M31> columns,
     uint32_t log_n,
@@ -381,47 +400,8 @@ inline cudaError_t launch_n2b_continue(
     uint32_t stages,
     const M31 *twiddles,
     cudaStream_t stream) {
-    if (column_count == 0 || start_stage == 0 ||
-        start_stage + stages - 1u >= log_n) {
-        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    }
-    const uint32_t end_stage = start_stage + stages - 1u;
-    const uint32_t min_stride = 1u << (log_n - end_stage);
-    if (min_stride < 32u) return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    if (stages == 6) {
-        const dim3 block{32, 8};
-        const dim3 grid{
-            min_stride / 32u,
-            (1u << log_n) / (min_stride << 6u),
-            column_count,
-        };
-        n2b_continue<3><<<grid, block, 0, stream>>>(
-            {columns.base, columns.stride_words},
-            nullptr,
-            columns,
-            log_n,
-            start_stage,
-            end_stage,
-            twiddles);
-    } else if (stages == 8) {
-        const dim3 block{32, 16};
-        const dim3 grid{
-            min_stride / 32u,
-            (1u << log_n) / (min_stride << 8u),
-            column_count,
-        };
-        n2b_continue<4><<<grid, block, 0, stream>>>(
-            {columns.base, columns.stride_words},
-            nullptr,
-            columns,
-            log_n,
-            start_stage,
-            end_stage,
-            twiddles);
-    } else {
-        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    }
-    return cudaPeekAtLastError();
+    return launch_n2b_interval<false>({columns.base, columns.stride_words}, nullptr,
+        columns, log_n, column_count, start_stage, stages, twiddles, stream);
 }
 
 inline cudaError_t launch_n2b_first_from_coefficients(
@@ -433,46 +413,8 @@ inline cudaError_t launch_n2b_first_from_coefficients(
     uint32_t stages,
     const M31 *twiddles,
     cudaStream_t stream) {
-    if (column_count == 0 || coefficient_log_sizes == nullptr ||
-        stages >= log_n) {
-        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    }
-    const uint32_t min_stride = 1u << (log_n - stages);
-    if (min_stride < 32u) return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    if (stages == 6) {
-        const dim3 block{32, 8};
-        const dim3 grid{
-            min_stride / 32u,
-            (1u << log_n) / (min_stride << 6u),
-            column_count,
-        };
-        n2b_continue<3, 3, true><<<grid, block, 0, stream>>>(
-            coefficients,
-            coefficient_log_sizes,
-            evaluations,
-            log_n,
-            1u,
-            stages,
-            twiddles);
-    } else if (stages == 8) {
-        const dim3 block{32, 16};
-        const dim3 grid{
-            min_stride / 32u,
-            (1u << log_n) / (min_stride << 8u),
-            column_count,
-        };
-        n2b_continue<4, 4, true><<<grid, block, 0, stream>>>(
-            coefficients,
-            coefficient_log_sizes,
-            evaluations,
-            log_n,
-            1u,
-            stages,
-            twiddles);
-    } else {
-        return STWO_CUDA_ERROR_INVALID_CONFIGURATION;
-    }
-    return cudaPeekAtLastError();
+    return launch_n2b_interval<true>(coefficients, coefficient_log_sizes,
+        evaluations, log_n, column_count, 1u, stages, twiddles, stream);
 }
 
 template <bool IncludeCircle>

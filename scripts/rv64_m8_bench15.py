@@ -2,10 +2,12 @@
 """RV64 M8 15-block benchmark: one command, the M3 basket, the final M8 path.
 
 Runs the live recursive service or compares pinned benchmark arms.
+The standalone cpu command requires neither the pod tree nor a GPU.
 
 Subcommands (run on the pod from /workspace/m3/src/<stream>, never wrapped in
 `flock gpu.lock`: the harness takes the GPU lock per service itself):
 
+  cpu       paired CPU production through recursive publication and fresh verification
   pin       freeze driver/receiver/CUDA image/addons into assets.json (sha256)
   check     inventory every input the basket needs (paths, sizes, sha256),
             report anything missing and how to regenerate it; no GPU
@@ -713,6 +715,11 @@ def live_basket(args):
     overlay.update(STWO_RV64_M8_TRUTH_SPLIT='1', STWO_RV64_M8_OUTER_CLASS_PLAN='1')
     overlay.update(extra_environment(args.env))
     environment = {**stack.arm_environment(preset, 'baseline', paths), **overlay}
+    if any('keccak_max_log' in p for p in workload.values()) and (
+            not args.guest_request or preset.get('coalesce_truth_families', True) is not True or
+            environment.get('STWO_RV64_NATIVE_VERSION') != 'v1-flat' or
+            environment.get('STWO_RV64_M8_TRUTH_SPLIT') != '1'):
+        raise ValueError('a pinned Keccak comparison needs a fresh flat coalesced CUDA workload')
     if environment['STWO_RV64_M8_GPU_NATIVE'] != '1' or 'STWO_RV64_GPU_HOST_RETAINED' in environment:
         raise ValueError('live benchmark requires the GPU-native scheduler and device-resident proofs')
     validate_service_environment(environment, paths, pins)
@@ -746,6 +753,11 @@ def live_basket(args):
     result = accepted_run(run, blocks, pins, args.quiet_mode == 'enforce', require_native=True,
                           guest_census=census if args.guest_execution == 'cuda' else None)
     result['gpu'] = config['gpu']
+    if any('keccak_max_log' in p for p in workload.values()):
+        result['keccak_max_log'] = workload[blocks[0]]['keccak_max_log']
+        if (len(blocks) == 15 and result['qualified_latency'] and
+                all(r['guest'].get('executor') == 'cuda' for r in result['requests'])):
+            result['under_10s_mean_ticket_to_root'] = result['ticket_to_root_mean_s'] < 10
     atomic(args.out / 'live.json', result)
     if args.compare_cpu:
         from scripts.rv64.rv64_live_service import compare_cpu
@@ -770,6 +782,12 @@ def arms_type(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='mode', required=True)
+    cpu = sub.add_parser('cpu', help='compare two CPU builds across all 15 full blocks')
+    cpu.add_argument('--workload', type=Path, required=True, help='guest, execution census and resource limits')
+    cpu.add_argument('--assets', type=Path, help='SHA-256 pinned base and candidate CPU executables')
+    cpu.add_argument('--rounds', type=positive_capacity, default=3, help='pairs per block')
+    cpu.add_argument('--check-only', action='store_true', help='check inputs and any supplied executables only')
+    cpu.add_argument('--out', type=Path, help='new evidence directory for both arms')
     p = sub.add_parser('pin', help='freeze the benchmark assets')
     p.add_argument('--runtime', type=Path, default=RUNTIME, help='frozen CUDA runtime (library/sparse/observer/guard)')
     for name in ('driver', 'receiver', 'addon', 'outer_fs'):
@@ -829,7 +847,12 @@ def main():
     t.add_argument('--out', required=True, type=Path)
     t.add_argument('--arms', type=arms_type)
     args = parser.parse_args()
-    if args.mode == 'pin':
+    if args.mode == 'cpu':
+        from scripts.rv64.rv64_m8_bench15_lib.cpu import run
+        if not args.check_only and (not args.assets or not args.out):
+            parser.error('cpu requires --assets and --out unless --check-only is selected')
+        run(args)
+    elif args.mode == 'pin':
         pin(args)
     elif args.mode == 'check':
         if check(args)['status'] != 'READY':

@@ -13,10 +13,10 @@ __host__ __device__ __forceinline__ void expand_eq_tile(OM31 value, const uint32
     if constexpr (Levels == 0)
         store(output, stride, index + uint64_t(group) * half, value);
     else {
-        const OM31 y = from_words(point + 8 * first);
-        expand_eq_tile<Levels - 1>(mul(value, sub(one(), y)), point, first + 1, output, stride,
+        const OM31 right = mul(value, from_words(point + 8 * first));
+        expand_eq_tile<Levels - 1>(sub(value, right), point, first + 1, output, stride,
                                    index, half, group);
-        expand_eq_tile<Levels - 1>(mul(value, y), point, first + 1, output, stride, index, half,
+        expand_eq_tile<Levels - 1>(right, point, first + 1, output, stride, index, half,
                                    group + (1u << (Levels - 1)));
     }
 }

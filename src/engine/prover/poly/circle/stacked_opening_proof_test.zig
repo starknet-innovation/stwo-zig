@@ -280,7 +280,9 @@ fn proveAndReceive(comptime random_odd: bool) !void {
     defer projection.deinit(alloc);
     var reference_opening = try tree.decommit(alloc, projection.positions, &trace_columns);
     defer reference_opening.deinit(alloc);
-    const coefficient_bytes = @sizeOf(Base) * rows * width * groups;
+    // The budget is live packing scratch. One physical column must suffice,
+    // even when the compact tree has dropped its bottom levels.
+    const coefficient_bytes = @sizeOf(Base) * rows * width;
     try std.testing.expectError(error.PackedCoefficientBudget, Source.open(alloc, &layout, &compact, &logical, projection.positions, coefficient_bytes - 1));
     var opening = try Source.open(alloc, &layout, &compact, &logical, projection.positions, coefficient_bytes);
     defer opening.deinit(alloc);
@@ -290,7 +292,26 @@ fn proveAndReceive(comptime random_odd: bool) !void {
     defer alloc.free(direct_indices);
     var direct_opening = try small_tree.decommit(alloc, direct_indices, &.{&small_trace});
     defer direct_opening.deinit(alloc);
-    try receive(random_odd, roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &layout);
+    var independent = try sourceLayout(1);
+    defer independent.deinit(alloc);
+    try receive(random_odd, roots, &samples, direct_sample, &opening, &direct_opening, result.fri_proof.proof, &independent);
+    {
+        const Pools = @import("../../work_pool.zig");
+        var pool: Pools.WorkPool = undefined;
+        try pool.initInPlaceWithOptions(.{ .worker_count = 4 });
+        defer pool.deinit();
+        var binding = try Pools.ScopedPoolBinding.init(&pool);
+        defer binding.deinit();
+        for ([_]usize{ 1, 2, groups }) |slots| {
+            var parallel = try Source.open(alloc, &layout, &compact, &logical, projection.positions, coefficient_bytes * slots);
+            defer parallel.deinit(alloc);
+            try std.testing.expectEqualDeep(reference_opening.queried_values, parallel.queried_values);
+            try std.testing.expectEqualDeep(reference_opening.decommitment.decommitment, parallel.decommitment.decommitment);
+        }
+    }
+    var malformed = logical;
+    malformed[malformed.len - 1] = try Poly.initBorrowed(columns[0][0 .. rows / 2]);
+    try std.testing.expectError(error.InvalidPackedSourceShape, Source.open(alloc, &layout, &compact, &malformed, projection.positions, coefficient_bytes));
 
     var wrong_tree = try sourceLayout(2);
     defer wrong_tree.deinit(alloc);

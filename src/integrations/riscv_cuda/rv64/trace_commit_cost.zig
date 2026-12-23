@@ -46,13 +46,18 @@ pub fn init(a: std.mem.Allocator, input: Input) !Plan {
     defer a.free(rows);
     var coefficient_words: u64 = 0;
     var max_log: u32 = 0;
-    for (input.logs, rows) |log, *row| {
+    var counts: [29]usize = @splat(0);
+    for (input.logs) |log| {
         if (log == 0 or log > 28 - input.beta) return error.InvalidTraceCommitGeometry;
         coefficient_words = try std.math.add(u64, coefficient_words, @as(u64, 1) << @intCast(log));
-        row.* = @as(u32, 1) << @intCast(log + input.beta);
+        counts[log + input.beta] += 1;
         max_log = @max(max_log, log);
     }
-    std.mem.sort(u32, rows, {}, std.sort.asc(u32));
+    var at: usize = 0;
+    for (counts, 0..) |count, log| {
+        @memset(rows[at..][0..count], @as(u32, 1) << @intCast(log));
+        at += count;
+    }
     const eval_log = max_log + input.beta;
     const tw_words = @as(u64, 1) << @intCast(eval_log - 1);
     const eval_words = try std.math.mul(u64, coefficient_words, @as(u64, 1) << @intCast(input.beta));

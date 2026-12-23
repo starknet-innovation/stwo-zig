@@ -291,8 +291,8 @@ pub const Job = struct {
             if (self.cache_hit and self.cached.?.fresh) return error.PersistentClassNotWarmed;
         }
         try self.uploadColumns(s, region.buffer);
-        try self.plan.stage(s, self.inputs);
-        if (self.source_plan) |*p| try p.stage(s, self.inputs);
+        try self.plan.stageDevice(s, self.inputs.len);
+        if (self.source_plan) |*p| try p.stageDevice(s, self.inputs.len);
     }
 
     fn uploadColumns(self: *Job, s: *api.Stager, region: api.DeviceBuffer) !void {

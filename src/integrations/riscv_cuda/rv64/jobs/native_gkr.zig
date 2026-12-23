@@ -10,6 +10,7 @@
 //! a mismatch fails the request. Salted native-GKR v2 is refused here.
 //! Existing OM31 fold/sum and tail kernels preserve that transcript order.
 const std = @import("std");
+const Copies = @import("column_copy_runs.zig");
 const Wire = @import("native_gkr_wire.zig");
 const core = @import("stwo_core");
 const engine = @import("stwo_prover_engine");
@@ -54,7 +55,6 @@ const Projection = extern struct {
 const Launch = *const fn (*anyopaque, *const Projection) callconv(.c) c_int;
 const N2b = *const fn ([*]u32, usize, u32, u32, [*]const u32, u32, u32, *anyopaque, *u32) callconv(.c) c_int;
 const Gather = *const fn (*anyopaque, u32, [*]const u32, [*]u32, [*]const u32, u32, u32, [*]u32) callconv(.c) c_int;
-const CopyD2d = *const fn (*anyopaque, *anyopaque, *const anyopaque, usize) callconv(.c) c_int;
 const Memset = *const fn (*anyopaque, *anyopaque, c_int, usize) callconv(.c) c_int;
 
 /// Legacy constants (gkr_stage.zig): relation reservoir 10 x 31 felts, the
@@ -67,28 +67,26 @@ const relations = std.enums.values(Source.Fractions.Relation);
 pub const Symbols = struct {
     n2b: N2b,
     gather: Gather,
-    copy_d2d: CopyD2d,
+    copy_d2d: Copies.Copy,
+    validate_allocation: ?Copies.Validate = null,
     memset: Memset,
     launch: [F.count]?Launch,
     numerical: N.Api,
     /// Available proof-preserving numerical schedules for this device image.
-    batched_oracles: bool,
-    batched_trees: bool,
-    batched_tail: bool,
-    batched_fold_sum: bool,
+    batched_oracles: bool = false,
+    batched_trees: bool = false,
+    batched_tail: bool = false,
+    batched_fold_sum: bool = false,
 
     pub fn load(base: *std.DynLib) !Symbols {
         var out: Symbols = .{
             .n2b = try lookup(N2b, base, "stwo_ntt_n2b_columns_on"),
             .gather = try lookup(Gather, base, "stwo_rv64_parameter_gather_on"),
-            .copy_d2d = try lookup(CopyD2d, base, "stwo_exec_context_memcpy_d2d_async"),
+            .copy_d2d = try lookup(Copies.Copy, base, "stwo_exec_context_memcpy_d2d_async"),
+            .validate_allocation = base.lookup(Copies.Validate, "stwo_exec_context_validate_allocation"),
             .memset = try lookup(Memset, base, "stwo_exec_context_memset_async"),
             .launch = undefined,
             .numerical = try N.Api.load(base),
-            .batched_oracles = false,
-            .batched_trees = false,
-            .batched_tail = false,
-            .batched_fold_sum = false,
         };
         for (&out.launch, 0..) |*launch, i| {
             var name: [32]u8 = undefined;
@@ -283,36 +281,24 @@ pub const Plan = struct {
             offset.* = staged;
             staged += 2 * item.offsets.len + Source.Public.count;
         }
-        const order = try a.alloc(usize, source.columns.len);
-        errdefer a.free(order);
-        const logs = try a.alloc(u32, source.columns.len);
-        errdefer a.free(logs);
-        for (fixed, 0..) |c, i| logs[i] = c.log_size;
-        for (main, 0..) |c, i| logs[fixed.len + i] = c.log_size;
-        {
-            var cells: usize = 0;
-            for (source.columns, order) |column, *original| {
-                original.* = for (source.offsets, 0..) |offset, i| {
-                    if (offset == cells and logs[i] == column.log_size) break i;
-                } else return error.InvalidGkrSourceColumn;
-                cells += @as(usize, 1) << @intCast(column.log_size);
-            }
-        }
+        // Borrow the catalogue's stable permutation and verify every offset.
+        var cells: usize = 0;
         var host_words: usize = 0;
-        for (source.columns) |column| if (column.device == null) {
-            host_words += @as(usize, 1) << @intCast(column.log_size);
-        };
+        for (source.columns, source.order) |column, original| {
+            if (source.offsets[original] != cells or source.logs[original] != column.log_size) return error.InvalidGkrSourceColumn;
+            const count = @as(usize, 1) << @intCast(column.log_size);
+            if (column.device == null) host_words += count;
+            cells += count;
+        }
         const mixes = 1 + instance_mixes_per_instance * instances.len;
         const prefix = childPrefix(scope, instances);
-        return .{ .a = a, .catalogue = catalogue, .source = source, .variables = variables, .traversal = traversal, .v3 = v3, .relation_count = relation_count, .byte_cap = byte_cap, .fixed_count = fixed.len, .constants = constants, .prefix = seedWords(prefix), .prefix_channel = prefix, .instances = words, .order = order, .logs = logs, .instance_mixes = mixes, .child_steps = @intCast(1 + mixes + 1 + 2 * relation_count), .staged_words = staged, .item_offsets = item_offsets, .twiddle_words = @as(usize, 1) << @intCast(source.max_log - 1), .host_column_words = host_words, .fields = .{ .base = base, .layers = traversal.layers } };
+        return .{ .a = a, .catalogue = catalogue, .source = source, .variables = variables, .traversal = traversal, .v3 = v3, .relation_count = relation_count, .byte_cap = byte_cap, .fixed_count = fixed.len, .constants = constants, .prefix = seedWords(prefix), .prefix_channel = prefix, .instances = words, .order = source.order, .logs = source.logs, .instance_mixes = mixes, .child_steps = @intCast(1 + mixes + 1 + 2 * relation_count), .staged_words = staged, .item_offsets = item_offsets, .twiddle_words = @as(usize, 1) << @intCast(source.max_log - 1), .host_column_words = host_words, .fields = .{ .base = base, .layers = traversal.layers } };
     }
     pub fn deinit(self: *Plan) void {
         self.source.deinit();
         self.a.free(self.variables);
         self.a.free(self.instances);
         self.a.free(self.item_offsets);
-        self.a.free(self.order);
-        self.a.free(self.logs);
         self.* = undefined;
     }
     /// Slab fields of the section (add to the job's ProofLayout before enqueue).
@@ -432,12 +418,6 @@ pub const Gkr = struct {
         self.* = undefined;
     }
 
-    /// Phase 1 when every column is device-resident at enqueue (the segment's
-    /// own FIXED/MAIN commitments in the same job): metadata and twiddles only.
-    pub fn stageCommitted(self: *Gkr, s: *api.Stager) !void {
-        for (self.views) |*v| v.* = .{ .device = @ptrFromInt(@alignOf(u32)) }; // placeholders: "device at enqueue"
-        try self.stage(s, self.views);
-    }
     /// Phase 2 fed by the job's committed FIXED and MAIN trees (original column
     /// order, coefficient views) and the device MAIN root they produced.
     pub fn enqueueCommitted(self: *Gkr, e: *api.Enqueue, fixed_plan: anytype, fixed: anytype, main_plan: anytype, main: anytype, main_root: api.DeviceBuffer) !void {
@@ -451,12 +431,10 @@ pub const Gkr = struct {
         try self.enqueue(e, self.views, main_root);
     }
 
-    /// Phase 1: metadata (prefix checkpoint, constants, instance words, per
-    /// item offsets/public values), class twiddles (persistent, keyed by the
-    /// largest log) and host columns (`inputs`, original order).
-    pub fn stage(self: *Gkr, s: *api.Stager, inputs: []const Input) !void {
+    /// Committed inputs only require metadata and class twiddles.
+    pub fn stageCommitted(self: *Gkr, s: *api.Stager) !void {
         const p = self.plan;
-        if (inputs.len != p.logs.len) return error.NativeGkrInputCount;
+        if (self.views.len != p.logs.len) return error.NativeGkrInputCount;
         const meta = try s.pinned(p.staged_words);
         @memset(meta, 0);
         meta[0..9].* = p.prefix;
@@ -474,24 +452,16 @@ pub const Gkr = struct {
         const tw = try s.persistent(key, p.twiddle_words);
         if (tw.fresh) try Circle.fill(self.a, s, tw.buffer, p.source.max_log, .forward);
         self.twiddles = tw.buffer;
-        var words: usize = 0;
-        for (inputs, p.logs, self.host_offsets) |input, log, *offset| {
-            offset.* = words;
-            if (input.device != null) continue;
-            if (input.host.len != @as(usize, 1) << @intCast(log)) return error.InvalidGkrSourceColumn;
-            words += input.host.len;
-        }
         self.host_columns = null;
-        if (words != 0) {
-            var fresh = true;
-            const region = if (self.host_key) |hk| blk: {
-                const persistent = try s.persistent(hk, words);
-                fresh = persistent.fresh;
-                break :blk persistent.buffer;
-            } else try s.alloc(words);
-            if (fresh) for (inputs, self.host_offsets) |input, offset| if (input.device == null) try s.upload(try region.slice(offset, input.host.len), input.host);
-            self.host_columns = region;
-        }
+    }
+    pub fn stage(self: *Gkr, s: *api.Stager, inputs: []const Input) !void {
+        if (inputs.len != self.plan.logs.len) return error.NativeGkrInputCount;
+        try self.stageCommitted(s);
+        const words = try Copies.hostWords(inputs, self.plan.logs, self.host_offsets, error.InvalidGkrSourceColumn);
+        if (words == 0) return;
+        const region: api.Persistent = if (self.host_key) |hk| try s.persistent(hk, words) else .{ .buffer = try s.alloc(words), .fresh = true };
+        if (region.fresh) try Copies.uploadHost(s, try region.buffer.slice(0, words), inputs, self.host_offsets);
+        self.host_columns = region.buffer;
     }
 
     /// Phase 2. `main_root`: the device MAIN root (8 words) the child transcript
@@ -543,14 +513,15 @@ pub const Gkr = struct {
         }
         const terminal_state = try e.alloc(A.gkr_state_words);
         const values = try e.alloc(p.source.cells);
-        // Ingress in sorted order (Sources.Plan offsets), device or staged host.
+        var copies = Copies.Runs{ .ctx = ctx, .copy = sym.copy_d2d, .validate = sym.validate_allocation };
         var cells: usize = 0;
         for (p.source.columns, p.order) |column, original| {
             const count = @as(usize, 1) << @intCast(column.log_size);
             const from: [*]const u32 = if (inputs[original].device) |d| d else (self.host_columns orelse return error.NativeGkrNotStaged).ptr + self.host_offsets[original];
-            try check(sym.copy_d2d(ctx, values.ptr + cells, from, count * 4));
+            try copies.push(values.ptr + cells, from, count);
             cells += count;
         }
+        try copies.finish();
         var launches: u32 = 0;
         for (p.source.groups) |group| {
             const count = @as(u32, 1) << @intCast(group.log - 1);

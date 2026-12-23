@@ -256,7 +256,7 @@ pub fn chiTableEntry(row: u32) Error!ChiTableEntry {
     var theta_b: [5]u8 = undefined;
     var packed_input: u32 = @as(u32, iota) * geometry.chi_span;
     var power: u32 = 1;
-    for (0..5) |x| {
+    inline for (0..5) |x| {
         const digit: u8 = @truncate(encoded % geometry.chi_digit_radix);
         encoded /= geometry.chi_digit_radix;
         theta_a[x] = digit & 3;
@@ -266,7 +266,7 @@ pub fn chiTableEntry(row: u32) Error!ChiTableEntry {
     }
 
     var output: [5]u8 = undefined;
-    for (0..5) |x| {
+    inline for (0..5) |x| {
         const next = (x + 1) % 5;
         const next2 = (x + 2) % 5;
         const out_a = (theta_a[x] + (1 - (theta_a[next] & 1)) *

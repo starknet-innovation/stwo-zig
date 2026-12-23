@@ -124,75 +124,7 @@ pub fn Operations(comptime H: type) type {
                 }
             }
 
-            if (comptime @hasDecl(H, "nodeSeed") and @hasDecl(H, "hashChildrenWithSeed")) {
-                const seed = H.nodeSeed();
-                var i_seeded: usize = 0;
-                if (comptime blake2_stream4.supports(H)) {
-                    while (i_seeded + 8 <= out.len) : (i_seeded += 8) {
-                        const children: *const [16]H.Hash = @ptrCast(&prev_layer[2 * i_seeded]);
-                        const hashes = blake2_stream4.hashChildren8(H, seed, children);
-                        inline for (0..8) |lane| out[i_seeded + lane] = hashes[lane];
-                    }
-                }
-                if (comptime @hasDecl(H, "hashChildrenWithSeed4")) {
-                    while (i_seeded + 4 <= out.len) : (i_seeded += 4) {
-                        const children: *const [8]H.Hash = @ptrCast(&prev_layer[2 * i_seeded]);
-                        const hashes = H.hashChildrenWithSeed4(seed, children);
-                        inline for (0..4) |lane| out[i_seeded + lane] = hashes[lane];
-                    }
-                }
-                while (i_seeded + 4 <= out.len) : (i_seeded += 4) {
-                    out[i_seeded] = H.hashChildrenWithSeed(seed, .{
-                        .left = prev_layer[2 * i_seeded],
-                        .right = prev_layer[2 * i_seeded + 1],
-                    });
-                    out[i_seeded + 1] = H.hashChildrenWithSeed(seed, .{
-                        .left = prev_layer[2 * (i_seeded + 1)],
-                        .right = prev_layer[2 * (i_seeded + 1) + 1],
-                    });
-                    out[i_seeded + 2] = H.hashChildrenWithSeed(seed, .{
-                        .left = prev_layer[2 * (i_seeded + 2)],
-                        .right = prev_layer[2 * (i_seeded + 2) + 1],
-                    });
-                    out[i_seeded + 3] = H.hashChildrenWithSeed(seed, .{
-                        .left = prev_layer[2 * (i_seeded + 3)],
-                        .right = prev_layer[2 * (i_seeded + 3) + 1],
-                    });
-                }
-                while (i_seeded < out.len) : (i_seeded += 1) {
-                    out[i_seeded] = H.hashChildrenWithSeed(seed, .{
-                        .left = prev_layer[2 * i_seeded],
-                        .right = prev_layer[2 * i_seeded + 1],
-                    });
-                }
-                return out;
-            }
-
-            var i: usize = 0;
-            while (i + 4 <= out.len) : (i += 4) {
-                out[i] = H.hashChildren(.{
-                    .left = prev_layer[2 * i],
-                    .right = prev_layer[2 * i + 1],
-                });
-                out[i + 1] = H.hashChildren(.{
-                    .left = prev_layer[2 * (i + 1)],
-                    .right = prev_layer[2 * (i + 1) + 1],
-                });
-                out[i + 2] = H.hashChildren(.{
-                    .left = prev_layer[2 * (i + 2)],
-                    .right = prev_layer[2 * (i + 2) + 1],
-                });
-                out[i + 3] = H.hashChildren(.{
-                    .left = prev_layer[2 * (i + 3)],
-                    .right = prev_layer[2 * (i + 3) + 1],
-                });
-            }
-            while (i < out.len) : (i += 1) {
-                out[i] = H.hashChildren(.{
-                    .left = prev_layer[2 * i],
-                    .right = prev_layer[2 * i + 1],
-                });
-            }
+            buildLevelRangeSerial(out, prev_layer, 0, out.len);
             return out;
         }
 

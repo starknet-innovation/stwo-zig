@@ -679,7 +679,7 @@ test "packed radix-8 pass matches three independent stages" {
         for (input) |*value| value.* = M31.fromCanonical(random.intRangeLessThan(u32, 0, m31.Modulus));
         for (twiddles) |*value| value.* = M31.fromCanonical(random.intRangeLessThan(u32, 1, m31.Modulus));
 
-        const forward_stages = [_]u32{ 9, 5 };
+        const forward_stages = [_]u32{ 9, 8, 7, 6, 5, 4 };
         for (forward_stages) |highest_stage| {
             @memcpy(expected, input);
             @memcpy(actual, input);
@@ -706,7 +706,7 @@ test "packed radix-8 pass matches three independent stages" {
         fftThreeLayersForwardPackedM31FromDuplicatedHalf(actual, log_size, 8, twiddles);
         try std.testing.expectEqualSlices(M31, expected, actual);
 
-        const inverse_stages = [_]u32{ 3, 7 };
+        const inverse_stages = [_]u32{ 2, 3, 4, 5, 6, 7 };
         for (inverse_stages) |lowest_stage| {
             @memcpy(expected, input);
             @memcpy(actual, input);

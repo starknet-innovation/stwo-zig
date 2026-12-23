@@ -4,6 +4,14 @@ const core = @import("stwo_core");
 const engine = @import("stwo_prover_engine");
 const api = @import("api.zig");
 
+/// Phase 1: one persistent forward tower per role height.
+pub fn stageForward(a: std.mem.Allocator, s: *api.Stager, log: u32) !api.DeviceBuffer {
+    const tw_len = @as(usize, 1) << @intCast(log - 1);
+    const region = try s.persistent(tableKey(log, .forward), tw_len);
+    if (region.fresh) try fill(a, s, region.buffer, log, .forward);
+    return region.buffer;
+}
+
 pub fn pairKey(log: u32) [32]u8 {
     return tableKey(log, .both);
 }

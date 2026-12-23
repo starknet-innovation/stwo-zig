@@ -109,79 +109,76 @@ __global__ void keccak_witness(StwoRv64KeccakWitness j) {
   if(j.policy)keccak_write(j,base+28,a,b,0,0,lane,id,second,3,false);
 }
 // ---- M8 T9 coalesced path (STWO_RV64_M8_WITNESS_COALESCE=1; same ABI, same counts) ----
-// keccak_witness writes every bit-column of one logical row with a 4-byte store
-// to keccak_physical(row): a store instruction touches 25 sectors, and the 8
-// rows of a 32 B sector belong to pairs n/4 logical rows apart, so DRAM sees a
-// read-modify-write per 4 bytes ([M] census2: 38-75 GB/s). Physical-row tiles
-// cannot be formed inside one CTA (32 consecutive physical rows come from 32
-// logical rows n/32 apart). So the work is split in two coalesced passes:
-//   1. keccak_witness_staged: each warp runs its pair's permutation exactly as
-//      keccak_witness does (same lookup events, same atomics), and stages the
-//      25 distinct states + 24 parities in shared memory. The CTA then writes
-//      its 4 pairs' rows in CIRCLE order (even logical rows ascend from row/2,
-//      odd rows descend from n-1-row/2), so a warp store is 32 consecutive
-//      words. Every column of an active row is written (zeros included).
-//   2. keccak_bitrev: in-place circle -> bit-reversed physical permutation of
-//      each column, 32x32 shared tiles (both tiles of a brev pair are read
-//      before either is written), coalesced loads and stores. Inactive circle
-//      rows are read as zero, so MAIN needs no memset.
+// Keep 16 consecutive bit columns as two bitplanes in the first column
+// of their group until the final coalesced store. The three header columns
+// stay scalar. Each CTA reads a whole bit-reversal orbit before overwriting
+// either tile, and no other group reads any of its 16 destinations.
+constexpr uint32_t keccak_groups=1920/16,keccak_planes=keccak_groups+3;
+__device__ __forceinline__ void keccak_pack(uint32_t *out,uint64_t n,uint64_t a,uint64_t b) {
+#pragma unroll
+  for(uint32_t z=0;z<64;z+=16)out[z*n]=(uint32_t(a>>z)&0xffffu)|(uint32_t(b>>z)<<16);
+}
+__device__ __forceinline__ uint32_t *keccak_group(uint32_t *main,uint64_t n,uint32_t g) {
+  return main+(g<keccak_groups?16*g:1920+(g-keccak_groups))*n;
+}
+__device__ __forceinline__ void keccak_publish(uint32_t *out,uint64_t n,uint32_t g,uint32_t word) {
+  if(g>=keccak_groups){*out=word;return;}
+#pragma unroll
+  for(uint32_t z=0;z<16;++z)out[z*n]=((word>>z)&1u)|(((word>>(16+z))&1u)<<3);
+}
 constexpr uint32_t keccak_stage_warps=4;
 struct KeccakStage {uint64_t a[25][25],b[25][25],pa[24][5],pb[24][5];};  // 11,920 B per warp
 static_assert(sizeof(KeccakStage)*keccak_stage_warps<=48u*1024u,"static shared memory");
-// One round's lookup events, verbatim from keccak_witness (same tuples, same
-// order). Global: the original atomics + overflow status. Shared: privatised
-// table indexed by logical row (policy 1 only; keccak_witness_counts flushes
-// bin i to keccak_physical(i), where keccak_count puts it).
+// A warp builds the same five chi digits at z=lane and z=lane+32.
+// Each sum is 0..3 and the two 21-bit keys cannot carry into each other.
 template<bool Shared>
 __device__ __forceinline__ void keccak_events(const StwoRv64KeccakWitness &j,uint32_t round,uint32_t lane,uint64_t a,uint64_t b,
-    uint64_t pa,uint64_t pb,uint32_t *chi,uint32_t *xor5) {
-  if(j.policy) {
-    for(uint32_t event=lane;event<1600;event+=32) {
-      const uint32_t xx=(event/64)%5,yy=event/320,z=event%64;uint32_t row=0,power=1;
-      for(uint32_t offset=0;offset<3;++offset) {
-        const uint32_t target=(xx+offset)%5,sx=(target+3*yy)%5,sy=target,sz=(z+64-keccak_rho[sx+5*sy])&63;
-        const uint32_t aa=keccak_bit(keccak_at(a,sx+5*sy),sz)+keccak_bit(keccak_at(pa,(sx+4)%5),sz)+keccak_bit(keccak_at(pa,(sx+1)%5),(sz+63)&63);
-        const uint32_t bb=keccak_bit(keccak_at(b,sx+5*sy),sz)+keccak_bit(keccak_at(pb,(sx+4)%5),sz)+keccak_bit(keccak_at(pb,(sx+1)%5),(sz+63)&63);
-        row+=power*(aa+4*bb);power*=16;
-      }
-      if(!xx&&!yy&&keccak_bit(keccak_rc[round],z))row+=4096;
-      if(Shared)atomicAdd(chi+row,1u);else keccak_count(chi,row,13,j.status);
+    uint64_t ra,uint64_t rb,uint64_t ha,uint64_t hb,uint32_t *chi,uint32_t *xor5) {
+  constexpr uint64_t mask=0x100000001ULL;
+  for(uint32_t y=0;y<5;++y) {
+    uint64_t keys=y?0:((keccak_rc[round]>>lane)&mask)<<20;
+#pragma unroll
+    for(uint32_t x=0;x<5;++x) {
+      const uint32_t src=x+5*y;
+      const uint64_t low=((keccak_at(ra,src)>>lane)&mask)|(((keccak_at(rb,src)>>lane)&mask)<<2);
+      const uint64_t high=((keccak_at(ha,src)>>lane)&mask)|(((keccak_at(hb,src)>>lane)&mask)<<2);
+      keys|=(low|(high<<1))<<(4*x);
     }
+#pragma unroll
+    for(uint32_t half=0;half<2;++half) {
+      const uint32_t row=uint32_t(keys>>(32*half));
+      if(!j.policy)keccak_count(chi,row,21,j.status);
+      else {
+        // Append the first two digits for the wrapping triples at x=3,4.
+        const uint32_t cyclic=(row&0xfffffu)|((row&255u)<<20);
+        for(uint32_t x=0;x<5;++x) {
+          const uint32_t triple=((cyclic>>(4*x))&4095u)|(x?0:(row>>20)<<12);
+          if(Shared)atomicAdd(chi+triple,1u);else keccak_count(chi,triple,13,j.status);
+        }
+      }
+    }
+  }
+  if(j.policy) {
     for(uint32_t event=lane;event<320;event+=32) {
       const uint32_t xx=event/64,z=event%64;uint32_t row=0,power=1;
       for(uint32_t yy=0;yy<5;++yy){const uint32_t aa=keccak_bit(keccak_at(a,xx+5*yy),z),bb=keccak_bit(keccak_at(b,xx+5*yy),z);row+=power*(aa+2*bb);power*=4;}
       if(Shared)atomicAdd(xor5+row,1u);else keccak_count(xor5,row,10,j.status);
     }
   } else if(!Shared) {
-  for(uint32_t event=lane;event<320;event+=32) {
-    const uint32_t yy=event/64,z=event%64;uint32_t row=0,power=1;
-    for(uint32_t xx=0;xx<5;++xx) {
-      const uint32_t sx=(xx+3*yy)%5,sy=xx,sz=(z+64-keccak_rho[sx+5*sy])&63;
-      const uint32_t ta=keccak_bit(keccak_at(a,sx+5*sy),sz)+keccak_bit(keccak_at(pa,(sx+4)%5),sz)+keccak_bit(keccak_at(pa,(sx+1)%5),(sz+63)&63);
-      const uint32_t tb=keccak_bit(keccak_at(b,sx+5*sy),sz)+keccak_bit(keccak_at(pb,(sx+4)%5),sz)+keccak_bit(keccak_at(pb,(sx+1)%5),(sz+63)&63);
-      row+=power*(ta+4*tb);power*=16;
-    }
-    if(!yy&&keccak_bit(keccak_rc[round],z))row+=1u<<20;
-    keccak_count(chi,row,21,j.status);
-  }
-  for(uint32_t group=0;group<4;++group) {
-    const uint32_t event=lane+32*group;uint32_t row=0,power=1;
-    for(uint32_t i=0;i<3;++i) {
-      const uint32_t position=3*event+i,xx=position<320?position/64:0,z=position%64;
-      uint32_t sa=0,sb=0;
+    for(uint32_t group=0;group<4;++group) {
+      const uint32_t event=lane+32*group;uint32_t row=0,power=1;
 #pragma unroll
-      for(uint32_t yy=0;yy<5;++yy) {
-        const uint32_t aa=keccak_bit(keccak_at(a,xx+5*yy),z),bb=keccak_bit(keccak_at(b,xx+5*yy),z);
-        if(position<320){sa+=aa;sb+=bb;}
+      for(uint32_t i=0;i<3;++i) {
+        const uint32_t pos=3*event+i,src=(pos<320?pos/64:0)+5*(pos&3),shift=pos&60;
+        const uint32_t sa=(keccak_at(a,src)>>shift)&7,sb=(keccak_at(b,src)>>shift)&7;
+        if(pos<320)row+=power*(sa+6*sb);
+        power*=36;
       }
-      row+=power*(sa+6*sb);power*=36;
+      if(event<107)keccak_count(xor5,row,16,j.status);
     }
-    if(event<107)keccak_count(xor5,row,16,j.status);
-  }
   }
 }
-// Permutation of one pair (warp), exactly as keccak_witness; Stage records
-// the 25 states and 24 parities, Count emits the lookup events.
+// One warp per pair. Stage records the states and parities. Count emits lookup events.
 template<bool Stage,uint32_t Count>  // Count: 0 none, 1 global, 2 shared
 __device__ __forceinline__ void keccak_pair(const StwoRv64KeccakWitness &j,uint32_t pair,uint32_t lane,KeccakStage *st,uint32_t *chi,uint32_t *xor5) {
   const uint32_t x=lane<25?lane%5:0,y=lane<25?lane/5:0;
@@ -193,16 +190,25 @@ __device__ __forceinline__ void keccak_pair(const StwoRv64KeccakWitness &j,uint3
   }
   if(Stage&&lane<25){st->a[0][lane]=a;st->b[0][lane]=b;}
   for(uint32_t round=0;round<24;++round) {
-    uint64_t pa=0,pb=0;
+    uint64_t pa=0,pb=0,sa=0,sb=0;
 #pragma unroll
-    for(uint32_t yy=0;yy<5;++yy){pa^=keccak_at(a,x+5*yy);pb^=keccak_at(b,x+5*yy);}
+    for(uint32_t yy=0;yy<5;++yy) {
+      const uint64_t va=keccak_at(a,x+5*yy),vb=keccak_at(b,x+5*yy);
+      pa^=va;pb^=vb;
+      // R27 lane x+5*y sums bits z=4*k+y in nibbles. Five ones cannot carry.
+      if(Count==1){sa+=(va>>y)&0x1111111111111111ULL;sb+=(vb>>y)&0x1111111111111111ULL;}
+    }
     if(Stage&&lane<5){st->pa[round][lane]=pa;st->pb[round][lane]=pb;}
-    if(Count)keccak_events<Count==2>(j,round,lane,a,b,pa,pb,chi,xor5);
-    const uint64_t ta=a^keccak_at(pa,(x+4)%5)^keccak_rot(keccak_at(pa,(x+1)%5),1);
-    const uint64_t tb=b^keccak_at(pb,(x+4)%5)^keccak_rot(keccak_at(pb,(x+1)%5),1);
-    uint32_t source=0;
-    for(uint32_t s=0;s<25;++s)if(s/5+5*((2*(s%5)+3*(s/5))%5)==lane)source=s;
-    const uint64_t ra=keccak_rot(keccak_at(ta,source),keccak_rho[source]),rb=keccak_rot(keccak_at(tb,source),keccak_rho[source]);
+    const uint64_t al=keccak_at(pa,(x+4)%5),ar=keccak_rot(keccak_at(pa,(x+1)%5),1);
+    const uint64_t bl=keccak_at(pb,(x+4)%5),br=keccak_rot(keccak_at(pb,(x+1)%5),1);
+    const uint32_t source=(x+3*y)%5+5*x,r=keccak_rho[source];
+    const uint64_t ra=keccak_rot(keccak_at(a^al^ar,source),r),rb=keccak_rot(keccak_at(b^bl^br,source),r);
+    if(Count) {
+      // The permutation gives the low bit. Route the majority (carry) identically.
+      const uint64_t ha=keccak_rot(keccak_at((a&al)|((a^al)&ar),source),r);
+      const uint64_t hb=keccak_rot(keccak_at((b&bl)|((b^bl)&br),source),r);
+      keccak_events<Count==2>(j,round,lane,j.policy?a:sa,j.policy?b:sb,ra,rb,ha,hb,chi,xor5);
+    }
     a=ra^((~keccak_at(ra,(x+1)%5+5*y))&keccak_at(ra,(x+2)%5+5*y));
     b=rb^((~keccak_at(rb,(x+1)%5+5*y))&keccak_at(rb,(x+2)%5+5*y));
     if(!lane){a^=keccak_rc[round];b^=keccak_rc[round];}
@@ -239,16 +245,11 @@ __global__ void __launch_bounds__(32*keccak_stage_warps) keccak_witness_staged(S
   uint32_t *out=j.main+circle;
   for(uint32_t l=0;l<25;++l) {
     const uint64_t va=src.a[s][l],vb=src.b[s][l];
-#pragma unroll 8
-    for(uint32_t bit=0;bit<64;++bit) {
-      const uint32_t ab=keccak_bit(va,bit),bb=keccak_bit(vb,bit);
-      out[uint64_t(64*l+bit)*n]=plane==1?1-ab:plane==2?ab:plane==3?bb:ab+8*bb;
-    }
+    keccak_pack(out+64*l*n,n,plane==1?~va:plane==3?vb:va,plane==0?vb:0);
   }
   for(uint32_t l=0;l<5;++l) {
     const uint64_t va=parity<24?src.pa[parity][l]:0,vb=parity<24?src.pb[parity][l]:0;
-#pragma unroll 8
-    for(uint32_t bit=0;bit<64;++bit)out[uint64_t(1600+64*l+bit)*n]=keccak_bit(va,bit)+8*keccak_bit(vb,bit);
+    keccak_pack(out+(1600+64*l)*n,n,va,vb);
   }
   out[1920*n]=1;out[1921*n]=second;out[1922*n]=id;
 }
@@ -277,7 +278,7 @@ __global__ void __launch_bounds__(256) keccak_bitrev(uint32_t *main,uint32_t log
   __shared__ uint32_t t0[32][33],t1[32][33];
   const uint32_t mbits=log-10,m=blockIdx.x,mp=keccak_brev(m,mbits);
   if(m>mp)return;
-  const uint64_t n=uint64_t(1)<<log;uint32_t *base=main+uint64_t(blockIdx.y)*n;
+  const uint64_t n=uint64_t(1)<<log;uint32_t *base=keccak_group(main,n,blockIdx.y);
   const uint32_t tx=threadIdx.x&31,ty=threadIdx.x/32,high=log-5;
 #pragma unroll
   for(uint32_t a=ty;a<32;a+=8) {
@@ -287,27 +288,23 @@ __global__ void __launch_bounds__(256) keccak_bitrev(uint32_t *main,uint32_t log
   }
   __syncthreads();
   const uint32_t rb=__brev(tx)>>27;
-#pragma unroll
+#pragma unroll 1
   for(uint32_t a=ty;a<32;a+=8) {
     const uint32_t ra=__brev(a)>>27;
-    base[(a<<high)|(mp<<5)|tx]=t0[rb][ra];
-    if(m!=mp)base[(a<<high)|(m<<5)|tx]=t1[rb][ra];
+    keccak_publish(base+((a<<high)|(mp<<5)|tx),n,blockIdx.y,t0[rb][ra]);
+    if(m!=mp)keccak_publish(base+((a<<high)|(m<<5)|tx),n,blockIdx.y,t1[rb][ra]);
   }
 }
-// log 5..9: one CTA per column holds the whole column.
+// log 5..9: one CTA holds a whole packed column or header.
 __global__ void __launch_bounds__(256) keccak_bitrev_small(uint32_t *main,uint32_t log,uint32_t even_end,uint32_t odd_begin) {
   __shared__ uint32_t column[512];
-  const uint32_t n=1u<<log;uint32_t *base=main+uint64_t(blockIdx.x)*n;
+  const uint32_t n=1u<<log;uint32_t *base=keccak_group(main,n,blockIdx.x);
   for(uint32_t c=threadIdx.x;c<n;c+=blockDim.x)column[c]=c<even_end||c>=odd_begin?base[c]:0;
   __syncthreads();
-  for(uint32_t p=threadIdx.x;p<n;p+=blockDim.x)base[p]=column[__brev(p)>>(32-log)];
+  for(uint32_t p=threadIdx.x;p<n;p+=blockDim.x)keccak_publish(base+p,n,blockIdx.x,column[__brev(p)>>(32-log)]);
 }
-// -1 = read STWO_RV64_M8_WITNESS_COALESCE once; tests may set 0/1 directly.
-static int keccak_coalesce=-1;
-static bool witness_coalesce() {
-  if(keccak_coalesce<0){const char *v=nullptr;keccak_coalesce=!(v&&v[0]=='0'&&!v[1]); /* default ON (M8 opt-combined): keccak_witness 0.342 -> staged+bitrev 0.021 GPU-s per warm 24628607 request [M] */}
-  return keccak_coalesce==1;
-}
+// Coalesced by default. Tests can select the direct reference path.
+static int keccak_coalesce=1;
 }
 extern "C" int stwo_rv64_keccak_witness_on(void *ctx,uint32_t lane,const StwoRv64KeccakWitness *p) {
   using namespace stwo::cuda::rv64;
@@ -316,7 +313,7 @@ extern "C" int stwo_rv64_keccak_witness_on(void *ctx,uint32_t lane,const StwoRv6
   Custody c(ctx,lane);
   if(!c.range(p->inputs,uint64_t(p->calls)*50,false)||!c.range(p->main,uint64_t(1923)<<p->log,true)||
       !c.range(p->chi,1u<<(p->policy?13:21),true)||!c.range(p->xor5,1u<<(p->policy?10:16),true)||!c.range(p->status,1,true))return c.status;
-  const bool coalesce=witness_coalesce();
+  const bool coalesce=keccak_coalesce==1;
   int status=coalesce?0:int(cudaMemsetAsync(p->main,0,(uint64_t(1923)<<p->log)*4,c.stream));
   if(!status)status=int(cudaMemsetAsync(p->chi,0,(1u<<(p->policy?13:21))*4,c.stream));
   if(!status)status=int(cudaMemsetAsync(p->xor5,0,(1u<<(p->policy?10:16))*4,c.stream));
@@ -336,7 +333,7 @@ extern "C" int stwo_rv64_keccak_witness_on(void *ctx,uint32_t lane,const StwoRv6
     keccak_witness_counts<<<cgrid,32*keccak_count_warps,0,c.stream>>>(*p);
     keccak_witness_staged<false><<<grid,32*keccak_stage_warps,0,c.stream>>>(*p);
   } else keccak_witness_staged<true><<<grid,32*keccak_stage_warps,0,c.stream>>>(*p);
-  if(p->log>=10)keccak_bitrev<<<dim3(1u<<(p->log-10),1923),256,0,c.stream>>>(p->main,p->log,even_end,odd_begin);
-  else keccak_bitrev_small<<<1923,256,0,c.stream>>>(p->main,p->log,even_end,odd_begin);
+  if(p->log>=10)keccak_bitrev<<<dim3(1u<<(p->log-10),keccak_planes),256,0,c.stream>>>(p->main,p->log,even_end,odd_begin);
+  else keccak_bitrev_small<<<keccak_planes,256,0,c.stream>>>(p->main,p->log,even_end,odd_begin);
   return int(cudaPeekAtLastError());
 }

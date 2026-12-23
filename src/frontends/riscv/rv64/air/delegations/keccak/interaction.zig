@@ -9,9 +9,8 @@ const L = @import("layout.zig");
 const E = @import("equations.zig");
 const T = @import("trace.zig");
 const physical = @import("../../witness.zig").physical;
-const tables = @import("stwo_riscv_precompiles").air.keccakf_tables;
-const tuple_algebra = @import("stwo_riscv_precompiles").air.keccakf_lookup_tuples;
-const throughput_tables = @import("stwo_riscv_precompiles").air.keccakf_throughput_tables;
+const Kind = @import("component.zig").Kind;
+const Indices = @import("packed_row.zig").Indices;
 const KT = @import("tables.zig");
 pub const Counts = @import("counts.zig").Counts;
 pub const CountOptions = @import("counts.zig").Options;
@@ -36,33 +35,32 @@ fn generateImpl(trace: *T.Trace, ch: E.Challenges, options: Options, faults: wav
     try trace.validateMetadata();
     const n = trace.size();
     const workers = try waves.workerCount(n, options.pool);
-    // Tables and consumer share this exact qualified tuple encoding. Only the
-    // native witness recipe uses the dictionary; AIR/OODS equations are unchanged.
     const chi_rows = @as(usize, 1) << @intCast(policy.tableLog(.chi));
-    const xor5_rows = @as(usize, 1) << @intCast(policy.tableLog(.xor5));
-    const dictionary_size = chi_rows + xor5_rows;
-    const dictionary = try trace.allocator.alloc(Q, 2 * dictionary_size);
-    defer trace.allocator.free(dictionary);
-    const denominators = dictionary[0..dictionary_size];
-    const inverses = dictionary[dictionary_size..];
+    const size = chi_rows + (@as(usize, 1) << @intCast(policy.tableLog(.xor5)));
+    const inverses = try trace.allocator.alloc(Q, size);
+    defer trace.allocator.free(inverses);
     {
         var dictionary_stage = try engine.stage_profile.StageScope.begin(options.recorder, "keccak_interaction_dictionary", "Keccak inverse dictionary");
         defer dictionary_stage.end();
-        for ([_]tables.Kind{ .chi, .xor5 }) |kind| {
-            const offset: usize = if (kind == .chi) 0 else chi_rows;
-            const challenges = if (kind == .chi) ch.chi else ch.xor5;
-            for (denominators[offset..][0..(if (kind == .chi) chi_rows else xor5_rows)], 0..) |*value, i| {
-                const base = if (policy.throughputTables()) try KT.tupleAt(policy, if (kind == .chi) .chi else .xor5, i) else try tables.tupleAt(kind, i);
-                var tuple: [6]Q = undefined;
-                for (&tuple, base) |*v, b| v.* = Q.fromBase(b);
-                value.* = challenges.denominator(&tuple);
+        // Tile denominators, checking even unused rows. Keep the inverses for both waves.
+        const ones = [_]M{M.one()} ** 4096;
+        const scratch = try trace.allocator.alloc(Q, ones.len);
+        defer trace.allocator.free(scratch);
+        inline for ([_]Kind{ .chi, .xor5 }, .{ inverses[0..chi_rows], inverses[chi_rows..] }) |kind, output| {
+            const lookup = if (kind == .chi) ch.chi else ch.xor5;
+            var base: usize = 0;
+            while (base < output.len) : (base += scratch.len) {
+                const tile = scratch[0..@min(output.len - base, scratch.len)];
+                for (tile, base..) |*value, i| {
+                    value.* = lookup.offset;
+                    inline for (try KT.tupleAt(policy, kind, i), lookup.coefficients) |v, c| value.* = value.sub(c.mulM31(v));
+                }
+                try core.fields.qm31_norm_batch.invertScaledOwned(tile, output[base..][0..tile.len], ones[0..tile.len]);
             }
         }
-        try core.fields.batchInverseInPlace(Q, denominators, inverses);
     }
     const data = try trace.allocator.alloc(M, policy.interactionCount() * n);
     errdefer trace.allocator.free(data);
-    if (workers > 1) @import("../../native_output_pages.zig").prepare(data);
     const prepared = Prepared{ .trace = trace, .ch = ch, .inverses = inverses, .data = data, .batch_policy = policy };
     const sum = if (workers == 1) blk: {
         var stage = try engine.stage_profile.StageScope.begin(options.recorder, "keccak_interaction_prefix", "Keccak serial lookup prefix");
@@ -81,134 +79,103 @@ pub const Prepared = struct {
     pub fn fillRange(self: *const Prepared, start: usize, end: usize) !Q {
         var sum = Q.zero();
         switch (self.batch_policy) {
-            .triple_v2 => for (start..end) |logical| try self.fillRowBatch(3, logical, &sum),
-            .quartet_v3 => for (start..end) |logical| try self.fillRowBatch(4, logical, &sum),
-            .throughput_v1 => for (start..end) |logical| try self.fillRowThroughput(.throughput_v1, logical, &sum),
-            .throughput_quartet_v1 => for (start..end) |logical| try self.fillRowThroughput(.throughput_quartet_v1, logical, &sum),
-            .throughput_r27_v1 => for (start..end) |logical| try self.fillRowThroughput(.throughput_r27_v1, logical, &sum),
+            inline else => |policy| for (start..end) |logical| try self.fillRow(policy, logical, &sum, self.data, self.trace.size(), physical(logical, self.trace.log_size)),
         }
         return sum;
     }
-    /// Throughput row: 427 round queries in 143 triples (throughput-v1) or 107
-    /// quartets (throughput-quartet-v1), the last one partial, then the
-    /// unchanged IO lanes in batches of the same width. Tuples are
-    /// E.throughputTupleFor, the AIR's own.
-    fn fillRowThroughput(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, sum: *Q) !void {
-        comptime if (!policy.throughputTables()) @compileError("throughput row filler needs a throughput policy");
+    pub fn fillPhysical(self: *const Prepared, start: usize, end: usize, offsets: []Q) !void {
+        const log = self.trace.log_size;
+        switch (self.batch_policy) {
+            inline else => |policy| {
+                // Stage full lines for throughput and shorter tiles for wider compact profiles.
+                const rows = comptime if (policy.throughputTables()) 16 else 4;
+                var tile: [rows * policy.interactionCount()]M = undefined;
+                var base = start;
+                while (base < end) : (base += rows) {
+                    const len = @min(rows, end - base);
+                    for (0..len) |i| {
+                        const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(base + i, log), log);
+                        var sum = Q.zero();
+                        try self.fillRow(policy, logical, &sum, &tile, rows, i);
+                        offsets[logical] = sum;
+                    }
+                    for (0..policy.interactionCount()) |col| @memcpy(self.data[col * self.trace.size() + base ..][0..len], tile[col * rows ..][0..len]);
+                }
+            },
+        }
+    }
+    // Preserve every batch boundary, including the partial final group.
+    fn fillRow(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, sum: *Q, out: []M, stride: usize, pos: usize) !void {
         const width = comptime policy.width();
         const n = self.trace.size();
         const r = physical(logical, self.trace.log_size);
+        if (logical >= self.trace.metadata.len) {
+            for (0..policy.batches()) |batch| store(out, stride, pos, batch, sum.*);
+            return;
+        }
         var fixed: [L.FIXED]M = undefined;
         for (&fixed, 0..) |*v, c| v.* = self.trace.fixed[c * n + r];
-        const main = try self.trace.metadataRow(logical);
-        var round = M.zero();
-        for (fixed[2..26]) |selector| round = round.add(selector);
-        round = round.mul(main[L.ACTIVE_A]);
+        // Expand state columns only for active IO. Rounds use headers and packed keys.
+        const current = &self.trace.metadata[logical];
+        if (current.flags > 3 or current.id >= core.fields.m31.Modulus) return error.InvalidKeccakMetadata;
+        var main: [L.MAIN]M = undefined;
+        main[L.ACTIVE_A] = M.fromCanonical(current.flags & 1);
+        main[L.ACTIVE_B] = M.fromCanonical(current.flags >> 1);
+        const state = main[0..L.STATE];
+        var row = E.RowFor(M){ .main = &main, .fixed = &fixed, .state_minus_two = state, .state_minus_one = state, .state_plus_one = state, .state_plus_two = state };
+        const round = E.roundActiveFor(M, row);
         const chi_rows = @as(usize, 1) << @intCast(policy.tableLog(.chi));
         if (!round.isZero()) {
-            const next = try self.trace.metadataRow((logical + 1) % n);
+            var keys: Indices(policy.throughputTables()) = undefined;
+            try keys.fill(self.trace, logical, fixed[2..26]);
+            if (policy.throughputTables()) for (keys.chi) |index| @prefetch(&self.inverses[index], .{ .rw = .read, .locality = 1, .cache = .data });
             for (0..policy.roundBatches()) |batch| {
-                for (0..width) |i| {
+                // Four canonical coordinates sum to less than 2^33.
+                var accum: @Vector(4, u64) = @splat(0);
+                inline for (0..width) |i| {
                     const event = width * batch + i;
-                    if (event >= policy.lookups()) continue;
-                    const chi = event < policy.chiLookups();
-                    const tuple = E.throughputTupleFor(M, main[0..L.STATE], main[L.STATE..L.ACTIVE_A], next[0..L.STATE], fixed[2..26], event);
-                    const index = try throughput_tables.index(if (chi) .chi else .xor5, &tuple);
-                    const inverse = self.inverses[(if (chi) 0 else chi_rows) + index];
-                    sum.* = sum.*.sub(if (round.isOne()) inverse else inverse.mulM31(round));
+                    if (event < policy.lookups()) {
+                        const index = if (event < policy.chiLookups()) keys.chi[event] else chi_rows + keys.xor5[event - policy.chiLookups()];
+                        const limbs = self.inverses[index].toM31Array();
+                        accum += @Vector(4, u64){ limbs[0].v, limbs[1].v, limbs[2].v, limbs[3].v };
+                    }
                 }
-                store(self.data, n, r, batch, sum.*);
+                const p: @Vector(4, u64) = @splat(core.fields.m31.Modulus);
+                const folded: @Vector(4, u32) = @truncate((accum & p) + (accum >> @splat(31)));
+                const reduced = @min(folded, folded -% @as(@Vector(4, u32), @splat(core.fields.m31.Modulus)));
+                const delta = Q.fromM31Array(@bitCast(reduced));
+                sum.* = sum.sub(if (round.isOne()) delta else delta.mulM31(round));
+                store(out, stride, pos, batch, sum.*);
             }
-        } else for (0..policy.roundBatches()) |batch| store(self.data, n, r, batch, sum.*);
-        if (policy == .throughput_r27_v1) {
-            try self.fillIoR27(policy, logical, &main, &fixed, n, r, sum);
-        } else try self.fillIo(width, policy.roundBatches(), &main, &fixed, n, r, sum);
-    }
-    /// 27-row slot IO: group A then group B entries (E.ioTupleR27For, the
-    /// AIR's own tuples and weights), four per batch.
-    fn fillIoR27(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, main: *const [L.MAIN]M, fixed: *const [L.FIXED]M, n: usize, r: usize, sum: *Q) !void {
+        } else for (0..policy.roundBatches()) |batch| store(out, stride, pos, batch, sum.*);
+        // Each IO plane shares one AIR weight (two planes at R27).
+        const split = comptime policy.geometry() == .pair27;
         const entries = comptime policy.ioLookups();
-        var qm: [L.MAIN]Q = undefined;
-        var qf: [L.FIXED]Q = undefined;
-        for (&qm, main) |*v, b| v.* = Q.fromBase(b);
-        for (&qf, fixed) |*v, b| v.* = Q.fromBase(b);
-        var weights: [entries]Q = undefined;
-        var any = false;
-        var previous_state: [L.STATE]Q = undefined;
-        const row = E.Row{ .main = &qm, .fixed = &qf, .state_minus_two = qm[0..L.STATE], .state_minus_one = &previous_state, .state_plus_one = qm[0..L.STATE], .state_plus_two = qm[0..L.STATE] };
-        for (&weights, 0..) |*w, entry| {
-            w.* = E.ioActiveR27For(Q, row, entry);
-            any = any or !w.isZero();
-        }
+        const weight_a = if (split) E.ioActiveR27For(M, row, 0) else E.ioActiveFor(M, row);
+        const weight_b = if (split) E.ioActiveR27For(M, row, L.IO_LANES) else weight_a;
+        const any = !weight_a.isZero() or !weight_b.isZero();
         var inverses: [entries]Q = undefined;
         if (any) {
-            const previous = try self.trace.metadataRow((logical + n - 1) % n);
-            for (&previous_state, previous[0..L.STATE]) |*v, b| v.* = Q.fromBase(b);
+            main = try current.expand();
+            const previous = if (split) try self.trace.metadataRow((logical + n - 1) % n) else {};
+            if (split) row.state_minus_one = previous[0..L.STATE];
             var denominators: [entries]Q = undefined;
-            for (&denominators, 0..) |*d, entry| d.* = if (weights[entry].isZero()) Q.one() else self.ch.io.denominator(&E.ioTupleR27For(Q, row, entry));
-            try core.fields.batchInverseInPlace(Q, &denominators, &inverses);
-        }
-        for (0..policy.ioBatches()) |local| {
-            if (any) for (0..4) |i| if (4 * local + i < entries) {
-                sum.* = sum.*.add(inverses[4 * local + i].mul(weights[4 * local + i]));
-            };
-            store(self.data, n, r, policy.roundBatches() + local, sum.*);
-        }
-    }
-    fn fillRowBatch(self: *const Prepared, comptime width: usize, logical: usize, sum: *Q) !void {
-        const n = self.trace.size();
-        const r = physical(logical, self.trace.log_size);
-        var fixed: [L.FIXED]M = undefined;
-        for (&fixed, 0..) |*v, c| v.* = self.trace.fixed[c * n + r];
-        const main = try self.trace.metadataRow(logical);
-        var round = M.zero();
-        for (fixed[2..26]) |selector| round = round.add(selector);
-        round = round.mul(main[L.ACTIVE_A]);
-        if (!round.isZero()) {
-            const next = try self.trace.metadataRow((logical + 1) % n);
-            for (0..L.LOOKUPS / width) |batch| {
-                for (0..width) |i| {
-                    const event = width * batch + i;
-                    const kind: tables.Kind = if (event < L.STATE) .chi else .xor5;
-                    const tuple = if (kind == .chi)
-                        tuple_algebra.chi(M, main[0..L.STATE], main[L.STATE..L.ACTIVE_A], next[0..L.STATE], fixed[2..26], event)
-                    else
-                        tuple_algebra.xor5(M, main[0..L.STATE], main[L.STATE..L.ACTIVE_A], event - L.STATE);
-                    const offset: usize = if (kind == .chi) 0 else tables.size(.chi);
-                    const inverse = self.inverses[offset + try tables.index(kind, &tuple)];
-                    sum.* = sum.*.sub(if (round.isOne()) inverse else inverse.mulM31(round));
-                }
-                store(self.data, n, r, batch, sum.*);
+            var weights: [entries]M = undefined;
+            for (&denominators, &weights, 0..) |*d, *w, i| {
+                w.* = if (i < L.IO_LANES) weight_a else weight_b;
+                d.* = if (w.isZero()) Q.one() else self.ch.io.denominatorBase(&if (split) E.ioTupleR27For(M, row, i) else E.ioTupleFor(M, row, i));
             }
-        } else for (0..L.LOOKUPS / width) |batch| store(self.data, n, r, batch, sum.*);
-        try self.fillIo(width, L.LOOKUPS / width, &main, &fixed, n, r, sum);
-    }
-    fn fillIo(self: *const Prepared, comptime width: usize, first: usize, main: *const [L.MAIN]M, fixed: *const [L.FIXED]M, n: usize, r: usize, sum: *Q) !void {
-        const io = main[L.ACTIVE_A].mul(fixed[0].add(fixed[27])).add(main[L.ACTIVE_B].mul(fixed[1].add(fixed[28])));
-        var io_inverses: [L.IO_LANES]Q = undefined;
-        if (!io.isZero()) {
-            var io_denominators: [L.IO_LANES]Q = undefined;
-            ioDenominators(main, fixed, self.ch.io, &io_denominators);
-            try core.fields.batchInverseInPlace(Q, &io_denominators, &io_inverses);
+            try core.fields.qm31_norm_batch.invertScaledOwned(&denominators, &inverses, &weights);
         }
-        for (0..(L.IO_LANES + width - 1) / width) |local| {
-            if (!io.isZero()) for (0..width) |i| if (width * local + i < L.IO_LANES) {
-                const inverse = io_inverses[width * local + i];
-                sum.* = sum.*.add(if (io.isOne()) inverse else inverse.mulM31(io));
+        for (0..policy.ioBatches()) |batch| {
+            const start = batch * width;
+            if (any) for (inverses[start..@min(start + width, entries)]) |term| {
+                sum.* = sum.add(term);
             };
-            store(self.data, n, r, first + local, sum.*);
+            store(out, stride, pos, policy.roundBatches() + batch, sum.*);
         }
     }
 };
-fn ioDenominators(main: *const [L.MAIN]M, fixed: *const [L.FIXED]M, ch: E.Io, out: *[L.IO_LANES]Q) void {
-    var qm: [L.MAIN]Q = undefined;
-    var qf: [L.FIXED]Q = undefined;
-    for (&qm, main) |*v, b| v.* = Q.fromBase(b);
-    for (&qf, fixed) |*v, b| v.* = Q.fromBase(b);
-    const state = qm[0..L.STATE];
-    const row = E.Row{ .main = &qm, .fixed = &qf, .state_minus_two = state, .state_minus_one = state, .state_plus_one = state, .state_plus_two = state };
-    for (out, 0..) |*denominator, lane| denominator.* = ch.denominator(&E.ioTuple(row, lane));
-}
 pub fn store(data: []M, n: usize, row: usize, secure_column: usize, value: Q) void {
     for (value.toM31Array(), 0..) |v, c| data[(4 * secure_column + c) * n + row] = v;
 }

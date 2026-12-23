@@ -12,7 +12,7 @@
 //! Differences (custody only): no lease, no join, no claim/verdict readback,
 //! lane 0 of the job's exec context instead of lane 1 of the owner's, and the
 //! projection parameters are a DEVICE buffer (truth_params gather from the
-//! device-drawn challenges), never host values. Group claims are copied into
+//! device-drawn challenges), never host values. Group claims are written into
 //! the job's claims buffer at the legacy claim positions; the verdict word is
 //! the device input of Check.truth_status (truth_ops.cu).
 const std = @import("std");
@@ -123,13 +123,10 @@ pub const Plan = struct {
         }
         return error.InvalidTruthInteractionGeometry;
     }
-    pub fn claimWords(self: *const Plan) usize {
-        return 8 * self.group_count;
-    }
     /// Enqueue-time arena words besides the caller-owned output (64-word granules).
     pub fn enqueueWords(self: *const Plan) usize {
         const g = 64;
-        return std.mem.alignForward(usize, self.fixed_count * self.rows, g) + std.mem.alignForward(usize, self.pairs * 8 * self.rows, g) + std.mem.alignForward(usize, self.scan_words + self.claimWords() + 1, g) + std.mem.alignForward(usize, self.program.len * 8, g) + g;
+        return std.mem.alignForward(usize, self.fixed_count * self.rows, g) + std.mem.alignForward(usize, self.pairs * 8 * self.rows, g) + std.mem.alignForward(usize, self.scan_words, g) + std.mem.alignForward(usize, self.program.len * 8, g) + g;
     }
     /// The forward twiddle tower words (class persistent; shared key with
     /// native_global: identical content per log).
@@ -138,17 +135,7 @@ pub const Plan = struct {
     }
 };
 
-pub fn twiddleKey(log: u32) [32]u8 {
-    return @import("circle_twiddles.zig").tableKey(log, .forward);
-}
-
-/// Phase 1: one persistent forward tower per role height.
-pub fn stageTwiddles(a: std.mem.Allocator, s: *api.Stager, log: u32) !api.DeviceBuffer {
-    const tw_len = @as(usize, 1) << @intCast(log - 1);
-    const region = try s.persistent(twiddleKey(log), tw_len);
-    if (region.fresh) try @import("circle_twiddles.zig").fill(a, s, region.buffer, log, .forward);
-    return region.buffer;
-}
+pub const stageTwiddles = @import("circle_twiddles.zig").stageForward;
 
 fn check(code: c_int) !void {
     if (code != 0) return error.CudaEnqueueFailed;
@@ -173,8 +160,8 @@ pub const Outputs = struct {
     status: api.DeviceBuffer,
 };
 
-/// The witness writer and MAIN commit use original column order. Commitment
-/// coefficient offsets can differ because the PCS sorts columns by height.
+/// Without allocation validation, stage two keeps raw MAIN in original order.
+/// PCS coefficient offsets can differ because it sorts columns by height.
 pub fn mainEvaluations(slab: api.DeviceBuffer, logs: []const u32, first: usize, count: usize, log: u32) !api.DeviceBuffer {
     if (log < 5 or log > 22 or count == 0 or first > logs.len or count > logs.len - first)
         return error.InvalidTruthInteractionGeometry;
@@ -204,39 +191,29 @@ pub fn enqueue(plan: *const Plan, sym: *const Symbols, e: anytype, in: Inputs, o
     const tw_count: u32 = @intCast(p.twiddleWords());
     try check(sym.n2b(source.ptr, rows, p.log, @intCast(p.fixed_count), in.twiddles.ptr + in.twiddles.words - tw_count, tw_count, tw_count, stream, &launches));
     const numerator = try e.alloc(p.pairs * 8 * rows);
-    const scratch = try e.alloc(p.scan_words + p.claimWords() + 1);
-    const claim = scratch.ptr + p.scan_words;
-    const status = claim + p.claimWords();
+    const scratch = try e.alloc(p.scan_words);
+    const status = out.status.ptr;
     try check(sym.memset(ctx, status, 0, 4));
     try check(p.launch(ctx, 0, source.ptr, in.main.ptr, in.parameters.ptr, numerator.ptr, out.output.ptr, status, p.log));
     var group_offset: usize = 0;
     var pair_offset: usize = 0;
-    var k: usize = 0;
     for (p.groups, 0..) |count, group| {
         if (count == 0) continue;
-        const job = Abi.GlobalPairs{ .output = out.output.ptr + group_offset * rows, .contributions = numerator.ptr + pair_offset * 8 * rows, .scan_scratch = scratch.ptr, .claim = claim + group * 8, .status = status, .stride = rows, .scan_words = p.scan_words, .row_log = p.log, .pairs = count };
+        const target = p.targets[group];
+        const buffer, const index = switch (target) {
+            .claim => |i| .{ out.claims, i },
+            .zero_check => |i| .{ out.zero, i },
+        };
+        if ((@as(usize, index) + 1) * 8 > buffer.words) return error.InvalidTruthInteractionGeometry;
+        const job = Abi.GlobalPairs{ .output = out.output.ptr + group_offset * rows, .contributions = numerator.ptr + pair_offset * 8 * rows, .scan_scratch = scratch.ptr, .claim = buffer.ptr + 8 * @as(usize, index), .status = status, .stride = rows, .scan_words = p.scan_words, .row_log = p.log, .pairs = count };
         try check(sym.pairs(ctx, 0, &job));
         if (p.layout == .cumulative_batches) {
             const cumulative = Cumulative{ .output = job.output, .contributions = job.contributions, .stride = rows, .row_log = p.log, .pairs = count };
             try check(sym.cumulative.?(ctx, 0, &cumulative));
         }
-        // Claim k of the role (legacy witness.claims[k]) to its target.
-        const dst: [*]u32 = switch (p.targets[k]) {
-            .claim => |i| blk: {
-                if ((@as(usize, i) + 1) * 8 > out.claims.words) return error.InvalidTruthInteractionGeometry;
-                break :blk out.claims.ptr + 8 * @as(usize, i);
-            },
-            .zero_check => |i| blk: {
-                if ((@as(usize, i) + 1) * 8 > out.zero.words) return error.InvalidTruthInteractionGeometry;
-                break :blk out.zero.ptr + 8 * @as(usize, i);
-            },
-        };
-        try check(sym.copy_d2d(ctx, dst, claim + group * 8, 32));
         group_offset += 8 * (@as(usize, count) + 1);
         pair_offset += count;
-        k += 1;
     }
-    try check(sym.copy_d2d(ctx, out.status.ptr, status, 4));
     e.free(scratch);
     e.free(numerator);
     e.free(source);

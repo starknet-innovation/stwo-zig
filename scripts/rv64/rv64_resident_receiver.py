@@ -18,14 +18,13 @@ def use_grouped_verifier(resources, proof):
     return [worker["declaration"]["family"] for worker in truths[-3:]] == ["add", "sha256", "arith256_mod"]
 
 
-def receive_one(plan, block, proof, out_root, workers, *, grouped=None):
+def receive_one(plan, block, proof, out_root, workers, *, grouped=None, parked_cpu=False):
     job = next(j for j in plan["jobs"] if j["block"] == block)
     report = B.load(proof / "report.json")
     count = report["cpu_proofs"] + report["truth_proofs"]
     if grouped is None:
         grouped = use_grouped_verifier(job["resources"], proof)
-    if grouped:
-        R.recursive_snapshot(proof, count, grouped=True)
+    physical = R.recursive_snapshot(proof, count, grouped)["physical"]
     out = out_root / f"receiver-{block}-{proof.parent.parent.name}-{P.now()}"
     out.mkdir()
     request = B.load(job["request"])
@@ -49,17 +48,26 @@ def receive_one(plan, block, proof, out_root, workers, *, grouped=None):
                              "STWO_ZIG_RV64_SETUP_CACHE": "unset", "STWO_RV64_OUTER_PLAN_CLASS_STORE": "unset",
                              "STWO_RV64_FOLD_CLASS_CACHE": "0"}}
     try:
+        if parked_cpu:
+            verdict["store_present_during_receive"] = bool(plan.get("store") or "STWO_RV64_OUTER_PLAN_CLASS_STORE" in environment)
         if usage.get("exit_code") != 0:
             raise ValueError(f"receiver exit {usage.get('exit_code')}")
         received = B.load(out / "strict-receiver.stdout")
-        R.check_trial(report, received["native"], job, plan["profile"])
+        if parked_cpu:
+            R.check_parked_trial(report, received["native"], job, plan["profile"])
+        else:
+            R.check_trial(report, received["native"], job, plan["profile"])
         if received.get("accepted") is not True or received.get("completed_ethereum_block") is not True:
             raise ValueError("fresh recursive receiver rejected the complete statement")
         R.check_recursive_report(received["recursive"], count - (2 if grouped else 0), restored=True)
+        recursive = received["recursive"]
+        if (recursive.get("fold_arity", 2) != physical["fold_arity"] or
+                recursive.get("root_proof_bytes") != physical["root_bytes"]):
+            raise ValueError("received root or arity differs from the physical tree")
         after = proof_artifact_binding(proof)
         if after != before:
             raise ValueError("receiver changed producer artifacts")
-        verdict.update(status="accepted", accepted=True, artifact_binding=after)
+        verdict.update(status="accepted", accepted=True, artifact_binding=after, physical=physical)
         if "total_steps" in received["native"]:
             verdict["verified_total_steps"] = received["native"]["total_steps"]
     except Exception as error:

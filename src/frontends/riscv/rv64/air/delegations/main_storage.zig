@@ -10,19 +10,13 @@ pub const Buffer = union(enum) {
     }
     pub fn acquire(self: Buffer, cells: usize) ![]M {
         try self.validate(cells);
-        return switch (self) {
-            .owned => |a| a.alloc(M, cells),
-            .borrowed => |values| values,
-        };
+        return if (self == .owned) self.owned.alloc(M, cells) else self.borrowed;
     }
     pub fn release(self: Buffer, values: []M) void {
         if (self == .owned) self.owned.free(values);
     }
     pub fn allocator(self: Buffer) ?std.mem.Allocator {
-        return switch (self) {
-            .owned => |a| a,
-            .borrowed => null,
-        };
+        return if (self == .owned) self.owned else null;
     }
 };
 pub const Slice = struct { values: []M, cells: usize };
@@ -41,4 +35,13 @@ fn overlaps(a: []const u8, b: []const u8) bool {
     // Allocator/slice validity ensures these ends are representable; checked
     // length arithmetic above prevents constructed role geometry overflowing.
     return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
+}
+
+/// Keccak MAIN detachment preserves the distinct take/release phase errors.
+pub fn detachKeccak(trace: anytype, comptime columns: usize, comptime take: bool) ![]M {
+    if (take and !trace.owns_main) return error.BorrowedCryptoMain;
+    try trace.validateMetadata();
+    if (trace.main.len != columns * trace.size()) return if (take) error.InvalidKeccakMainPhase else error.InvalidCryptoMainPhase;
+    defer trace.main = &.{};
+    return trace.main;
 }

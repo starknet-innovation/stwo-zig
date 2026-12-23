@@ -11,6 +11,40 @@ pub fn canFuseThreeLayersPacked(lowest_stage: u32) bool {
     return distance >= m31.VEC_WIDTH and distance % m31.VEC_WIDTH == 0;
 }
 
+fn Lanes(comptime width: usize) type {
+    if (width == m31.VEC_WIDTH) return struct {
+        const Word = m31.Vec4u32;
+        const load = m31.loadVec4;
+        const store = m31.storeVec4;
+        const mul = m31.mulVec4;
+        const add = m31.addVec4;
+        const sub = m31.subVec4;
+    };
+    return struct {
+        const Word = @Vector(width, u32);
+        const Wide = @Vector(width, u64);
+        const p: Word = @splat(m31.Modulus);
+        inline fn load(ptr: [*]const M31) Word {
+            return @as(*const [width]u32, @ptrCast(ptr)).*;
+        }
+        inline fn store(ptr: [*]M31, x: Word) void {
+            @as(*[width]u32, @ptrCast(ptr)).* = x;
+        }
+        inline fn add(a: Word, b: Word) Word {
+            const x = a +% b;
+            return @min(x, x -% p);
+        }
+        inline fn sub(a: Word, b: Word) Word {
+            const x = a -% b;
+            return @min(x, x +% p);
+        }
+        inline fn mul(a: Word, b: Word) Word {
+            const x = @as(Wide, a) * @as(Wide, b);
+            return add(@as(Word, @truncate(x)) & p, @truncate(x >> @splat(31)));
+        }
+    };
+}
+
 fn run(
     values: []M31,
     log_size: u32,
@@ -46,12 +80,9 @@ fn run(
     const distance = @as(usize, 1) << @intCast(lowest_stage);
     const group_count = values.len >> @intCast(lowest_stage + 3);
     std.debug.assert(!duplicate_upper_from_lower or group_count == 2);
-    // Keep the radix tuple on the portable four-lane primitives. Native x86
-    // u32 widths widen the u64 products beyond the target's vector width and
-    // Zig 0.15.2 miscompiles later radix groups.
+    // Work-pool ranges remain in four-lane units. Widen a whole group
+    // only when the u64 products also fit a single hardware vector.
     const PW = m31.VEC_WIDTH;
-    const normalization_packed: m31.Vec4u32 = @splat(normalization.v);
-
     // Expansion starts with the upper group while its lower-half source is
     // intact. Normal transforms retain ascending traversal.
     const units_per_group = distance / PW;
@@ -68,58 +99,63 @@ fn run(
         const group_unit = group * units_per_group;
         var lane: usize = if (ranged) (if (first_unit > group_unit) first_unit - group_unit else 0) * PW else 0;
         const end_lane = if (ranged) @min(units_per_group, end_unit - group_unit) * PW else distance;
-        while (lane < end_lane) : (lane += PW) {
-            var tuple: [8]m31.Vec4u32 = undefined;
-            inline for (0..8) |item| {
-                tuple[item] = m31.loadVec4(values.ptr + load_base + lane + item * distance);
-            }
+        inline for (.{ 8, PW }) |width| {
+            if (comptime width > PW and (std.simd.suggestVectorLength(u64) orelse 1) < width) continue;
+            const V = Lanes(width);
+            const normalization_packed: V.Word = @splat(normalization.v);
+            while (lane + width <= end_lane) : (lane += width) {
+                var tuple: [8]V.Word = undefined;
+                inline for (0..8) |item| {
+                    tuple[item] = V.load(values.ptr + load_base + lane + item * distance);
+                }
 
-            inline for (0..3) |step| {
-                const substage = if (inverse_transform)
-                    stage + @as(u32, @intCast(step))
-                else
-                    stage - @as(u32, @intCast(step));
-                const half_span: usize = if (inverse_transform)
-                    @as(usize, 1) << @intCast(step)
-                else
-                    @as(usize, 4) >> @intCast(step);
-                const block_count = 4 / half_span;
-                // A larger canonical tower stores this transform's twiddles
-                // in its suffix, just as the scalar layer kernels expect.
-                const twiddle_offset = twiddles.len -
-                    (@as(usize, 1) << @intCast(log_size - substage));
+                inline for (0..3) |step| {
+                    const substage = if (inverse_transform)
+                        stage + @as(u32, @intCast(step))
+                    else
+                        stage - @as(u32, @intCast(step));
+                    const half_span: usize = if (inverse_transform)
+                        @as(usize, 1) << @intCast(step)
+                    else
+                        @as(usize, 4) >> @intCast(step);
+                    const block_count = 4 / half_span;
+                    // A larger canonical tower stores this transform's twiddles
+                    // in its suffix, just as the scalar layer kernels expect.
+                    const twiddle_offset = twiddles.len -
+                        (@as(usize, 1) << @intCast(log_size - substage));
 
-                inline for (0..block_count) |block| {
-                    const raw_twiddle = twiddles[twiddle_offset + (if (windowed) group + (row_offset >> @intCast(lowest_stage + 3)) else group) * block_count + block];
-                    const twiddle: m31.Vec4u32 = @splat(
-                        if (inverse_transform and normalize and step == 2)
-                            raw_twiddle.mul(normalization).v
-                        else
-                            raw_twiddle.v,
-                    );
-                    const block_start = block * (half_span * 2);
-                    inline for (0..half_span) |item| {
-                        const lo = block_start + item;
-                        const hi = lo + half_span;
-                        const lhs = tuple[lo];
-                        const rhs = tuple[hi];
-                        if (inverse_transform) {
-                            tuple[lo] = if (normalize and step == 2)
-                                m31.mulVec4(m31.addVec4(lhs, rhs), normalization_packed)
+                    inline for (0..block_count) |block| {
+                        const raw_twiddle = twiddles[twiddle_offset + (if (windowed) group + (row_offset >> @intCast(lowest_stage + 3)) else group) * block_count + block];
+                        const twiddle: V.Word = @splat(
+                            if (inverse_transform and normalize and step == 2)
+                                raw_twiddle.mul(normalization).v
                             else
-                                m31.addVec4(lhs, rhs);
-                            tuple[hi] = m31.mulVec4(m31.subVec4(lhs, rhs), twiddle);
-                        } else {
-                            const product = m31.mulVec4(rhs, twiddle);
-                            tuple[lo] = m31.addVec4(lhs, product);
-                            tuple[hi] = m31.subVec4(lhs, product);
+                                raw_twiddle.v,
+                        );
+                        const block_start = block * (half_span * 2);
+                        inline for (0..half_span) |item| {
+                            const lo = block_start + item;
+                            const hi = lo + half_span;
+                            const lhs = tuple[lo];
+                            const rhs = tuple[hi];
+                            if (inverse_transform) {
+                                tuple[lo] = if (normalize and step == 2)
+                                    V.mul(V.add(lhs, rhs), normalization_packed)
+                                else
+                                    V.add(lhs, rhs);
+                                tuple[hi] = V.mul(V.sub(lhs, rhs), twiddle);
+                            } else {
+                                const product = V.mul(rhs, twiddle);
+                                tuple[lo] = V.add(lhs, product);
+                                tuple[hi] = V.sub(lhs, product);
+                            }
                         }
                     }
                 }
-            }
 
-            inline for (0..8) |item| {
-                m31.storeVec4(values.ptr + base + lane + item * distance, tuple[item]);
+                inline for (0..8) |item| {
+                    V.store(values.ptr + base + lane + item * distance, tuple[item]);
+                }
             }
         }
         if (!duplicate_upper_from_lower) group_cursor += 1;

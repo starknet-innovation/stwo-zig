@@ -7,9 +7,7 @@
 //! (`blake_chain.zig`): a leaf is `Blake2s(LEAF_PREFIX || column values)`
 //! and a node `Blake2s(NODE_PREFIX || left || right)`.
 //!
-//! Leaf layout. The native verifier sorts the tree's columns by log size
-//! (`std.sort.heap` with `lessByLogSize`, which breaks ties by column index,
-//! so the result is the stable sort by log size) and hashes, at each query
+//! The native verifier stably sorts columns by log size and hashes, at each query
 //! position, one M31 per column in that order. The value a smaller column
 //! contributes at leaf position `p` of a tree of height `H` is its entry at
 //! `((p >> (H - log + 1)) << 1) | (p & 1)` (`hashLiftedM31Columns4` in
@@ -190,13 +188,19 @@ pub fn decommitTreesCapped(
     caps: []const []const HashValue(Var),
     cap_log: u32,
 ) DecommitError!void {
-    if (log_sizes.len != roots.len or queried_values.len != roots.len or auth_paths.len != roots.len or caps.len != roots.len) return error.ShapeMismatch;
+    if (caps.len != roots.len) return error.ShapeMismatch;
+    return decommit(V, ctx, log_sizes, lifting_log, queried_values, auth_paths, query_bits, roots, caps, cap_log);
+}
+
+fn decommit(comptime V: type, ctx: *Context(V), log_sizes: []const []const u32, lifting_log: u32, queried_values: []const []const []const M31Wrapper(Var), auth_paths: []const []const []const HashValue(Var), query_bits: []const []const Var, roots: []const HashValue(Var), caps: ?[]const []const HashValue(Var), cap_log: u32) DecommitError!void {
+    if (log_sizes.len != roots.len or queried_values.len != roots.len or auth_paths.len != roots.len) return error.ShapeMismatch;
     if (query_bits.len != lifting_log) return error.ShapeMismatch;
     const n_queries = if (query_bits.len == 0) 0 else query_bits[0].len;
     const scratch = ctx.scratch();
     const bits_for_query = try scratch.alloc(Var, lifting_log);
     var frontier: ?SparseCap = null;
-    for (log_sizes, queried_values, auth_paths, roots, caps) |tree_logs, tree_values, tree_paths, root, cap| {
+    for (log_sizes, queried_values, auth_paths, roots, 0..) |tree_logs, tree_values, tree_paths, root, t| {
+        const cap = if (caps) |all| all[t] else &.{};
         if (tree_logs.len == 0) {
             if (cap.len != 0) return error.ShapeMismatch;
             continue;
@@ -205,7 +209,7 @@ pub fn decommitTreesCapped(
         const height = treeHeight(tree_logs);
         const cl = capLogFor(height, cap_log);
         if (cap.len != (if (cl == 0) @as(usize, 0) else @as(usize, 1) << @intCast(cl))) return error.ShapeMismatch;
-        if (height > lifting_log) return error.ShapeMismatch;
+        if (height > lifting_log and (caps != null or n_queries != 0)) return error.ShapeMismatch;
         if (cl >= sparse_cap_log) {
             if (frontier == null) frontier = try SparseCap.init(V, ctx, query_bits[lifting_log - cl ..]);
             try frontier.?.verify(V, ctx, cap, root);
@@ -214,10 +218,16 @@ pub fn decommitTreesCapped(
         for (tree_values) |column| {
             if (column.len != n_queries) return error.ShapeMismatch;
         }
+        // The builder consumes wire IDs synchronously. Reuse one row
+        // and one position vector without changing gate or witness order.
+        if (n_queries == 0) continue;
+        const words = try scratch.alloc(U32Wrapper(Var), order.len);
+        const position_bits = bits_for_query[lifting_log - height ..];
         for (0..n_queries) |q| {
-            const leaf = try hashLeafRow(V, ctx, tree_values, order, q);
-            for (bits_for_query, query_bits) |*bit, column_bits| bit.* = column_bits[q];
-            const position_bits = try treePositionBits(scratch, bits_for_query, height, lifting_log);
+            for (words, order) |*word, col| word.* = try blake.m31ToU32(V, ctx, tree_values[col][q].get());
+            const leaf = try hashLeafWords(V, ctx, words);
+            for (bits_for_query, query_bits) |*bit, column| bit.* = column[q];
+            if (height != 0) position_bits[0] = bits_for_query[0];
             if (tree_paths[q].len != height - cl) return error.ShapeMismatch;
             if (cl == 0) {
                 try verifyPath(V, ctx, leaf, position_bits, tree_paths[q], root);
@@ -256,12 +266,9 @@ pub fn hostCap(comptime H: type, out: []H.Hash, positions: []const usize, leaves
         const indices = [2]usize{ at, at ^ 1 };
         const hashes = [2]H.Hash{ node, path[walk] };
         for (indices, hashes) |index, hash| {
-            if (known[index]) {
-                if (!std.mem.eql(u8, std.mem.asBytes(&out[index]), std.mem.asBytes(&hash))) return error.MerkleCapMismatch;
-            } else {
-                out[index] = hash;
-                known[index] = true;
-            }
+            if (known[index] and !std.mem.eql(u8, std.mem.asBytes(&out[index]), std.mem.asBytes(&hash))) return error.MerkleCapMismatch;
+            out[index] = hash;
+            known[index] = true;
         }
     }
     for (known[0..out.len]) |k| if (!k) return error.MerkleCapUncovered;
@@ -364,29 +371,39 @@ pub fn hostSparseCap(comptime H: type, out: []H.Hash, positions: []const usize, 
     }
     @memset(out, @splat(0));
     var assigned: [64]bool = @splat(false);
+    // Reuse a cap compression only for the same ordered input pair. Every
+    // opened path still checks its terminal, siblings and final root.
+    const Pair = struct { left: H.Hash, right: H.Hash, digest: H.Hash };
+    var pairs: [64]Pair = undefined;
+    var ready: [64]bool = @splat(false);
     for (positions, leaves, paths) |pos, leaf, path| {
-        var h = leaf;
         var index = pos;
-        for (path, 0..) |sibling, l| {
-            if (l >= walk) {
-                // At this level either child is an unopened subtree, or the
-                // sibling is independently verified by another queried path.
-                const width = @as(usize, 1) << @intCast(l - walk);
-                const sibling_index = index ^ 1;
-                if (!covered[out.len / width + sibling_index]) {
-                    const slot = sibling_index * width;
-                    if (assigned[slot] and !std.meta.eql(out[slot], sibling)) return error.MerkleCapMismatch;
-                    assigned[slot] = true;
-                    out[slot] = sibling;
-                }
-                if (l == walk) {
-                    if (assigned[index] and !std.meta.eql(out[index], h)) return error.MerkleCapMismatch;
-                    assigned[index] = true;
-                    out[index] = h;
-                }
-            }
+        var h = leaf;
+        for (path[0..walk]) |sibling| {
             h = if (index & 1 == 1) H.hashChildren(.{ .left = sibling, .right = h }) else H.hashChildren(.{ .left = h, .right = sibling });
             index /= 2;
+        }
+        if (assigned[index] and !std.meta.eql(out[index], h)) return error.MerkleCapMismatch;
+        assigned[index] = true;
+        out[index] = h;
+        var node = out.len + index;
+        for (path[walk..], 0..) |sibling, l| {
+            if (!covered[node ^ 1]) {
+                const slot = (index ^ 1) << @intCast(l);
+                if (assigned[slot] and !std.meta.eql(out[slot], sibling)) return error.MerkleCapMismatch;
+                assigned[slot] = true;
+                out[slot] = sibling;
+            }
+            const left = if (index & 1 == 0) h else sibling;
+            const right = if (index & 1 == 0) sibling else h;
+            node /= 2;
+            index /= 2;
+            const entry = &pairs[node];
+            if (!ready[node] or !std.meta.eql(entry.left, left) or !std.meta.eql(entry.right, right)) {
+                entry.* = .{ .left = left, .right = right, .digest = H.hashChildren(.{ .left = left, .right = right }) };
+                ready[node] = true;
+            }
+            h = entry.digest;
         }
         if (!std.meta.eql(h, root)) return error.MerkleCapMismatch;
     }
@@ -397,7 +414,7 @@ pub fn hostSparseCap(comptime H: type, out: []H.Hash, positions: []const usize, 
 pub fn columnPermutation(allocator: std.mem.Allocator, log_sizes: []const u32) std.mem.Allocator.Error![]usize {
     const order = try allocator.alloc(usize, log_sizes.len);
     for (order, 0..) |*index, i| index.* = i;
-    std.sort.insertion(usize, order, log_sizes, lessByLogSize);
+    std.mem.sort(usize, order, log_sizes, lessByLogSize);
     return order;
 }
 
@@ -461,28 +478,7 @@ pub fn decommitTrees(
     query_bits: []const []const Var,
     roots: []const HashValue(Var),
 ) DecommitError!void {
-    if (log_sizes.len != roots.len or queried_values.len != roots.len or auth_paths.len != roots.len) return error.ShapeMismatch;
-    if (query_bits.len != lifting_log) return error.ShapeMismatch;
-    const n_queries = if (query_bits.len == 0) 0 else query_bits[0].len;
-    const scratch = ctx.scratch();
-    const bits_for_query = try scratch.alloc(Var, lifting_log);
-
-    for (log_sizes, queried_values, auth_paths, roots) |tree_logs, tree_values, tree_paths, root| {
-        if (tree_logs.len == 0) continue;
-        if (tree_values.len != tree_logs.len or tree_paths.len != n_queries) return error.ShapeMismatch;
-        const height = treeHeight(tree_logs);
-        const order = try columnPermutation(scratch, tree_logs);
-        for (tree_values) |column| {
-            if (column.len != n_queries) return error.ShapeMismatch;
-        }
-        for (0..n_queries) |q| {
-            const leaf = try hashLeafRow(V, ctx, tree_values, order, q);
-            for (bits_for_query, query_bits) |*bit, column_bits| bit.* = column_bits[q];
-            const position_bits = try treePositionBits(scratch, bits_for_query, height, lifting_log);
-            if (tree_paths[q].len != height) return error.ShapeMismatch;
-            try verifyPath(V, ctx, leaf, position_bits, tree_paths[q], root);
-        }
-    }
+    return decommit(V, ctx, log_sizes, lifting_log, queried_values, auth_paths, query_bits, roots, null, 0);
 }
 
 test {

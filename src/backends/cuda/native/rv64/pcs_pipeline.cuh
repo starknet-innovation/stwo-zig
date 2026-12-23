@@ -1,6 +1,7 @@
 #pragma once
 // One shared PCS pipeline for the CLI and the in-process persistent service.
 #include "rv64/channel.h"
+#include "oods/field.cuh"
 #include "rv64/deep.h"
 #include "rv64/fri.h"
 #include "rv64/pcs_native.h"
@@ -65,6 +66,41 @@ extern "C" int stwo_blake2s_pow_persistent_on(const uint32_t *, uint32_t,
                                               unsigned long long *, uint32_t *,
                                               uint32_t *, void *);
 namespace rv64_pcs_pipeline {
+// Both owners have already checked the four canonical words. Split the
+// exponent into nibbles; window zero also carries the initial point. The
+// bounded launch argument is copied at enqueue, with no device allocation.
+struct DomainWindows {
+  stwo::cuda::oods::CM31 points[7][16];
+};
+static DomainWindows domain_windows(const uint32_t *p, uint32_t log) {
+  using namespace stwo::cuda::oods;
+  DomainWindows table{};
+  CM31 step{p[2], p[3]};
+  for (uint32_t w = 0; w == 0 || 4 * w + 1 < log; ++w) {
+    auto *row = table.points[w];
+    row[0] = w ? CM31{1, 0} : CM31{p[0], p[1]};
+    for (unsigned i = 1; i < 16; ++i) row[i] = mul(row[i - 1], step);
+    for (unsigned i = 0; i < 4; ++i) step = mul(step, step);
+  }
+  return table;
+}
+static __global__ void make_domain(uint32_t *out, uint32_t log, DomainWindows table) {
+  const uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
+  if (pair >= (1u << (log - 1))) return;
+  // Bit reversal makes adjacent rows conjugates with the same exponent.
+  const uint32_t exponent = __brev(2 * pair) >> (32 - log);
+  auto value = table.points[0][exponent & 15];
+  for (uint32_t w = 1; 4 * w + 1 < log; ++w)
+    value = stwo::cuda::oods::mul(value, table.points[w][(exponent >> (4 * w)) & 15]);
+  out[4 * pair] = out[4 * pair + 2] = value.a;
+  out[4 * pair + 1] = value.b;
+  out[4 * pair + 3] = stwo::cuda::oods::neg(value.b);
+}
+static void launch_domain(uint32_t *out, uint32_t log, const uint32_t *p, cudaStream_t stream) {
+  if (!log || log > 28) throw std::runtime_error("domain log");
+  make_domain<<<((1u << (log - 1)) + 127) / 128, 128, 0, stream>>>(out, log, domain_windows(p, log));
+  CHECK(cudaPeekAtLastError());
+}
 namespace b = stwo::cuda::blake2s;
 // Observational owner-thread ranges only. No timing event, GPU join or
 // numerical operation is added; nested inside the native PCS callback range.

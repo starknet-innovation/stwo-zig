@@ -232,10 +232,6 @@ const enqueueWitness = @import("truth_stage2_job.zig").enqueueWitness;
 
 const statusVerdict = @import("truth_stage2_job.zig").statusVerdict;
 
-/// Placeholder device inputs for `CommitPlan.stage` (every column is a device
-/// view at enqueue).
-const placeholders = @import("truth_stage2_job.zig").placeholders;
-
 // ---------------------------------------------------------------------------
 // Stage 1
 // ---------------------------------------------------------------------------
@@ -316,9 +312,7 @@ pub const Stage1 = struct {
     pub fn stage(self: *Stage1, s: *api.Stager) !void {
         const b = try stageCompact(s, self.compact, self.compact_device);
         self.staged_compact = b;
-        const inputs = try placeholders(self.a, self.class.main_logs.len);
-        defer self.a.free(inputs);
-        try self.main_plan.stage(s, inputs);
+        try self.main_plan.stageDevice(s, self.class.main_logs.len);
         try self.span.open(self.timing);
     }
     pub fn enqueue(self: *Stage1, e: *api.Enqueue) !void {
@@ -335,16 +329,19 @@ pub const Stage1 = struct {
         const status = try e.slab.field(.status, 0);
         try check(self.sym.memset(e.ctx(), status.ptr, 0, 4));
         const main = try e.alloc(self.class.mainEvalWords());
-        const bytes = try enqueueWitness(self.class, self.sym, e, compact, main, status.ptr, self.calls, self.first_id);
-        trace("s1.witness", self.ordinal);
+        // Only the root escapes stage 1. Interpolate the final-use witness
+        // in place on compact images, preserving the legacy addressed path.
+        const direct = self.main_plan.compact(self.sym.commit);
         const ins = try self.a.alloc(C.Input, self.class.main_logs.len);
         defer self.a.free(ins);
-        try mainInputs(self.class, main, ins);
+        try mainInputs(self.class, main, ins, direct);
+        const bytes = try enqueueWitness(self.class, self.sym, e, compact, ins, status.ptr, self.calls, self.first_id);
+        trace("s1.witness", self.ordinal);
         const slab_root = try e.slab.field(.root, 0);
-        const committed = try self.main_plan.enqueue(self.sym.commit, e, ins, slab_root, false);
+        const committed = if (direct) try self.main_plan.enqueueInto(self.sym.commit, e, ins, main, slab_root, false) else try self.main_plan.enqueue(self.sym.commit, e, ins, slab_root, false);
         trace("s1.commit", self.ordinal);
         if (self.root_out) |r| try check(self.sym.copy_d2d(e.ctx(), r.ptr, slab_root.ptr, 32));
-        e.free(committed.coefficients);
+        if (!direct) e.free(committed.coefficients);
         if (bytes) |b| e.free(b);
         e.free(main);
         const verdict = self.verdicts.truth_root orelse try status.slice(1, 1);

@@ -29,15 +29,15 @@ pub fn batchInverseInPlace(comptime F: type, column: []const F, dst: []F) !void 
     std.debug.assert(dst.len >= column.len);
     const n = column.len;
 
-    if (comptime F == cm31.CM31 and builtin.cpu.arch == .aarch64 and builtin.zig_backend != .stage2_c) {
-        if (n >= 32 and (n & 31) == 0) return batchInverseCM31Packed(column, dst, 32);
-        if (n >= 16 and (n & 15) == 0) return batchInverseCM31Packed(column, dst, 16);
-        if (n >= 8 and (n & 7) == 0) return batchInverseCM31Packed(column, dst, 8);
-    }
-    if (comptime F == qm31.QM31 and builtin.cpu.arch == .aarch64 and builtin.zig_backend != .stage2_c) {
-        if (n >= 32 and (n & 31) == 0) return batchInverseQM31Packed(column, dst, 32);
-        if (n >= 16 and (n & 15) == 0) return batchInverseQM31Packed(column, dst, 16);
-        if (n >= 8 and (n & 7) == 0) return batchInverseQM31Packed(column, dst, 8);
+    if (comptime (F == cm31.CM31 or F == qm31.QM31) and builtin.zig_backend != .stage2_c) {
+        if (comptime builtin.cpu.arch == .x86_64 and m31.PACK_WIDTH >= 8) {
+            if (n >= 4 * m31.PACK_WIDTH and n % m31.PACK_WIDTH == 0) return inverseNormLanes(F, column, dst);
+        }
+        if (comptime builtin.cpu.arch == .aarch64) {
+            inline for (.{ 32, 16, 8 }) |width| {
+                if (n >= width and n % width == 0) return batchInversePacked(F, column, dst, width);
+            }
+        }
     }
     if (n > 8 and (n & 7) == 0) return batchInverseStriped(F, column, dst, 8);
     if (n > 4 and (n & 3) == 0) return batchInverseStriped(F, column, dst, 4);
@@ -76,145 +76,108 @@ fn batchInverseStriped(
     @memcpy(dst[0..width], tail_inverses[0..]);
 }
 
-const packed_fields = @import("packed_extensions.zig");
-const PackedCM31x4 = packed_fields.PackedCM31x4;
-const loadPackedCM31x4 = packed_fields.loadPackedCM31x4;
-const storePackedCM31x4 = packed_fields.storePackedCM31x4;
-const mulPackedCM31x4 = packed_fields.mulPackedCM31x4;
+const C = packed_qm31.PackedCM31;
+const Q = packed_qm31.PackedQM31;
+const width_native = m31.PACK_WIDTH;
 
-/// Montgomery inversion with independent prefix chains packed across CM31
-/// values. Each four-element group maps the real and imaginary coordinates to
-/// AdvSIMD lanes, so one Karatsuba product advances four chains. Wider batches
-/// interleave several vector chains to cover multiply latency; the measured
-/// AArch64 optimum is capped at 32 elements to avoid register-spill growth.
-fn batchInverseCM31Packed(
-    column: []const cm31.CM31,
-    dst: []cm31.CM31,
-    comptime width: usize,
-) !void {
-    comptime std.debug.assert(width == 8 or width == 16 or width == 32);
-    std.debug.assert(dst.len >= column.len and column.len >= width and (column.len & (width - 1)) == 0);
-    const groups = width / 4;
-    const one = PackedCM31x4{
-        .a = @splat(1),
-        .b = @splat(0),
-    };
-    var cumulative = [_]PackedCM31x4{one} ** groups;
-    var base: usize = 0;
-    while (base < column.len) : (base += width) {
-        inline for (0..groups) |group| {
-            cumulative[group] = mulPackedCM31x4(
-                cumulative[group],
-                loadPackedCM31x4(column.ptr + base + 4 * group),
-            );
-            storePackedCM31x4(dst.ptr + base + 4 * group, cumulative[group]);
-        }
+inline fn complexLanes(column: []const cm31.CM31) C {
+    var result: C = undefined;
+    inline for (0..width_native) |lane| {
+        result.a[lane] = column[lane].a.v;
+        result.b[lane] = column[lane].b.v;
     }
+    return result;
+}
 
-    const tail_products: [width]cm31.CM31 = dst[column.len - width ..][0..width].*;
-    var tail_inverses: [width]cm31.CM31 = undefined;
-    try batchInverseClassic(cm31.CM31, &tail_products, &tail_inverses);
-    var inverse: [groups]PackedCM31x4 = undefined;
-    inline for (0..groups) |group| {
-        inverse[group] = loadPackedCM31x4((&tail_inverses).ptr + 4 * group);
-    }
+inline fn complexSquare(x: C) C {
+    const ab = m31.mulPacked(x.a, x.b);
+    return .{ .a = m31.mulPacked(m31.addPacked(x.a, x.b), m31.subPacked(x.a, x.b)), .b = m31.addPacked(ab, ab) };
+}
 
-    var block = column.len;
-    while (block > width) {
-        block -= width;
-        inline for (0..groups) |group| {
-            storePackedCM31x4(
-                dst.ptr + block + 4 * group,
-                mulPackedCM31x4(
-                    loadPackedCM31x4(dst.ptr + block - width + 4 * group),
-                    inverse[group],
-                ),
-            );
-        }
-        inline for (0..groups) |group| {
-            inverse[group] = mulPackedCM31x4(
-                inverse[group],
-                loadPackedCM31x4(column.ptr + block + 4 * group),
-            );
-        }
+/// Descend to M31 before the serial prefix dependency. Each destination tile
+/// holds its exclusive prefix and norm; a quartic tile also holds d=a²-Rb².
+/// All input coordinates stay live until the reverse sweep. The one checked
+/// inversion of the lane products rejects a zero anywhere in the batch.
+fn inverseNormLanes(comptime F: type, column: []const F, dst: []F) !void {
+    @setEvalBranchQuota(16000);
+    const quartic = F == qm31.QM31;
+    const w = width_native;
+    const words: [*]m31.M31 = @ptrCast(dst.ptr);
+    const stride = if (quartic) 4 else 2;
+    comptime std.debug.assert(@sizeOf(F) == stride * @sizeOf(m31.M31));
+    var prefix: m31.PackedM31 = @splat(1);
+    var i: usize = 0;
+    while (i < column.len) : (i += w) {
+        const tile = words + stride * i;
+        const d = if (quartic) blk: {
+            const x = Q.fromLanes(column[i..][0..w].*);
+            const d = complexSquare(x.c0).sub(complexSquare(x.c1).mulByR());
+            m31.storePacked(tile + 2 * w, d.a);
+            m31.storePacked(tile + 3 * w, d.b);
+            break :blk d;
+        } else complexLanes(column[i..]);
+        const norm = m31.addPacked(m31.mulPacked(d.a, d.a), m31.mulPacked(d.b, d.b));
+        m31.storePacked(tile, prefix);
+        m31.storePacked(tile + w, norm);
+        prefix = m31.mulPacked(prefix, norm);
     }
-    inline for (0..groups) |group| {
-        storePackedCM31x4(dst.ptr + 4 * group, inverse[group]);
+    var products: [w]m31.M31 = undefined;
+    var reciprocals: [w]m31.M31 = undefined;
+    m31.storePacked(&products, prefix);
+    try batchInverseClassic(m31.M31, &products, &reciprocals);
+    var inverse = m31.loadPacked(&reciprocals);
+    while (i != 0) {
+        i -= w;
+        const tile = words + stride * i;
+        const factor = m31.mulPacked(inverse, m31.loadPacked(tile));
+        inverse = m31.mulPacked(inverse, m31.loadPacked(tile + w));
+        const d = if (quartic) C{ .a = m31.loadPacked(tile + 2 * w), .b = m31.loadPacked(tile + 3 * w) } else complexLanes(column[i..]);
+        const r = C{ .a = m31.mulPacked(factor, d.a), .b = m31.mulPacked(factor, m31.subPacked(@splat(0), d.b)) };
+        if (quartic) {
+            const x = Q.fromLanes(column[i..][0..w].*);
+            const result = Q{ .c0 = x.c0.mul(r), .c1 = Q.zero().c1.sub(x.c1.mul(r)) };
+            inline for (0..w) |lane| dst[i + lane] = result.lane(lane);
+        } else {
+            inline for (0..w) |lane| dst[i + lane] = F.fromU32Unchecked(r.a[lane], r.b[lane]);
+        }
     }
 }
 
-const PackedQM31x4 = packed_fields.PackedQM31x4;
-const loadPackedQM31x4 = packed_fields.loadPackedQM31x4;
-const storePackedQM31x4 = packed_fields.storePackedQM31x4;
-const mulPackedQM31x4 = packed_fields.mulPackedQM31x4;
-
-/// Montgomery inversion with four independent QM31 products in each AdvSIMD
-/// operation. The chain schedule is identical to the packed CM31 path above.
-fn batchInverseQM31Packed(
-    column: []const qm31.QM31,
-    dst: []qm31.QM31,
-    comptime width: usize,
-) !void {
-    @setEvalBranchQuota(16_000);
-    comptime std.debug.assert(width == 8 or width == 16 or width == 32);
-    std.debug.assert(dst.len >= column.len and column.len >= width and (column.len & (width - 1)) == 0);
+/// Interleave independent four-lane AdvSIMD chains, capped at 32 elements
+/// to bound register pressure. CM31 and QM31 use the same schedule.
+fn batchInversePacked(comptime F: type, column: []const F, dst: []F, comptime width: usize) !void {
+    @setEvalBranchQuota(16000);
+    const complex = F == cm31.CM31;
+    const load = if (complex) packed_extensions.loadPackedCM31x4 else packed_extensions.loadPackedQM31x4;
+    const store = if (complex) packed_extensions.storePackedCM31x4 else packed_extensions.storePackedQM31x4;
+    const mul = if (complex) packed_extensions.mulPackedCM31x4 else packed_extensions.mulPackedQM31x4;
     const groups = width / 4;
-    const one = PackedQM31x4{
-        .c0a = @splat(1),
-        .c0b = @splat(0),
-        .c1a = @splat(0),
-        .c1b = @splat(0),
-    };
-    var cumulative = [_]PackedQM31x4{one} ** groups;
-    var base: usize = 0;
+    const Pack = if (complex) packed_extensions.PackedCM31x4 else packed_extensions.PackedQM31x4;
+    var cumulative: [groups]Pack = undefined;
+    inline for (0..groups) |g| {
+        cumulative[g] = load(column.ptr + 4 * g);
+        store(dst.ptr + 4 * g, cumulative[g]);
+    }
+    var base: usize = width;
     while (base < column.len) : (base += width) {
-        inline for (0..groups) |group| {
-            cumulative[group] = mulPackedQM31x4(
-                cumulative[group],
-                loadPackedQM31x4(column.ptr + base + 4 * group),
-            );
-            storePackedQM31x4(
-                dst.ptr + base + 4 * group,
-                cumulative[group],
-            );
+        inline for (0..groups) |g| {
+            cumulative[g] = mul(cumulative[g], load(column.ptr + base + 4 * g));
+            store(dst.ptr + base + 4 * g, cumulative[g]);
         }
     }
-
-    const tail_products: [width]qm31.QM31 =
-        dst[column.len - width ..][0..width].*;
-    var tail_inverses: [width]qm31.QM31 = undefined;
-    try batchInverseClassic(qm31.QM31, &tail_products, &tail_inverses);
-    var inverse: [groups]PackedQM31x4 = undefined;
-    inline for (0..groups) |group| {
-        inverse[group] = loadPackedQM31x4(
-            (&tail_inverses).ptr + 4 * group,
-        );
-    }
-
-    var block = column.len;
-    while (block > width) {
-        block -= width;
-        inline for (0..groups) |group| {
-            storePackedQM31x4(
-                dst.ptr + block + 4 * group,
-                mulPackedQM31x4(
-                    loadPackedQM31x4(
-                        dst.ptr + block - width + 4 * group,
-                    ),
-                    inverse[group],
-                ),
-            );
+    var tail: [width]F = undefined;
+    try batchInverseClassic(F, dst[column.len - width .. column.len], &tail);
+    var inverse: [groups]Pack = undefined;
+    inline for (0..groups) |g| inverse[g] = load((&tail).ptr + 4 * g);
+    while (base > width) {
+        base -= width;
+        inline for (0..groups) |g| {
+            const out = dst.ptr + base + 4 * g;
+            store(out, mul(load(out - width), inverse[g]));
         }
-        inline for (0..groups) |group| {
-            inverse[group] = mulPackedQM31x4(
-                inverse[group],
-                loadPackedQM31x4(column.ptr + block + 4 * group),
-            );
-        }
+        inline for (0..groups) |g| inverse[g] = mul(inverse[g], load(column.ptr + base + 4 * g));
     }
-    inline for (0..groups) |group| {
-        storePackedQM31x4(dst.ptr + 4 * group, inverse[group]);
-    }
+    inline for (0..groups) |g| store(dst.ptr + 4 * g, inverse[g]);
 }
 
 pub fn batchInverse(comptime F: type, allocator: std.mem.Allocator, column: []const F) ![]F {
@@ -335,7 +298,7 @@ test "fields: packed QM31 coordinate load/store preserves each element" {
         qm31.QM31.fromU32Unchecked(13, 14, 15, 16),
     };
     var actual: [4]qm31.QM31 = undefined;
-    storePackedQM31x4(&actual, loadPackedQM31x4(&elements));
+    packed_extensions.storePackedQM31x4(&actual, packed_extensions.loadPackedQM31x4(&elements));
     for (elements, actual) |expected, value| try std.testing.expect(value.eql(expected));
 }
 
@@ -379,6 +342,28 @@ test "fields: packed QM31 inverse weights match coordinate arithmetic" {
             const scalar = weights[offset + i].c0.a;
             for (value.toM31Array(), inverses[offset + i].toM31Array()) |coordinate, input|
                 try std.testing.expect(coordinate.eql(input.mul(scalar)));
+        }
+    }
+}
+
+test "fields: native norm stripes preserve offset inputs, tails and zero errors" {
+    var prng = std.Random.DefaultPrng.init(11667);
+    const rng = prng.random();
+    inline for (.{ cm31.CM31, qm31.QM31 }) |F| {
+        const n = 7 * width_native;
+        var storage: [n + 1]F = undefined;
+        const input = storage[1..];
+        var out = [_]F{F.one()} ** (n + 1);
+        for (input) |*x| x.* = if (F == cm31.CM31) cm31.CM31.fromM31(randNonZeroM31(rng), randNonZeroM31(rng)) else randNonZeroQM31(rng);
+        const saved = input.*;
+        try inverseNormLanes(F, input, &out);
+        try std.testing.expectEqualSlices(F, &saved, input);
+        for (input, out[0..n]) |x, inv| try std.testing.expect(inv.eql(try x.inv()));
+        try std.testing.expect(out[n].eql(F.one()));
+        for ([_]usize{ 0, n / 2, n - 1 }) |bad| {
+            input[bad] = F.zero();
+            try std.testing.expectError(error.DivisionByZero, batchInverseInPlace(F, input, &out));
+            input[bad] = saved[bad];
         }
     }
 }

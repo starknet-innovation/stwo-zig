@@ -201,11 +201,18 @@ __device__ __forceinline__ void n2b_wide_first_five(
         // for the twiddle, including the bits introduced by the copies.
         const uint32_t padding = input_count > 1 ? log_n - (32u - __clz(input_count - 1u)) : log_n;
         const uint32_t skipped = padding < 5u ? padding : 5u;
-        const uint32_t mask = (kWideValues >> skipped) - 1;
+        // Load only distinct k coordinates; broadcast along the
+        // padded axes in registers instead of reissuing the same loads.
+        const uint32_t low = index(0);
+        v[0] = v[16] = low < input_count ? input[low] : 0u;
 #pragma unroll
-        for (uint32_t k = 0; k < kWideValues / 2; ++k) {
-            const uint32_t g = index(k & mask);
-            v[k] = v[k + kWideValues / 2] = g < input_count ? input[g] : 0u;
+        for (uint32_t bit = 0; bit < 4; ++bit) {
+#pragma unroll
+            for (uint32_t k = 0; k < (1u << bit); ++k) {
+                const uint32_t high = k + (1u << bit);
+                const uint32_t g = index(high);
+                v[high] = v[high + 16] = g < input_count ? input[g] : v[k];
+            }
         }
         if (skipped <= 1u) n2b_wide_stages<1, 3>(v, 2, log_n, twiddles, index);
         if (skipped <= 2u) n2b_wide_stages<1, 2>(v, 3, log_n, twiddles, index);

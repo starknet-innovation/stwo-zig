@@ -103,11 +103,12 @@ __device__ inline void s_final(Stream &s, uint32_t out[8]) {
   for (int i = 0; i < 8; ++i) out[i] = s.h[i];
 }
 __device__ inline void node_hash(const uint32_t l[8], const uint32_t r[8], uint32_t out[8]) {
-  Stream s;
-  s_init(s, blake2s::kNodeTag);
-  for (int i = 0; i < 8; ++i) s_word(s, l[i]);
-  for (int i = 0; i < 8; ++i) s_word(s, r[i]);
-  s_final(s, out);
+  blake2s::Hash left, right;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { left.words[i] = l[i]; right.words[i] = r[i]; }
+  const auto h = blake2s::hash_children(left, right);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) out[i] = h.words[i];
 }
 __device__ inline void note(uint32_t *rank, uint32_t d) { atomicMin(rank, d); }
 
@@ -142,10 +143,10 @@ __global__ void seed_begin(StwoRv64OuterSeedIo io) {
 // One block per cap job; one thread per query (strided).
 __global__ void seed_caps(StwoRv64OuterSeedIo io) {
   uint32_t *rank = io.scratch + (io.scratch_words - 8);
-  __shared__ int bad;
-  if (threadIdx.x == 0) bad = *rank <= sImageHeader;
+  __shared__ int skip, bad;
+  if (threadIdx.x == 0) { skip = *rank <= sImageHeader; bad = 0; }
   __syncthreads();
-  if (bad) return;
+  if (skip) return;  // The uniform entry decision must outlive per-query failures.
   const uint32_t *p = io.program;
   const Cap c = reinterpret_cast<const Cap *>(p + p[pCapsAt])[blockIdx.x];
   const uint32_t *e = p + p[pChildrenAt] + c.child * cWords;
@@ -217,7 +218,8 @@ __global__ void seed_caps(StwoRv64OuterSeedIo io) {
         continue;
       }
       Stream s;
-      s_init(s, blake2s::kLeafTag);
+      if (c.width) { blake2s::initialize_leaf(s.h); s.n = 0; s.total = 64; }
+      else s_init(s, blake2s::kLeafTag);
       for (uint32_t ci = 0; ci < c.width; ++ci) {
         const uint32_t v = img[c.values + ci * c.nq + qi];
         if (v >= kModulus) note(rank, sNoncanonical);
@@ -232,7 +234,7 @@ __global__ void seed_caps(StwoRv64OuterSeedIo io) {
       uint32_t level[16][8];
       for (uint32_t i = 0; i < n_leaves; ++i) {
         Stream s;
-        s_init(s, blake2s::kLeafTag);
+        blake2s::initialize_leaf(s.h); s.n = 0; s.total = 64;
         for (uint32_t j = 0; j < width * 8; ++j) {
           const uint32_t v = vals[i * width * 8 + j];
           if (v >= kModulus) note(rank, sNoncanonical);
@@ -276,64 +278,72 @@ __global__ void seed_caps(StwoRv64OuterSeedIo io) {
     for (int i = 0; i < 8; ++i) nodes[qi][i] = node[i];
   }
   __syncthreads();
-  if (threadIdx.x != 0 || bad || c.cl == 0) return;
-  // Assemble in query order (the host's first-writer wins, later must agree).
+  if (bad || !c.cl) return;
+  const uint32_t lane = threadIdx.x;
   uint32_t *cap = io.scratch + c.scratch;
   const bool sparse = c.cl >= 4;
-  uint64_t known = 0, touched = 0;
-  for (uint32_t qi = 0; qi < c.nq; ++qi) touched |= 1ull << at_of[qi];
-  if (sparse)
-    for (uint32_t i = 0; i < n_cap * 8; ++i) cap[i] = 0;
-  auto store = [&](uint32_t slot, const uint32_t *h) {
-    const uint64_t bit = 1ull << slot;
-    for (int j = 0; j < 8; ++j) {
-      if ((known & bit) && cap[slot * 8 + j] != h[j]) note(rank, sCapMismatch);
-      cap[slot * 8 + j] = h[j];
-    }
-    known |= bit;
-  };
-  for (uint32_t qi = 0; qi < c.nq; ++qi) {
-    const uint32_t at = at_of[qi];
-    const uint32_t *path = img + c.paths + qi * c.path_stride + walk * 8;
-    store(at, nodes[qi]);
-    if (!sparse) {
-      store(at ^ 1u, path);
-      continue;
-    }
-    for (uint32_t l = 0; l < c.cl; ++l) {
-      const uint32_t width = 1u << l, first = ((at >> l) ^ 1u) * width;
-      if (!(touched & (((1ull << width) - 1) << first))) store(first, path + 8 * l);
+  __shared__ uint32_t owner[64];
+  __shared__ unsigned long long touched;
+  if (!lane) touched = 0;
+  if (lane < n_cap) owner[lane] = 0;
+  __syncthreads();
+  for (uint32_t q = lane; q < c.nq; q += blockDim.x) {
+    atomicOr(&touched, 1ull << at_of[q]);
+    atomicMax(owner + at_of[q], (q + 1) * 8);
+  }
+  __syncthreads();
+  // Preserve the ordered stores even on refusal. Low three bits are
+  // zero for terminals or one plus the upper sibling level.
+  for (uint32_t q = lane; q < c.nq; q += blockDim.x) {
+    for (uint32_t l = 0; l < (sparse ? c.cl : 1u); ++l) {
+      const uint32_t width = 1u << l, first = ((at_of[q] >> l) ^ 1u) * width;
+      if (!sparse || !(touched & (((1ull << width) - 1) << first)))
+        atomicMax(owner + first, (q + 1) * 8 + l + 1);
     }
   }
-  const uint64_t all = n_cap == 64 ? ~0ull : ((1ull << n_cap) - 1);
-  if (!sparse && known != all) {
-    note(rank, sCapUncovered);
-    return;
+  __syncthreads();
+  if (lane < n_cap) {
+    const uint32_t source = owner[lane], q = (source >> 3) - 1, s = source & 7;
+    if (source) {
+      const uint32_t *h = s ? img + c.paths + q * c.path_stride + (walk + s - 1) * 8 : nodes[q];
+      for (int j = 0; j < 8; ++j) cap[lane * 8 + j] = h[j];
+    } else if (sparse) {
+      for (int j = 0; j < 8; ++j) cap[lane * 8 + j] = 0;
+    } else {
+      note(rank, sCapUncovered);
+      atomicExch(&bad, 1);
+    }
   }
-  uint32_t layer[64][8];
-  for (uint32_t i = 0; i < n_cap; ++i)
-    for (int j = 0; j < 8; ++j) layer[i][j] = cap[i * 8 + j];
-  for (uint32_t n = n_cap, l = 0; n > 1; ++l) {
-    // Every supplied upper sibling is authenticated, including duplicates.
-    if (sparse) for (uint32_t qi = 0; qi < c.nq; ++qi) {
-      const uint32_t *path = img + c.paths + qi * c.path_stride + (walk + l) * 8;
-      const uint32_t *expected = layer[(at_of[qi] >> l) ^ 1u];
+  __syncthreads();
+  for (uint32_t q = lane; q < c.nq; q += blockDim.x) {
+    const uint32_t *path = img + c.paths + q * c.path_stride + walk * 8;
+    for (int j = 0; j < 8; ++j)
+      if (nodes[q][j] != cap[at_of[q] * 8 + j] || path[j] != cap[(at_of[q] ^ 1u) * 8 + j])
+        note(rank, sCapMismatch);
+  }
+  __syncthreads();
+  if (bad || lane >= 32) return;
+  // All terminals have been consumed. Reuse their storage as a heap,
+  // keeping each input layer live until every lane has checked its paths.
+  for (uint32_t i = lane; i < n_cap; i += 32)
+    for (int j = 0; j < 8; ++j) nodes[n_cap + i][j] = cap[i * 8 + j];
+  __syncwarp();
+  for (uint32_t n = n_cap, l = 0; n > 1; n >>= 1, ++l) {
+    if (sparse && l) for (uint32_t q = lane; q < c.nq; q += 32) {
+      const uint32_t *path = img + c.paths + q * c.path_stride + (walk + l) * 8;
+      const uint32_t *expected = nodes[n + ((at_of[q] >> l) ^ 1u)];
       for (int j = 0; j < 8; ++j) if (path[j] != expected[j]) note(rank, sCapMismatch);
     }
-    n /= 2;
-    const uint32_t width = n_cap / n;
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint32_t first = i * width;
-      if (sparse && n > 1 && !(touched & (((1ull << width) - 1) << first))) {
-        for (int j = 0; j < 8; ++j) layer[i][j] = cap[first * 8 + j];
-      } else node_hash(layer[2 * i], layer[2 * i + 1], layer[i]);
+    if (lane < n / 2) {
+      const uint32_t width = n_cap / (n / 2), first = lane * width;
+      uint32_t *parent = nodes[n / 2 + lane];
+      if (sparse && n > 2 && !(touched & (((1ull << width) - 1) << first))) {
+        for (int j = 0; j < 8; ++j) parent[j] = cap[first * 8 + j];
+      } else node_hash(nodes[n + 2 * lane], nodes[n + 2 * lane + 1], parent);
     }
+    __syncwarp();
   }
-  for (int i = 0; i < 8; ++i)
-    if (layer[0][i] != img[c.root + i]) {
-      note(rank, sparse ? sCapMismatch : sCapRoot);
-      return;
-    }
+  if (lane < 8 && nodes[1][lane] != img[c.root + lane]) note(rank, sparse ? sCapMismatch : sCapRoot);
 }
 
 __device__ inline void put(uint32_t *out, const uint32_t *vars, uint32_t i, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {

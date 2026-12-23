@@ -162,8 +162,7 @@ pub const Stage1Job = struct {
         const seed = try s.alloc(9);
         try s.upload(seed, &self.words.seed);
         self.seed = seed;
-        for (self.inputs) |*i| i.* = .{ .device = @ptrFromInt(@alignOf(u32)) };
-        try self.main.stage(s, self.inputs);
+        try self.main.stageDevice(s, self.inputs.len);
         try self.gkr.stageCommitted(s);
         try self.binding.stage(self.a, s);
         switch (self.witness) {

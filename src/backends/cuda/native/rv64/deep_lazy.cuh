@@ -1,9 +1,9 @@
 #ifndef STWO_CUDA_RV64_DEEP_LAZY_CUH
 #define STWO_CUDA_RV64_DEEP_LAZY_CUH
-#include "om31.cuh"
+#include "oods/field.cuh"
 #include <cstdlib>
 #include <cstring>
-// Lazy-reduction M31/QM31 helpers for the DEEP/OODS kernels (T3, M8).
+// Lazy-reduction M31/QM31 helpers shared by OM31 and DEEP/OODS.
 // Every helper returns the canonical representative, so results are
 // bit-identical to the reference q::/OM31 arithmetic for canonical inputs:
 // the field value is unique and its canonical encoding is unique.
@@ -11,24 +11,25 @@
 // 2^62; four of them sum below 2^64 and are reduced once instead of per
 // product (one 64-bit fold, one 32-bit fold, one conditional subtraction).
 namespace stwo::cuda::rv64::lazy {
+namespace q = stwo::cuda::oods;
 constexpr uint32_t P = q::kPrime;
 // Fold via 2^31 = 1 (mod P) on the ALU pipe. [M] A/B (deep_t3_parity_bench,
 // 5090, 7 reps, median) against folding via 2^32 = 2 (mod P) with one
 // IMAD.WIDE on the FMA pipe: deep_combine 2^22 x 68 groups 4.46 ms (ALU) vs
 // 4.68 ms (FMA); sample 2^22 x 72 0.912 vs 0.919 ms. The products already
 // load the FMA pipe, so only the ALU fold is kept.
-__device__ __forceinline__ uint32_t reduce64(uint64_t x) {
+__host__ __device__ __forceinline__ uint32_t reduce64(uint64_t x) {
   const uint64_t t = (x & P) + (x >> 31);                 // < 2^31 + 2^33
   const uint32_t u = uint32_t(t & P) + uint32_t(t >> 31); // < P + 9
   return u >= P ? u - P : u;
 }
 // Sum of two values below 2^64 each, reduced.
-__device__ __forceinline__ uint32_t reduce64x2(uint64_t a, uint64_t b) {
+__host__ __device__ __forceinline__ uint32_t reduce64x2(uint64_t a, uint64_t b) {
   const uint64_t t = (a & P) + (a >> 31) + (b & P) + (b >> 31); // < 2^35
   const uint32_t u = uint32_t(t & P) + uint32_t(t >> 31);       // < P + 17
   return u >= P ? u - P : u;
 }
-__device__ __forceinline__ uint64_t mac(uint64_t acc, uint32_t a, uint32_t b) {
+__host__ __device__ __forceinline__ uint64_t mac(uint64_t acc, uint32_t a, uint32_t b) {
   return acc + uint64_t(a) * b;
 }
 // Right operand of a QM31 product, prepared once and reused across products:
@@ -36,18 +37,9 @@ __device__ __forceinline__ uint64_t mac(uint64_t acc, uint32_t a, uint32_t b) {
 struct QB {
   uint32_t b0, b1, b2, b3, nb1, nb3, r0, r1, nr1;
 };
-__device__ __forceinline__ QB prepare(q::QM31 b) {
-  QB o;
-  o.b0 = b.a.a;
-  o.b1 = b.a.b;
-  o.b2 = b.b.a;
-  o.b3 = b.b.b;
-  o.nb1 = P - o.b1;
-  o.nb3 = P - o.b3;
-  o.r0 = q::sub(q::add(o.b2, o.b2), o.b3);
-  o.r1 = q::add(o.b2, q::add(o.b3, o.b3));
-  o.nr1 = P - o.r1;
-  return o;
+__host__ __device__ __forceinline__ QB prepare(q::QM31 b) {
+  const auto r = q::detail::mul_twist(b.b);
+  return {b.a.a, b.a.b, b.b.a, b.b.b, P - b.a.b, P - b.b.b, r.a, r.b, P - r.b};
 }
 // a * b over QM31 = CM31[u]/(u^2 - 2 - i):
 //   c0 + c1 i = A0 B0 + A1 (R B1),  c2 + c3 i = A0 B1 + A1 B0.
@@ -55,7 +47,7 @@ __device__ __forceinline__ QB prepare(q::QM31 b) {
 struct QSums {
   uint64_t s0, s1, s2, s3;
 };
-__device__ __forceinline__ QSums qsums(q::QM31 x, const QB &y) {
+__host__ __device__ __forceinline__ QSums qsums(q::QM31 x, const QB &y) {
   return {mac(mac(mac(uint64_t(x.a.a) * y.b0, x.a.b, y.nb1), x.b.a, y.r0),
               x.b.b, y.nr1),
           mac(mac(mac(uint64_t(x.a.a) * y.b1, x.a.b, y.b0), x.b.a, y.r1),
@@ -65,12 +57,12 @@ __device__ __forceinline__ QSums qsums(q::QM31 x, const QB &y) {
           mac(mac(mac(uint64_t(x.a.a) * y.b3, x.a.b, y.b2), x.b.a, y.b1),
               x.b.b, y.b0)};
 }
-__device__ __forceinline__ q::QM31 qmul(q::QM31 x, const QB &y) {
+__host__ __device__ __forceinline__ q::QM31 qmul(q::QM31 x, const QB &y) {
   const QSums s = qsums(x, y);
   return {{reduce64(s.s0), reduce64(s.s1)}, {reduce64(s.s2), reduce64(s.s3)}};
 }
 // x * y + z * w with one reduction per coordinate.
-__device__ __forceinline__ q::QM31 qmul_add(q::QM31 x, const QB &y, q::QM31 z,
+__host__ __device__ __forceinline__ q::QM31 qmul_add(q::QM31 x, const QB &y, q::QM31 z,
                                             const QB &w) {
   const QSums s = qsums(x, y), t = qsums(z, w);
   return {{reduce64x2(s.s0, t.s0), reduce64x2(s.s1, t.s1)},

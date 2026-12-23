@@ -240,185 +240,132 @@ pub fn MerkleVerifierLifted(comptime H: type) type {
                 QueryOrder.lessThan,
             );
 
-            var unique_positions = std.ArrayList(usize).empty;
-            defer unique_positions.deinit(allocator);
-            for (query_order) |original_index| {
-                const position = query_positions[original_index];
-                if (unique_positions.items.len == 0 or
-                    unique_positions.items[unique_positions.items.len - 1] != position)
-                {
-                    try unique_positions.append(allocator, position);
-                }
-            }
-
-            // Sort columns by log size.
-            const n_cols = queried_values.len;
-            const col_indices = try allocator.alloc(usize, n_cols);
-            defer allocator.free(col_indices);
-            for (col_indices, 0..) |*idx, j| idx.* = j;
-            std.sort.heap(usize, col_indices, self.column_log_sizes, lessByLogSize);
-
-            // Sort query values into Merkle order and deduplicate folded
-            // positions. The proof keeps its original order for FRI answers.
-            var dedup_cols = try allocator.alloc([]M31, n_cols);
-            var dedup_cols_initialized: usize = 0;
-            defer {
-                for (dedup_cols[0..dedup_cols_initialized]) |col| allocator.free(col);
-                allocator.free(dedup_cols);
-            }
-            for (col_indices, 0..) |col_idx, j| {
-                const col = queried_values[col_idx];
-                var dedup = std.ArrayList(M31).empty;
-                defer dedup.deinit(allocator);
-                for (query_order, 0..) |original_index, sorted_index| {
-                    const position = query_positions[original_index];
-                    if (sorted_index == 0 or position != query_positions[query_order[sorted_index - 1]]) {
-                        try dedup.append(allocator, col[original_index]);
-                    } else if (!dedup.items[dedup.items.len - 1].eql(col[original_index])) {
-                        return MerkleVerificationError.DuplicateQueryMismatch;
-                    }
-                }
-                dedup_cols[j] = try dedup.toOwnedSlice(allocator);
-                dedup_cols_initialized += 1;
-            }
-
             const Pair = struct { idx: usize, hash: H.Hash };
-            var prev_layer = std.ArrayList(Pair).empty;
-            defer prev_layer.deinit(allocator);
-
-            var col_pos = try allocator.alloc(usize, n_cols);
-            defer allocator.free(col_pos);
-            @memset(col_pos, 0);
-
-            const row = try allocator.alloc(M31, n_cols);
-            defer allocator.free(row);
-            for (unique_positions.items) |pos| {
-                for (dedup_cols, 0..) |col, col_i| {
-                    if (col_pos[col_i] >= col.len) return MerkleVerificationError.WitnessTooShort;
-                    row[col_i] = col[col_pos[col_i]];
-                    col_pos[col_i] += 1;
-                }
-                var hasher = H.defaultWithInitialState();
-                hasher.updateLeaf(row);
-                try prev_layer.append(allocator, .{ .idx = pos, .hash = hasher.finalize() });
-            }
-
-            // Verify all dedup values were consumed.
-            for (dedup_cols, 0..) |col, col_i| {
-                if (col_pos[col_i] != col.len) return MerkleVerificationError.WitnessTooLong;
-            }
-
-            var witness_idx: usize = 0;
-            const path_depth: usize = @intCast(self.height);
-            const unique_path_siblings = if (capture_out != null)
-                try allocator.alloc(H.Hash, unique_positions.items.len * path_depth)
-            else
-                null;
-            defer if (unique_path_siblings) |siblings| allocator.free(siblings);
-            const layer_siblings = if (capture_out != null)
-                try allocator.alloc(H.Hash, unique_positions.items.len)
-            else
-                null;
-            defer if (layer_siblings) |siblings| allocator.free(siblings);
-
-            var layer: u32 = 0;
-            while (layer < self.height) : (layer += 1) {
-                var curr = std.ArrayList(Pair).empty;
-                defer curr.deinit(allocator);
-
-                var p: usize = 0;
-                while (p < prev_layer.items.len) {
-                    const first = prev_layer.items[p];
-                    var chunk_len: usize = 1;
-                    var left_hash: H.Hash = undefined;
-                    var right_hash: H.Hash = undefined;
-                    if (p + 1 < prev_layer.items.len and (first.idx ^ 1) == prev_layer.items[p + 1].idx) {
-                        const second = prev_layer.items[p + 1];
-                        left_hash = first.hash;
-                        right_hash = second.hash;
-                        if (layer_siblings) |siblings| {
-                            siblings[p] = second.hash;
-                            siblings[p + 1] = first.hash;
-                        }
-                        chunk_len = 2;
-                    } else {
-                        if (witness_idx >= decommitment.hash_witness.len) {
-                            return MerkleVerificationError.WitnessTooShort;
-                        }
-                        const witness = decommitment.hash_witness[witness_idx];
-                        witness_idx += 1;
-                        if ((first.idx & 1) == 0) {
-                            left_hash = first.hash;
-                            right_hash = witness;
-                        } else {
-                            left_hash = witness;
-                            right_hash = first.hash;
-                        }
-                        if (layer_siblings) |siblings| siblings[p] = witness;
-                    }
-                    try curr.append(allocator, .{
-                        .idx = first.idx >> 1,
-                        .hash = H.hashChildren(.{ .left = left_hash, .right = right_hash }),
-                    });
-                    p += chunk_len;
-                }
-
-                if (unique_path_siblings) |paths| {
-                    const siblings = layer_siblings.?;
-                    var node_index: usize = 0;
-                    for (unique_positions.items, 0..) |position, unique_index| {
-                        const ancestor = position >> @intCast(layer);
-                        while (node_index < prev_layer.items.len and
-                            prev_layer.items[node_index].idx < ancestor)
-                        {
-                            node_index += 1;
-                        }
-                        std.debug.assert(node_index < prev_layer.items.len);
-                        std.debug.assert(prev_layer.items[node_index].idx == ancestor);
-                        paths[unique_index * path_depth + layer] = siblings[node_index];
+            const nodes = try allocator.alloc(Pair, query_order.len);
+            defer allocator.free(nodes);
+            var count: usize = 0;
+            // Keep one original row index per distinct address. Check every
+            // duplicate against it before consuming any authentication nodes.
+            for (query_order) |q| {
+                if (count != 0) {
+                    const prior = nodes[count - 1].idx;
+                    if (query_positions[prior] == query_positions[q]) {
+                        for (queried_values) |col| if (!col[q].eql(col[prior]))
+                            return MerkleVerificationError.DuplicateQueryMismatch;
+                        continue;
                     }
                 }
-
-                prev_layer.clearRetainingCapacity();
-                try prev_layer.appendSlice(allocator, curr.items);
+                nodes[count].idx = q;
+                count += 1;
+            }
+            const width = queried_values.len;
+            const order = try allocator.alloc(usize, width);
+            defer allocator.free(order);
+            var offsets = [_]usize{0} ** @bitSizeOf(usize);
+            if (maxLogSize(self.column_log_sizes) < offsets.len) {
+                for (self.column_log_sizes) |log| offsets[log] += 1;
+                var sum: usize = 0;
+                for (&offsets) |*next| {
+                    const size = next.*;
+                    next.* = sum;
+                    sum += size;
+                }
+                for (self.column_log_sizes, 0..) |log, j| {
+                    order[offsets[log]] = j;
+                    offsets[log] += 1;
+                }
+            } else {
+                for (order, 0..) |*index, j| index.* = j;
+                std.sort.heap(usize, order, self.column_log_sizes, lessByLogSize);
             }
 
-            if (witness_idx != decommitment.hash_witness.len) {
-                return MerkleVerificationError.WitnessTooLong;
-            }
-            if (prev_layer.items.len != 1) return MerkleVerificationError.RootMismatch;
-            if (!vcs_hash.eql(prev_layer.items[0].hash, self.root)) return MerkleVerificationError.RootMismatch;
-
-            if (capture_out) |destination| {
-                var capture = MerklePathCapture(H){
-                    .positions = try allocator.dupe(usize, query_positions),
-                    .path_depth = self.height,
-                    .siblings = undefined,
+            const b = @import("blake2_merkle.zig");
+            const batch = H == b.Blake2sMerkleHasher or H == b.Blake2sM31MerkleHasher or
+                H == b.Blake2sPlainMerkleHasher or H == b.Blake2sPlainM31MerkleHasher;
+            const packed_rows = comptime batch and @import("builtin").cpu.arch.endian() == .little;
+            const rows = try allocator.alloc(M31, width * (if (packed_rows and count >= 4) @as(usize, 4) else 1));
+            defer allocator.free(rows);
+            var start: usize = 0;
+            if (comptime packed_rows) {
+                const seed = H.leafSeed();
+                var messages: [4][]const u8 = undefined;
+                if (count >= 4) for (&messages, 0..) |*msg, lane| {
+                    msg.* = std.mem.sliceAsBytes(rows[lane * width ..][0..width]);
                 };
-                errdefer allocator.free(capture.positions);
-                capture.siblings = try allocator.alloc(
-                    H.Hash,
-                    query_positions.len * path_depth,
-                );
-                errdefer allocator.free(capture.siblings);
-
-                var unique_index: usize = 0;
-                for (query_order, 0..) |original_index, sorted_index| {
-                    if (sorted_index != 0 and
-                        query_positions[original_index] !=
-                            query_positions[query_order[sorted_index - 1]])
-                    {
-                        unique_index += 1;
+                while (start + 4 <= count) : (start += 4) {
+                    const group = nodes[start..][0..4];
+                    for (order, 0..) |col, j| {
+                        const values = queried_values[col];
+                        inline for (0..4) |lane| rows[lane * width + j] = values[group[lane].idx];
                     }
-                    const source_start = unique_index * path_depth;
-                    const destination_start = original_index * path_depth;
-                    @memcpy(
-                        capture.siblings[destination_start..][0..path_depth],
-                        unique_path_siblings.?[source_start..][0..path_depth],
-                    );
+                    const hashes = H.hashPackedLeavesWithSeed4(seed, &messages);
+                    for (group, hashes) |*node, hash| node.* = .{ .idx = query_positions[node.idx], .hash = hash };
                 }
-                destination.* = capture;
             }
+            for (nodes[start..count]) |*node| {
+                for (order, 0..) |col, j| rows[j] = queried_values[col][node.idx];
+                var hasher = H.defaultWithInitialState();
+                hasher.updateLeaf(rows[0..width]);
+                node.* = .{ .idx = query_positions[node.idx], .hash = hasher.finalize() };
+            }
+
+            const paths = if (capture_out != null) try allocator.alloc(H.Hash, query_order.len * self.height) else null;
+            errdefer if (paths) |buffer| allocator.free(buffer);
+            const seed = if (batch) H.nodeSeed() else {};
+            var witness: usize = 0;
+            for (0..self.height) |layer| {
+                // Parents compact into the consumed prefix. Scatter siblings
+                // straight to original query slots, including folded queries.
+                var read: usize = 0;
+                var written: usize = 0;
+                var query: usize = 0;
+                while (read < count) {
+                    var children: [8]H.Hash = undefined;
+                    var used: usize = 0;
+                    while (used < (if (batch) 4 else 1) and read < count) : (used += 1) {
+                        const first = nodes[read];
+                        read += 1;
+                        const side = first.idx & 1;
+                        children[2 * used + side] = first.hash;
+                        const other = 2 * used + (side ^ 1);
+                        if (read < count and nodes[read].idx == (first.idx ^ 1)) {
+                            children[other] = nodes[read].hash;
+                            read += 1;
+                        } else {
+                            if (witness == decommitment.hash_witness.len) return MerkleVerificationError.WitnessTooShort;
+                            children[other] = decommitment.hash_witness[witness];
+                            witness += 1;
+                        }
+                        const parent = first.idx >> 1;
+                        nodes[written + used].idx = parent;
+                        if (paths) |buffer| {
+                            while (query < query_order.len) : (query += 1) {
+                                const q = query_order[query];
+                                const address = query_positions[q] >> @intCast(layer);
+                                if (address >> 1 != parent) break;
+                                buffer[q * self.height + layer] = children[2 * used + ((address & 1) ^ 1)];
+                            }
+                        }
+                    }
+                    if (batch and used == 4) {
+                        const hashes = H.hashChildrenWithSeed4(seed, &children);
+                        for (nodes[written..][0..4], hashes) |*node, hash| node.hash = hash;
+                    } else for (nodes[written..][0..used], 0..) |*node, lane| {
+                        const left = children[2 * lane];
+                        const right = children[2 * lane + 1];
+                        node.hash = if (batch) H.hashChildrenWithSeed(seed, .{ .left = left, .right = right }) else H.hashChildren(.{ .left = left, .right = right });
+                    }
+                    written += used;
+                }
+                count = written;
+            }
+            if (witness != decommitment.hash_witness.len) return MerkleVerificationError.WitnessTooLong;
+            if (count != 1 or !vcs_hash.eql(nodes[0].hash, self.root)) return MerkleVerificationError.RootMismatch;
+            if (capture_out) |destination| destination.* = .{
+                .positions = try allocator.dupe(usize, query_positions),
+                .path_depth = self.height,
+                .siblings = paths.?,
+            };
         }
     };
 }
@@ -679,4 +626,42 @@ test "vcs_lifted verifier: rejects an out-of-domain alias of an authenticated le
         MerkleVerificationError.InvalidQueryShape,
         constant.verify(alloc, &.{1}, &columns, .{ .hash_witness = &.{} }),
     );
+}
+
+test "vcs_lifted verifier: batched paths and scalar tails agree for unsorted repeated queries" {
+    const b = @import("blake2_merkle.zig");
+    const a = std.testing.allocator;
+    inline for (.{ b.Blake2sMerkleHasher, b.Blake2sPlainMerkleHasher, b.Blake2sM31MerkleHasher, b.Blake2sPlainM31MerkleHasher, @import("blake3_merkle.zig").MerkleHasher }) |H| {
+        var tree: [32]H.Hash = undefined;
+        for (0..16) |i| {
+            var leaf = H.defaultWithInitialState();
+            leaf.updateLeaf(&.{ M31.one(), M31.fromCanonical(@intCast(i)), M31.zero() });
+            tree[16 + i] = leaf.finalize();
+        }
+        for (1..16) |i| {
+            const j = 16 - i;
+            tree[j] = H.hashChildren(.{ .left = tree[j * 2], .right = tree[j * 2 + 1] });
+        }
+        const positions = [_]usize{ 15, 0, 3, 4, 10, 3, 8, 12, 6, 2, 15 };
+        var values: [positions.len]M31 = undefined;
+        for (&values, positions) |*v, pos| v.* = M31.fromCanonical(@intCast(pos));
+        const ones = [_]M31{M31.one()} ** positions.len;
+        const zeros = [_]M31{M31.zero()} ** positions.len;
+        const cols = [_][]const M31{ &values, &ones, &zeros };
+        var verifier = try MerkleVerifierLifted(H).init(a, tree[1], &.{ 4, 2, 4 });
+        defer verifier.deinit(a);
+        var witness = [_]H.Hash{ tree[17], tree[21], tree[23], tree[25], tree[27], tree[29], tree[30], tree[1] };
+        var capture: MerklePathCapture(H) = undefined;
+        try verifier.verifyWithPathCapture(a, &positions, &cols, .{ .hash_witness = witness[0..7] }, &capture);
+        defer capture.deinit(a);
+        for (positions, 0..) |pos, q| for (capture.path(q), 0..) |hash, l| {
+            try std.testing.expectEqualDeep(tree[((16 + pos) >> @intCast(l)) ^ 1], hash);
+        };
+        try std.testing.expectError(error.WitnessTooShort, verifier.verify(a, &positions, &cols, .{ .hash_witness = witness[0..6] }));
+        try std.testing.expectError(error.WitnessTooLong, verifier.verify(a, &positions, &cols, .{ .hash_witness = &witness }));
+        witness[1] = tree[1];
+        try std.testing.expectError(error.RootMismatch, verifier.verify(a, &positions, &cols, .{ .hash_witness = witness[0..7] }));
+        values[5] = M31.zero();
+        try std.testing.expectError(error.DuplicateQueryMismatch, verifier.verify(a, &positions, &cols, .{ .hash_witness = witness[0..7] }));
+    }
 }

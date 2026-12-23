@@ -37,6 +37,8 @@ pub const Plan = struct {
     columns: []D.Column,
     groups: []Group,
     offsets: []usize,
+    order: []usize,
+    logs: []u32,
     fixed_count: usize,
     cells: usize,
     max_log: u32,
@@ -50,29 +52,20 @@ pub const Plan = struct {
         const offsets = try a.alloc(usize, total);
         errdefer a.free(offsets);
         const order = try a.alloc(usize, total);
-        defer a.free(order);
-        for (order, 0..) |*index, i| index.* = i;
-        const Context = struct {
-            fixed: []const D.Column,
-            main: []const D.Column,
-            fn at(self: @This(), i: usize) D.Column {
-                return if (i < self.fixed.len) self.fixed[i] else self.main[i - self.fixed.len];
-            }
-            fn less(self: @This(), lhs: usize, rhs: usize) bool {
-                const l = self.at(lhs).log_size;
-                const r = self.at(rhs).log_size;
-                return l < r or (l == r and lhs < rhs);
-            }
-        };
-        const context = Context{ .fixed = request.native_fixed_columns, .main = request.native_main_columns };
-        std.mem.sort(usize, order, context, Context.less);
+        errdefer a.free(order);
+        const logs = try a.alloc(u32, total);
+        errdefer a.free(logs);
+        const fixed = request.native_fixed_columns;
+        const main = request.native_main_columns;
+        for (fixed, logs[0..fixed.len]) |column, *log| log.* = column.log_size;
+        for (main, logs[fixed.len..]) |column, *log| log.* = column.log_size;
+        if (!@import("trace_stream_plan.zig").orderByHeight(logs, order, 3, 28)) return error.InvalidGkrSourceColumn;
         var cells: usize = 0;
         var max_log: u32 = 0;
         var groups: std.ArrayList(Group) = .empty;
         defer groups.deinit(a);
         for (order, columns, 0..) |original, *column, sorted| {
-            column.* = context.at(original);
-            if (column.log_size < 3 or column.log_size > 28) return error.InvalidGkrSourceColumn;
+            column.* = if (original < fixed.len) fixed[original] else main[original - fixed.len];
             const count = @as(usize, 1) << @intCast(column.log_size);
             if (column.device) |device| {
                 if (column.coefficients.len != 0 or device.count != count or device.context_token == 0 or device.generation == 0) return error.InvalidGkrSourceColumn;
@@ -102,14 +95,14 @@ pub const Plan = struct {
                     continue;
                 }
                 const original = if (input.tree == 0) instance.fixed_offset + input.column else request.native_fixed_columns.len + instance.main_offset + input.column;
-                if (original >= offsets.len or context.at(original).log_size != instance.row_log) return error.InvalidGkrSourceColumn;
+                if (original >= offsets.len or logs[original] != instance.row_log) return error.InvalidGkrSourceColumn;
                 offset.* = offsets[original];
             }
             const public = try publicWords(native, instance.origin);
             item.* = .{ .kernel = kernel, .offsets = addresses, .public = public, .log = instance.row_log, .terms = artifact.terms, .lanes = artifact.lanes, .facts = @intCast(try instance.facts()) };
             made += 1;
         }
-        return .{ .allocator = a, .columns = columns, .groups = try groups.toOwnedSlice(a), .offsets = offsets, .fixed_count = request.native_fixed_columns.len, .cells = cells, .max_log = max_log, .items = items };
+        return .{ .allocator = a, .columns = columns, .groups = try groups.toOwnedSlice(a), .offsets = offsets, .logs = logs, .order = order, .fixed_count = fixed.len, .cells = cells, .max_log = max_log, .items = items };
     }
     pub fn deinit(self: *Plan) void {
         for (self.items) |item| self.allocator.free(item.offsets);
@@ -117,6 +110,8 @@ pub const Plan = struct {
         self.allocator.free(self.columns);
         self.allocator.free(self.groups);
         self.allocator.free(self.offsets);
+        self.allocator.free(self.order);
+        self.allocator.free(self.logs);
         self.* = undefined;
     }
 };
