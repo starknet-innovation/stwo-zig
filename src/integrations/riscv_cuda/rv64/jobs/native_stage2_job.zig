@@ -13,17 +13,6 @@ const B = @import("native_binding.zig");
 const NO = @import("native_encode_oods.zig");
 const m31_modulus = @import("stwo_core").fields.m31.Modulus;
 
-fn bindingDestination(plan: *const C.CommitPlan, storage: api.DeviceBuffer, first: usize, log: u32) !api.DeviceBuffer {
-    if (first > plan.shapes.len or plan.shapes.len - first < 8) return error.NativeStage2BindingShape;
-    const rows = @as(usize, 1) << @intCast(log);
-    const offset = plan.offsets[first];
-    for (plan.shapes[first..][0..8], plan.offsets[first..][0..8], 0..) |shape, column, i| {
-        if (shape.log_size != log or shape.encoding != .coefficients or column != offset + i * rows)
-            return error.NativeStage2BindingShape;
-    }
-    return storage.slice(offset, 8 * rows);
-}
-
 test "binding equality writes directly to the sorted INTER coefficient region" {
     const a = std.testing.allocator;
     var shapes = [_]C.Shape{.{ .log_size = 6, .encoding = .coefficients }} ** 16;
@@ -33,13 +22,15 @@ test "binding equality writes directly to the sorted INTER coefficient region" {
     const words = try a.alloc(u32, plan.coefficient_cells);
     defer a.free(words);
     const storage = api.DeviceBuffer{ .ptr = words.ptr, .words = words.len };
-    const eq = try bindingDestination(&plan, storage, 0, 6);
+    const eq = try plan.sortedSpan(storage, 0, 8, .{ .log_size = 6, .encoding = .coefficients }, error.NativeStage2BindingShape);
     try std.testing.expectEqual(storage.ptr + 32, eq.ptr);
     try std.testing.expectEqual(@as(usize, 8 * 64), eq.words);
-    try std.testing.expectError(error.NativeStage2BindingShape, bindingDestination(&plan, storage, 8, 6));
-    try std.testing.expectError(error.NativeStage2BindingShape, bindingDestination(&plan, storage, 16, 6));
+    try std.testing.expectEqual(storage.ptr, (try plan.sortedSpan(storage, 15, 1, shapes[15], error.InvalidGlobalGeometry)).ptr);
+    try std.testing.expectError(error.InvalidGlobalGeometry, plan.sortedSpan(storage, 14, 2, shapes[15], error.InvalidGlobalGeometry));
+    try std.testing.expectError(error.NativeStage2BindingShape, plan.sortedSpan(storage, 8, 8, .{ .log_size = 6, .encoding = .coefficients }, error.NativeStage2BindingShape));
+    try std.testing.expectError(error.NativeStage2BindingShape, plan.sortedSpan(storage, 16, 8, .{ .log_size = 6, .encoding = .coefficients }, error.NativeStage2BindingShape));
     plan.shapes[1].encoding = .evaluations;
-    try std.testing.expectError(error.NativeStage2BindingShape, bindingDestination(&plan, storage, 0, 6));
+    try std.testing.expectError(error.NativeStage2BindingShape, plan.sortedSpan(storage, 0, 8, .{ .log_size = 6, .encoding = .coefficients }, error.NativeStage2BindingShape));
 }
 
 pub const Stage2Job = struct {
@@ -288,6 +279,7 @@ pub const Stage2Job = struct {
         const oods = try e.alloc(N.oods_field_words);
         const pcs_out = try e.alloc(@intCast(c.pcs.outputWords()));
         // ---- global interaction of every slot
+        const inter_storage = if (reconstruct or c.inter.compact(sym.commit)) try e.alloc(c.inter.coefficient_cells) else null;
         const outputs = try self.a.alloc(?api.DeviceBuffer, c.slots.len);
         defer self.a.free(outputs);
         @memset(outputs, null);
@@ -299,23 +291,24 @@ pub const Stage2Job = struct {
             pointers.clearRetainingCapacity();
             for (0..p.fixed_count) |i| try pointers.append(self.a, fixed.ptr + c.fixed_offsets[g.fixed_first + i]);
             for (0..p.main_count) |i| try pointers.append(self.a, main.ptr + c.main_offsets[g.main_first + i]);
-            const output = try e.alloc(p.outputWords());
+            const first = slot.inter_offset + @as(usize, if (slot.binding_index != null) 16 else 0);
+            const output = if (inter_storage) |storage| try c.inter.sortedSpan(storage, first, p.width, .{ .log_size = p.log, .encoding = .evaluations }, error.InvalidGlobalGeometry) else try e.alloc(p.outputWords());
             out.* = output;
             try self.globals[k].enqueue(e, pointers.items[0..p.fixed_count], pointers.items[p.fixed_count..], .{ .output = output, .claims = try p.claimsIn(claims, g.claim_offset), .status = try gstatus.slice(k, 1) });
             k += 1;
         };
         const hdr = self.staged_header orelse return error.NativeStage2NotStaged;
         const eq_status = if (reconstruct) try gstatus.slice(self.globals.len, 1) else null;
-        const inter_storage = if (reconstruct) try e.alloc(c.inter.coefficient_cells) else null;
         if (eq_status) |word| try Schema.rcOf(sym.commit.copy_d2d(e.ctx(), word.ptr, hdr.ptr + 11, word.bytes()));
         for (c.slots, outputs) |slot, out| {
             var at = slot.inter_offset;
             const rows = @as(usize, 1) << @intCast(slot.log);
             if (slot.binding_index) |bi| {
-                if (inter_storage) |storage| {
+                if (reconstruct) {
+                    const storage = inter_storage.?;
                     const build = sym.binding_eq orelse return error.MissingNativeBindingSymbol;
                     const tw = c.inter.twiddles orelse return error.TraceCommitNotStaged;
-                    const eq = try bindingDestination(c.inter, storage, at, slot.log);
+                    const eq = try c.inter.sortedSpan(storage, at, 8, .{ .log_size = slot.log, .encoding = .coefficients }, error.NativeStage2BindingShape);
                     const prefix = try c.bind_plan.retainedPrefix(bind, bi);
                     const point = try c.bind_plan.retainedPoint(bind, bi);
                     if (prefix.words != 8 * rows) return error.NativeStage2BindingShape;
@@ -346,7 +339,7 @@ pub const Stage2Job = struct {
             try c.inter.enqueueIntoResident(sym.commit, e, self.inter_inputs, storage, inter_root, if (retain_nodes) try e.alloc(c.inter.tree_words) else null)
         else
             try c.inter.enqueueWithNodes(sym.commit, e, self.inter_inputs, inter_root, true, retain_nodes);
-        var i = outputs.len;
+        var i = if (inter_storage == null) outputs.len else 0;
         while (i > 0) {
             i -= 1;
             if (outputs[i]) |o| e.free(o);

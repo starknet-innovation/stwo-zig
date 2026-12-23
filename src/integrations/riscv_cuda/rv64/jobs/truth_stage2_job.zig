@@ -315,15 +315,16 @@ pub const Stage2 = struct {
         const fixed = try self.fixed_tree.enqueue(sym.commit, e, self.fixed_inputs, try roots.slice(0, 8));
         trace("s2.fixed", self.ordinal);
         const main_eval = try e.alloc(c.mainEvalWords());
-        const bytes = try enqueueWitness(c, sym, e, compact, main_eval, status.ptr + Schema.StatusIndex.witness, self.calls, self.first_id);
-        const main_inputs = try self.a.alloc(C.Input, c.main_logs.len);
-        defer self.a.free(main_inputs);
-        try mainInputs(c, main_eval, main_inputs);
+        const inputs = try self.a.alloc(C.Input, @max(c.main_logs.len, c.inter_logs.len));
+        defer self.a.free(inputs);
+        const main_inputs = inputs[0..c.main_logs.len];
+        try mainInputs(c, main_eval, main_inputs, false);
+        const bytes = try enqueueWitness(c, sym, e, compact, main_inputs, status.ptr + Schema.StatusIndex.witness, self.calls, self.first_id);
         const shared_lde = if (self.shared_commit_evaluations)
             try e.alloc(@max(self.main_plan.eval_cells, self.inter_plan.eval_cells))
         else
             null;
-        const main = try self.main_plan.enqueueUsingEvaluations(sym.commit, e, main_inputs, try roots.slice(8, 8), self.retain_source_nodes, shared_lde);
+        const main = try self.main_plan.enqueueUsingEvaluations(sym.commit, e, main_inputs, try roots.slice(8, 8), self.retain_source_nodes, shared_lde, null);
         trace("s2.main", self.ordinal);
         if (bytes) |b| e.free(b);
         // Local challenges (proof channel), shared challenges (fresh channel over the digest).
@@ -338,6 +339,10 @@ pub const Stage2 = struct {
         const consts = try staged.slice(t.consts, feltWords(c.stagedFelts()));
         const b = c.bounds();
         const bounds = [4]u32{ b.staged, b.local, b.shared, b.claim };
+        // Every classic role publishes its whole contiguous output. Stable
+        // height order preserves each role even when two heights tie.
+        const written = if (c.kind == .classic and self.inter_plan.compact(sym.commit)) try e.alloc(self.inter_plan.coefficient_cells) else null;
+        var column: usize = 0;
         var outputs: [3]api.DeviceBuffer = undefined;
         var max_fixed: usize = 0;
         for (c.roles) |r| {
@@ -351,7 +356,8 @@ pub const Stage2 = struct {
             try check(sym.gather(ctx, 0, consts.ptr, local.ptr, shared.ptr, null, @ptrCast(staged.ptr + t.programs[2 * i]), @intCast(p.program.len), &bounds, params.ptr, status.ptr + Schema.StatusIndex.params));
             for (0..p.fixed_count) |k| fixed_ptrs[k] = fixed.coefficients.ptr + c.fixed_offsets[p.fixed_first + k];
             const role_main = try I.mainEvaluations(main_eval, c.main_logs, p.main_first, p.main_count, p.log);
-            outputs[i] = try e.alloc(p.outputWords());
+            outputs[i] = if (written) |buffer| try self.inter_plan.sortedSpan(buffer, column, p.physicalWidth(), .{ .log_size = p.log, .encoding = .evaluations }, error.InvalidTruthInteractionGeometry) else try e.alloc(p.outputWords());
+            column += p.width();
             try I.enqueue(p, &sym.interaction, e, .{ .fixed = fixed_ptrs[0..p.fixed_count], .main = role_main, .parameters = params, .twiddles = self.twiddles[i].? }, .{ .output = outputs[i], .claims = claims, .zero = zero, .status = try status.slice(Schema.StatusIndex.first_role + i, 1) });
             e.free(params);
             trace("s2.role", self.ordinal);
@@ -363,8 +369,7 @@ pub const Stage2 = struct {
         try e.channel.mixFelts(claims);
         trace("s2.mixed", self.ordinal);
         // INTER commit over the roles' published columns; the witnesses die after it.
-        const inter_inputs = try self.a.alloc(C.Input, c.inter_logs.len);
-        defer self.a.free(inter_inputs);
+        const inter_inputs = inputs[0..c.inter_logs.len];
         {
             var at: usize = 0;
             for (c.roles, 0..) |*r, i| for (0..r.interaction.width()) |col| {
@@ -372,10 +377,10 @@ pub const Stage2 = struct {
                 at += 1;
             };
         }
-        const inter = try self.inter_plan.enqueueUsingEvaluations(sym.commit, e, inter_inputs, try roots.slice(16, 8), self.retain_source_nodes, shared_lde);
+        const inter = try self.inter_plan.enqueueUsingEvaluations(sym.commit, e, inter_inputs, try roots.slice(16, 8), self.retain_source_nodes, shared_lde, written);
         if (shared_lde) |buffer| e.free(buffer);
         trace("s2.inter", self.ordinal);
-        var k = c.roles.len;
+        var k = if (written == null) c.roles.len else 0;
         while (k > 0) {
             k -= 1;
             e.free(outputs[k]);
@@ -637,11 +642,12 @@ pub fn feltWords(n: u32) usize {
     return @as(usize, n) * 8;
 }
 
-pub fn mainInputs(class: *const K.Class, buffer: api.DeviceBuffer, out: []C.Input) !void {
+pub fn mainInputs(class: *const K.Class, buffer: api.DeviceBuffer, out: []C.Input, sorted: bool) !void {
     if (out.len != class.main_logs.len or buffer.words < class.mainEvalWords()) return error.TruthMainShape;
+    if (sorted) _ = try class.main_plan.sortedSpan(buffer, 0, class.main_width, .{ .log_size = class.log, .encoding = .evaluations }, error.TruthMainShape);
     var at: usize = 0;
-    for (class.main_logs, out) |l, *input| {
-        input.* = .{ .device = buffer.ptr + at };
+    for (class.main_logs, out, 0..) |l, *input, i| {
+        input.* = .{ .device = buffer.ptr + if (sorted) class.main_plan.offsets[i] else at };
         at += @as(usize, 1) << @intCast(l);
     }
 }
@@ -721,32 +727,33 @@ pub fn felts(comptime n: usize, words: []const u32) ![n]O {
     return out;
 }
 
-pub fn enqueueWitness(class: *const K.Class, sym: *const Schema.Symbols, e: *api.Enqueue, compact: api.DeviceBuffer, main: api.DeviceBuffer, status: [*]u32, calls: u32, first_id: u32) !?api.DeviceBuffer {
+pub fn enqueueWitness(class: *const K.Class, sym: *const Schema.Symbols, e: *api.Enqueue, compact: api.DeviceBuffer, inputs: []const C.Input, status: [*]u32, calls: u32, first_id: u32) !?api.DeviceBuffer {
     const ctx = e.ctx();
+    const main = @constCast(inputs[0].device.?);
     const rows = @as(usize, 1) << @intCast(class.log);
     const main_words = class.main_width * rows;
     var bytes: ?api.DeviceBuffer = null;
     switch (class.witness) {
         .keccak => |k| {
-            const chi = main.ptr + main_words;
-            const xor5 = chi + (@as(usize, 1) << @intCast(k.chi_log));
-            const packet = Schema.KeccakPacket{ .inputs = compact.ptr, .main = main.ptr, .chi = chi, .xor5 = xor5, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log, .policy = k.policy };
+            const chi = @constCast(inputs[class.main_width].device.?);
+            const xor5 = @constCast(inputs[class.main_width + 1].device.?);
+            const packet = Schema.KeccakPacket{ .inputs = compact.ptr, .main = main, .chi = chi, .xor5 = xor5, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log, .policy = k.policy };
             try check((sym.keccak orelse return error.MissingDeviceTruthSymbol)(ctx, 0, &packet));
         },
         .sha256 => {
-            const packet = Schema.ShaPacket{ .inputs = compact.ptr, .main = main.ptr, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log };
+            const packet = Schema.ShaPacket{ .inputs = compact.ptr, .main = main, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log };
             try check((sym.sha orelse return error.MissingDeviceTruthSymbol)(ctx, 0, &packet));
         },
         .arith256_mod => {
             const b = try e.alloc(256);
             bytes = b;
-            const packet = Schema.ArithPacket{ .inputs = compact.ptr, .main = main.ptr, .byte_counts = b.ptr, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log };
+            const packet = Schema.ArithPacket{ .inputs = compact.ptr, .main = main, .byte_counts = b.ptr, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log };
             try check((sym.arith orelse return error.MissingDeviceTruthSymbol)(ctx, 0, &packet));
         },
         .secp => |s| {
             const b = try e.alloc(256);
             bytes = b;
-            const packet = Schema.SecpPacket{ .inputs = compact.ptr, .main = main.ptr, .byte_counts = b.ptr, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log, .kind = s.kind };
+            const packet = Schema.SecpPacket{ .inputs = compact.ptr, .main = main, .byte_counts = b.ptr, .status = status, .input_words = compact.words, .main_words = main_words, .calls = calls, .first_id = first_id, .log = class.log, .kind = s.kind };
             try check(((if (s.curve) sym.curve else sym.secp) orelse return error.MissingDeviceTruthSymbol)(ctx, 0, &packet));
         },
     }

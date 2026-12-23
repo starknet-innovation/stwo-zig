@@ -42,8 +42,7 @@ fn generateImpl(trace: *T.Trace, ch: E.Challenges, options: Options, faults: wav
     {
         var dictionary_stage = try engine.stage_profile.StageScope.begin(options.recorder, "keccak_interaction_dictionary", "Keccak inverse dictionary");
         defer dictionary_stage.end();
-        // The inverse dictionary survives the prefix waves. Only one tile
-        // of denominators is live. Check all rows, including unused ones.
+        // Tile denominators, checking even unused rows. Keep the inverses for both waves.
         const ones = [_]M{M.one()} ** 4096;
         const scratch = try trace.allocator.alloc(Q, ones.len);
         defer trace.allocator.free(scratch);
@@ -80,34 +79,43 @@ pub const Prepared = struct {
     pub fn fillRange(self: *const Prepared, start: usize, end: usize) !Q {
         var sum = Q.zero();
         switch (self.batch_policy) {
-            inline else => |policy| for (start..end) |logical| try self.fillRow(policy, logical, &sum),
+            inline else => |policy| for (start..end) |logical| try self.fillRow(policy, logical, &sum, self.data, self.trace.size(), physical(logical, self.trace.log_size)),
         }
         return sum;
     }
     pub fn fillPhysical(self: *const Prepared, start: usize, end: usize, offsets: []Q) !void {
         const log = self.trace.log_size;
         switch (self.batch_policy) {
-            inline else => |policy| for (start..end) |r| {
-                const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
-                var sum = Q.zero();
-                try self.fillRow(policy, logical, &sum);
-                offsets[logical] = sum;
+            inline else => |policy| {
+                // Stage full lines for throughput and shorter tiles for wider compact profiles.
+                const rows = comptime if (policy.throughputTables()) 16 else 4;
+                var tile: [rows * policy.interactionCount()]M = undefined;
+                var base = start;
+                while (base < end) : (base += rows) {
+                    const len = @min(rows, end - base);
+                    for (0..len) |i| {
+                        const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(base + i, log), log);
+                        var sum = Q.zero();
+                        try self.fillRow(policy, logical, &sum, &tile, rows, i);
+                        offsets[logical] = sum;
+                    }
+                    for (0..policy.interactionCount()) |col| @memcpy(self.data[col * self.trace.size() + base ..][0..len], tile[col * rows ..][0..len]);
+                }
             },
         }
     }
     // Preserve every batch boundary, including the partial final group.
-    fn fillRow(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, sum: *Q) !void {
+    fn fillRow(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, sum: *Q, out: []M, stride: usize, pos: usize) !void {
         const width = comptime policy.width();
         const n = self.trace.size();
         const r = physical(logical, self.trace.log_size);
         if (logical >= self.trace.metadata.len) {
-            for (0..policy.batches()) |batch| store(self.data, n, r, batch, sum.*);
+            for (0..policy.batches()) |batch| store(out, stride, pos, batch, sum.*);
             return;
         }
         var fixed: [L.FIXED]M = undefined;
         for (&fixed, 0..) |*v, c| v.* = self.trace.fixed[c * n + r];
-        // A round only needs header bits and packed keys. Expand the
-        // expensive state columns exclusively for active IO below.
+        // Expand state columns only for active IO. Rounds use headers and packed keys.
         const current = &self.trace.metadata[logical];
         if (current.flags > 3 or current.id >= core.fields.m31.Modulus) return error.InvalidKeccakMetadata;
         var main: [L.MAIN]M = undefined;
@@ -120,22 +128,26 @@ pub const Prepared = struct {
         if (!round.isZero()) {
             var keys: Indices(policy.throughputTables()) = undefined;
             try keys.fill(self.trace, logical, fixed[2..26]);
+            if (policy.throughputTables()) for (keys.chi) |index| @prefetch(&self.inverses[index], .{ .rw = .read, .locality = 1, .cache = .data });
             for (0..policy.roundBatches()) |batch| {
-                // A batch shares one round weight. Four canonical limbs
-                // sum to less than 2^33, so reduce once per stored prefix.
-                var accum: [4]u64 = @splat(0);
+                // Four canonical coordinates sum to less than 2^33.
+                var accum: @Vector(4, u64) = @splat(0);
                 inline for (0..width) |i| {
                     const event = width * batch + i;
                     if (event < policy.lookups()) {
                         const index = if (event < policy.chiLookups()) keys.chi[event] else chi_rows + keys.xor5[event - policy.chiLookups()];
-                        inline for (&accum, self.inverses[index].toM31Array()) |*v, x| v.* += x.v;
+                        const limbs = self.inverses[index].toM31Array();
+                        accum += @Vector(4, u64){ limbs[0].v, limbs[1].v, limbs[2].v, limbs[3].v };
                     }
                 }
-                const delta = Q.fromM31(M.fromU64(accum[0]), M.fromU64(accum[1]), M.fromU64(accum[2]), M.fromU64(accum[3]));
+                const p: @Vector(4, u64) = @splat(core.fields.m31.Modulus);
+                const folded: @Vector(4, u32) = @truncate((accum & p) + (accum >> @splat(31)));
+                const reduced = @min(folded, folded -% @as(@Vector(4, u32), @splat(core.fields.m31.Modulus)));
+                const delta = Q.fromM31Array(@bitCast(reduced));
                 sum.* = sum.sub(if (round.isOne()) delta else delta.mulM31(round));
-                store(self.data, n, r, batch, sum.*);
+                store(out, stride, pos, batch, sum.*);
             }
-        } else for (0..policy.roundBatches()) |batch| store(self.data, n, r, batch, sum.*);
+        } else for (0..policy.roundBatches()) |batch| store(out, stride, pos, batch, sum.*);
         // Each IO plane shares one AIR weight (two planes at R27).
         const split = comptime policy.geometry() == .pair27;
         const entries = comptime policy.ioLookups();
@@ -160,7 +172,7 @@ pub const Prepared = struct {
             if (any) for (inverses[start..@min(start + width, entries)]) |term| {
                 sum.* = sum.add(term);
             };
-            store(self.data, n, r, policy.roundBatches() + batch, sum.*);
+            store(out, stride, pos, policy.roundBatches() + batch, sum.*);
         }
     }
 };

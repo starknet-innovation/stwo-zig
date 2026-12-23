@@ -566,12 +566,8 @@ pub fn clonePcs(a: std.mem.Allocator, self: *const Class) !NP.PcsJob {
 
 /// A per-job copy of a class commit plan: `stage` writes the staged buffers
 /// and the host-offset table, so concurrent jobs never share them.
-pub fn jobPlan(a: std.mem.Allocator, plan: *const C.CommitPlan) !C.CommitPlan {
-    return C.jobCopy(a, plan);
-}
-pub fn freeJobPlan(a: std.mem.Allocator, plan: *C.CommitPlan) void {
-    C.freeJobCopy(a, plan);
-}
+pub const jobPlan = C.jobCopy;
+pub const freeJobPlan = C.freeJobCopy;
 
 /// The stage-2 channel seed of a truth (host, per request, a few Blake2s):
 /// worker_protocol.begin(config, expected) [+ the fixed-authority binding

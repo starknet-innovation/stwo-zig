@@ -37,18 +37,20 @@ pub const Descriptor = @FieldType(Item, "descriptor");
 
 const Launch = *const fn (*anyopaque, u32, [*]const u32, [*]const u32, [*]const u32, [*]u32, [*]u32, [*]u32, u32) callconv(.c) c_int;
 const N2b = *const fn ([*]u32, usize, u32, u32, [*]const u32, u32, u32, *anyopaque, *u32) callconv(.c) c_int;
-const CopyD2d = *const fn (*anyopaque, *anyopaque, *const anyopaque, usize) callconv(.c) c_int;
+const Copies = @import("column_copy_runs.zig");
 const Memset = *const fn (*anyopaque, *anyopaque, c_int, usize) callconv(.c) c_int;
 const Pairs = *const @TypeOf(Abi.stwo_rv64_global_pairs_on);
 
 pub const Symbols = struct {
-    copy_d2d: CopyD2d,
+    copy_d2d: Copies.Copy,
+    validate_allocation: ?Copies.Validate = null,
     memset: Memset,
     n2b: N2b,
     pairs: Pairs,
     pub fn load(base: *std.DynLib) !Symbols {
         return .{
-            .copy_d2d = try lookup(CopyD2d, base, "stwo_exec_context_memcpy_d2d_async"),
+            .validate_allocation = base.lookup(Copies.Validate, "stwo_exec_context_validate_allocation"),
+            .copy_d2d = try lookup(Copies.Copy, base, "stwo_exec_context_memcpy_d2d_async"),
             .memset = try lookup(Memset, base, "stwo_exec_context_memset_async"),
             .n2b = try lookup(N2b, base, "stwo_ntt_n2b_columns_on"),
             .pairs = try lookup(Pairs, base, "stwo_rv64_global_pairs_on"),
@@ -187,7 +189,7 @@ pub const Plan = struct {
     /// Enqueue-time arena words other than the caller-owned output (64-word granules).
     pub fn enqueueWords(self: *const Plan) usize {
         const g = @import("worker.zig").Arena.granule;
-        return std.mem.alignForward(usize, (self.fixed_count + self.main_count) * self.rows, g) + std.mem.alignForward(usize, self.pairs * 8 * self.rows, g) + std.mem.alignForward(usize, self.scan_words + self.claimWords() + 1, g);
+        return std.mem.alignForward(usize, (self.fixed_count + self.main_count) * self.rows, g) + std.mem.alignForward(usize, self.pairs * 8 * self.rows, g) + std.mem.alignForward(usize, self.scan_words, g);
     }
     /// Pinned words of phase 1: parameters, the forward twiddle tower (when
     /// fresh) and the host FIXED columns (when host-resident and not warm).
@@ -241,12 +243,7 @@ pub const Global = struct {
         const staged = try s.alloc(p.parameters.len);
         try s.upload(staged, p.parameters);
         self.staged = staged;
-        const key = @import("circle_twiddles.zig").tableKey(p.log, .forward);
-        // Forward half of the canonical tower, shared with truth roles.
-        const tw_len = @as(usize, 1) << @intCast(p.log - 1);
-        const twiddles = try s.persistent(key, tw_len);
-        if (twiddles.fresh) try @import("circle_twiddles.zig").fill(a, s, twiddles.buffer, p.log, .forward);
-        self.twiddles = twiddles.buffer;
+        self.twiddles = try @import("circle_twiddles.zig").stageForward(a, s, p.log);
         self.fixed = null;
         if (fixed_host.len != 0) {
             if (fixed_host.len != p.fixed_count) return error.InvalidGlobalGeometry;
@@ -284,31 +281,30 @@ pub const Global = struct {
         const stream = e.stream();
         const rows = p.rows;
         const source = try e.alloc((p.fixed_count + p.main_count) * rows);
+        var copies = Copies.Runs{ .ctx = ctx, .copy = sym.copy_d2d, .validate = sym.validate_allocation };
         for (0..p.fixed_count) |i| {
             const from: [*]const u32 = if (fixed_device.len != 0) fixed_device[i] else self.fixed.?.ptr + i * rows;
-            try check(sym.copy_d2d(ctx, source.ptr + i * rows, from, rows * 4));
+            try copies.push(source.ptr + i * rows, from, rows);
         }
-        for (main_device, 0..) |from, i| try check(sym.copy_d2d(ctx, source.ptr + (p.fixed_count + i) * rows, from, rows * 4));
+        for (main_device, 0..) |from, i| try copies.push(source.ptr + (p.fixed_count + i) * rows, from, rows);
+        try copies.finish();
         var launches: u32 = 0;
         const tw_count = @as(u32, 1) << @intCast(p.log - 1);
         try check(sym.n2b(source.ptr, rows, p.log, @intCast(p.fixed_count + p.main_count), tw.ptr + tw.words - tw_count, tw_count, tw_count, stream, &launches));
         const numerator = try e.alloc(p.pairs * 8 * rows);
-        const scratch = try e.alloc(p.scan_words + p.claimWords() + 1);
-        const claim = scratch.ptr + p.scan_words;
-        const status = claim + p.claimWords();
+        const scratch = try e.alloc(p.scan_words);
+        const status = out.status.ptr;
         try check(sym.memset(ctx, status, 0, 4));
         try check(p.entry.launch(ctx, 0, source.ptr, source.ptr + p.fixed_count * rows, params.ptr, numerator.ptr, out.output.ptr, status, p.log));
         var group_offset: usize = 0;
         var pair_offset: usize = 0;
         for (p.groups, 0..) |count, group| {
             if (count == 0) continue;
-            var job = Abi.GlobalPairs{ .output = out.output.ptr + group_offset * rows, .contributions = numerator.ptr + pair_offset * 8 * rows, .scan_scratch = scratch.ptr, .claim = claim + group * 8, .status = status, .stride = rows, .scan_words = p.scan_words, .row_log = p.log, .pairs = count };
+            var job = Abi.GlobalPairs{ .output = out.output.ptr + group_offset * rows, .contributions = numerator.ptr + pair_offset * 8 * rows, .scan_scratch = scratch.ptr, .claim = out.claims.ptr + group * 8, .status = status, .stride = rows, .scan_words = p.scan_words, .row_log = p.log, .pairs = count };
             try check(sym.pairs(ctx, 0, &job));
             group_offset += 8 * (@as(usize, count) + 1);
             pair_offset += count;
         }
-        try check(sym.copy_d2d(ctx, out.claims.ptr, claim, p.claimWords() * 4));
-        try check(sym.copy_d2d(ctx, out.status.ptr, status, 4));
         e.free(scratch);
         e.free(numerator);
         e.free(source);

@@ -135,21 +135,16 @@ fn prepareMode(a: std.mem.Allocator, request: D.Request, initial: D.Channel, cac
         errdefer a.free(order);
         const counts = try a.alloc(u32, tree.columns.len);
         errdefer a.free(counts);
-        for (tree.columns, points, logs, order, counts, 0..) |column, ps, *log, *index, *count, i| {
+        for (tree.columns, points, logs, counts) |column, ps, *log, *count| {
             if (column.log_size == 0 or column.log_size > 28 - beta or (!geometry_only and columnCount(column) != @as(usize, 1) << @intCast(column.log_size)) or ps.len > 5 or (ps.len != 0 and column.log_size > degree)) return error.InvalidDevicePcsColumn;
             log.* = column.log_size;
-            index.* = @intCast(i);
             count.* = @intCast(ps.len);
             source_count = try std.math.add(usize, source_count, 1);
             sample_count = try std.math.add(usize, sample_count, ps.len);
             maximum_source_log = @max(maximum_source_log, column.log_size);
             if (base == null and ps.len != 0) base = ps[0];
         }
-        std.mem.sort(u32, order, @as([]const u32, logs), struct {
-            fn less(height: []const u32, lhs: u32, rhs: u32) bool {
-                return height[lhs] < height[rhs] or (height[lhs] == height[rhs] and lhs < rhs);
-            }
-        }.less);
+        if (!@import("trace_stream_plan.zig").orderByHeight(logs, order, 1, 28 - beta)) return error.InvalidDevicePcsColumn;
         meta.* = .{ .coefficient_logs = logs, .sorted_to_original = order, .sample_counts = counts };
         made += 1;
     }

@@ -237,13 +237,13 @@ pub const CommitPlan = struct {
         const bases = self.addressedBases(self.placement);
         return if (self.placement == .bottom) .{ .ptr = region.ptr + bases[1], .words = region.words - bases[1] } else .{ .ptr = region.ptr, .words = bases[0] };
     }
-    /// Two sequential commits can share one worker-owned LDE plane. The caller
-    /// keeps the plane live until both trees have consumed their evaluations.
-    pub fn enqueueUsingEvaluations(self: *const CommitPlan, sym: Symbols, e: anytype, inputs: []const Input, root_out: api.DeviceBuffer, retain: bool, shared: ?api.DeviceBuffer) !Committed {
-        const workspace = shared orelse return self.enqueueWithNodes(sym, e, inputs, root_out, true, retain);
-        if (self.beta != 1 and sym.n2b_compact == null) return error.UnsupportedTraceCommitGeometry;
-        const evaluations = try workspace.slice(0, self.eval_cells);
-        return self.enqueueIntoWithNodes(sym, e, inputs, try e.alloc(self.coefficient_cells), root_out, true, retain, null, null, evaluations);
+    /// Optional worker-owned LDE scratch and an INTER witness written at
+    /// final coefficient offsets. Input alias checks still apply.
+    pub fn enqueueUsingEvaluations(self: *const CommitPlan, sym: Symbols, e: anytype, inputs: []const Input, root_out: api.DeviceBuffer, retain: bool, shared: ?api.DeviceBuffer, written: ?api.DeviceBuffer) !Committed {
+        if (shared == null and written == null) return self.enqueueWithNodes(sym, e, inputs, root_out, true, retain);
+        if (!self.compact(sym)) return error.UnsupportedTraceCommitGeometry;
+        const evaluations = if (shared) |workspace| try workspace.slice(0, self.eval_cells) else null;
+        return self.enqueueIntoWithNodes(sym, e, inputs, written orelse try e.alloc(self.coefficient_cells), root_out, true, retain, null, null, evaluations);
     }
 
     /// Phase 2. `root_out`: 8-word slab field. `mix`: mix the root into e.channel.
@@ -254,7 +254,7 @@ pub const CommitPlan = struct {
     /// Keep the Merkle nodes in their original allocation through openings.
     /// On older images `node_storage` also owns the packed prefix tail.
     pub fn enqueueWithNodes(self: *const CommitPlan, sym: Symbols, e: anytype, inputs: []const Input, root_out: api.DeviceBuffer, mix: bool, retain: bool) !Committed {
-        if (self.beta != 1 and sym.n2b_compact == null) {
+        if (!self.compact(sym)) {
             const region = try e.alloc(self.regionWords());
             return self.enqueueAddressed(sym, e, inputs, region, root_out, mix, retain);
         }
@@ -368,8 +368,20 @@ pub const CommitPlan = struct {
         return self.enqueueIntoWithNodes(sym, e, inputs, coefficients, root_out, mix, false, null, null, null);
     }
 
+    /// Check the entire destination before a kernel writes a contiguous group.
+    pub fn sortedSpan(self: *const CommitPlan, storage: api.DeviceBuffer, first: usize, width: usize, shape: Shape, comptime invalid: anyerror) !api.DeviceBuffer {
+        if (width == 0 or first > self.shapes.len or width > self.shapes.len - first) return invalid;
+        const rows = @as(usize, 1) << @intCast(shape.log_size);
+        const offset = self.offsets[first];
+        for (self.shapes[first..][0..width], self.offsets[first..][0..width], 0..) |s, at, i|
+            if (s.log_size != shape.log_size or s.encoding != shape.encoding or at != offset + i * rows) return invalid;
+        return storage.slice(offset, width * rows);
+    }
+    pub fn compact(self: *const CommitPlan, sym: Symbols) bool {
+        return self.beta == 1 or sym.n2b_compact != null;
+    }
     pub fn canRetainSeparateNodes(self: *const CommitPlan, sym: Symbols) bool {
-        return sym.tree_separate_prefix != null and (self.beta == 1 or sym.n2b_compact != null);
+        return sym.tree_separate_prefix != null and self.compact(sym);
     }
 
     /// The request owns the node span through its Stage-2 opening.
@@ -393,7 +405,7 @@ pub const CommitPlan = struct {
 
     fn enqueueIntoWithNodes(self: *const CommitPlan, sym: Symbols, e: anytype, inputs: []const Input, coefficients: api.DeviceBuffer, root_out: api.DeviceBuffer, mix: bool, retain: bool, resident_nodes: ?api.DeviceBuffer, fixed_evaluations: ?FixedEvaluations, shared_evaluations: ?api.DeviceBuffer) !Committed {
         if (inputs.len != self.shapes.len or root_out.words < 8 or coefficients.words < self.coefficient_cells) return error.TraceCommitInputCount;
-        if (self.beta != 1 and sym.n2b_compact == null) {
+        if (!self.compact(sym)) {
             const region = try e.alloc(self.regionWords());
             const scratch = try self.enqueueAddressed(sym, e, inputs, region, root_out, mix, retain);
             try check(sym.copy_d2d(e.ctx(), coefficients.ptr, scratch.coefficients.ptr, self.coefficient_cells * 4));
@@ -626,7 +638,7 @@ test "shared commitment LDE rejects unsupported and short workspaces before enqu
     symbols.n2b_compact = null;
     var e: api.Enqueue = undefined;
     const root = api.DeviceBuffer{ .ptr = @ptrFromInt(256), .words = 8 };
-    try std.testing.expectError(error.UnsupportedTraceCommitGeometry, plan.enqueueUsingEvaluations(symbols, &e, &.{}, root, true, root));
+    try std.testing.expectError(error.UnsupportedTraceCommitGeometry, plan.enqueueUsingEvaluations(symbols, &e, &.{}, root, true, root, null));
     plan.beta = 1;
-    try std.testing.expectError(error.DeviceBufferOutOfRange, plan.enqueueUsingEvaluations(symbols, &e, &.{}, root, true, root));
+    try std.testing.expectError(error.DeviceBufferOutOfRange, plan.enqueueUsingEvaluations(symbols, &e, &.{}, root, true, root, null));
 }

@@ -100,6 +100,7 @@ fn Adapter(comptime throughput: bool) type {
             for (start..end) |logical| {
                 const selectors = activeSelectors(trace, logical) orelse continue;
                 try keys.fill(trace, logical, &selectors);
+                if (throughput) for (keys.chi) |index| @prefetch(&bins[0][index], .{ .rw = .write, .locality = 1, .cache = .data });
                 for (keys.chi) |index| bins[0][index] += 1;
                 for (keys.xor5) |index| bins[1][index] += 1;
             }

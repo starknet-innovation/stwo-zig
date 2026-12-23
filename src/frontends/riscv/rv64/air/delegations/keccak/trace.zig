@@ -190,8 +190,8 @@ pub fn fixedColumnsForLogGeometry(a: std.mem.Allocator, log: u32, geometry: L.Ge
     @memset(data, M.zero());
     data[L.FIRST * n + physical(0, log)] = M.one();
     const complete_rows = n / rows * rows;
-    for (0..n) |logical| {
-        const r = physical(logical, log);
+    for (0..n) |r| {
+        const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
         const phase = geometry.phaseColumn(logical % rows);
         if (geometry == .pair27 or phaseEnabled(phase, logical < complete_rows)) data[phase * n + r] = M.one();
         data[L.SLOT_INDEX * n + r] = M.fromCanonical(@intCast(logical / rows));

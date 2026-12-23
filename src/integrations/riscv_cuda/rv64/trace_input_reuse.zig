@@ -17,16 +17,11 @@ pub const Layout = struct {
         if (components.len != 11) return error.InvalidOwnedInterInputs;
         var out: Layout = .{ .order = undefined, .offsets = undefined };
         var logs: [11]u32 = undefined;
-        for (components, &logs, &out.order, 0..) |component, *log, *order, i| {
+        for (components, &logs) |component, *log| {
             if (component.log < 4 or component.log > 27 or component.pairs == 0) return error.InvalidOwnedInterInputs;
             log.* = component.log;
-            order.* = i;
         }
-        std.mem.sort(usize, &out.order, &logs, struct {
-            fn less(values: *const [11]u32, x: usize, y: usize) bool {
-                return values[x] < values[y] or (values[x] == values[y] and x < y);
-            }
-        }.less);
+        if (!@import("trace_stream_plan.zig").orderByHeight(&logs, &out.order, 4, 27)) return error.InvalidOwnedInterInputs;
         for (out.order) |i| {
             const rows = @as(usize, 1) << @intCast(components[i].log);
             out.offsets[i] = out.logical_words;

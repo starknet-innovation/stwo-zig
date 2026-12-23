@@ -281,34 +281,24 @@ pub const Plan = struct {
             offset.* = staged;
             staged += 2 * item.offsets.len + Source.Public.count;
         }
-        const order = try a.alloc(usize, source.columns.len);
-        errdefer a.free(order);
-        const logs = try a.alloc(u32, source.columns.len);
-        errdefer a.free(logs);
-        for (fixed, 0..) |c, i| logs[i] = c.log_size;
-        for (main, 0..) |c, i| logs[fixed.len + i] = c.log_size;
-        // Same stable (height, original index) order as Sources.Plan.
-        // Check its exact offsets without searching the whole table per column.
-        if (!@import("../trace_stream_plan.zig").orderByHeight(logs, order, 3, 28)) return error.InvalidGkrSourceColumn;
+        // Borrow the catalogue's stable permutation and verify every offset.
         var cells: usize = 0;
         var host_words: usize = 0;
-        for (source.columns, order) |column, original| {
-            if (source.offsets[original] != cells or logs[original] != column.log_size) return error.InvalidGkrSourceColumn;
+        for (source.columns, source.order) |column, original| {
+            if (source.offsets[original] != cells or source.logs[original] != column.log_size) return error.InvalidGkrSourceColumn;
             const count = @as(usize, 1) << @intCast(column.log_size);
             if (column.device == null) host_words += count;
             cells += count;
         }
         const mixes = 1 + instance_mixes_per_instance * instances.len;
         const prefix = childPrefix(scope, instances);
-        return .{ .a = a, .catalogue = catalogue, .source = source, .variables = variables, .traversal = traversal, .v3 = v3, .relation_count = relation_count, .byte_cap = byte_cap, .fixed_count = fixed.len, .constants = constants, .prefix = seedWords(prefix), .prefix_channel = prefix, .instances = words, .order = order, .logs = logs, .instance_mixes = mixes, .child_steps = @intCast(1 + mixes + 1 + 2 * relation_count), .staged_words = staged, .item_offsets = item_offsets, .twiddle_words = @as(usize, 1) << @intCast(source.max_log - 1), .host_column_words = host_words, .fields = .{ .base = base, .layers = traversal.layers } };
+        return .{ .a = a, .catalogue = catalogue, .source = source, .variables = variables, .traversal = traversal, .v3 = v3, .relation_count = relation_count, .byte_cap = byte_cap, .fixed_count = fixed.len, .constants = constants, .prefix = seedWords(prefix), .prefix_channel = prefix, .instances = words, .order = source.order, .logs = source.logs, .instance_mixes = mixes, .child_steps = @intCast(1 + mixes + 1 + 2 * relation_count), .staged_words = staged, .item_offsets = item_offsets, .twiddle_words = @as(usize, 1) << @intCast(source.max_log - 1), .host_column_words = host_words, .fields = .{ .base = base, .layers = traversal.layers } };
     }
     pub fn deinit(self: *Plan) void {
         self.source.deinit();
         self.a.free(self.variables);
         self.a.free(self.instances);
         self.a.free(self.item_offsets);
-        self.a.free(self.order);
-        self.a.free(self.logs);
         self.* = undefined;
     }
     /// Slab fields of the section (add to the job's ProofLayout before enqueue).

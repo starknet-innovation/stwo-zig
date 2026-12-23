@@ -295,17 +295,13 @@ pub const ClassPlan = struct {
         var inter = try TreePlan.init(a, &inter_logs, geometry.beta);
         errdefer inter.deinit(a);
         var plan = ClassPlan{ .geometry = geometry, .main = main, .inter = inter, .gathered_fixed_words = 0, .gathered_offsets = undefined, .inter_order = undefined, .inter_tail_words = 0 };
-        for (&plan.inter_order, 0..) |*o, i| o.* = @intCast(i);
-        const ByLog = struct {
-            fn less(cs: *const [n_components]Component, x: u8, y: u8) bool {
-                return cs[x].log < cs[y].log or (cs[x].log == cs[y].log and x < y);
-            }
-        };
-        std.mem.sort(u8, &plan.inter_order, &geometry.components, ByLog.less);
-        for (geometry.components) |c| {
+        var heights: [n_components]u32 = undefined;
+        for (geometry.components, &heights) |c, *height| {
             if (c.pairs == 0) return error.InvalidOuterClassRoster;
+            height.* = c.log;
             plan.inter_tail_words = @max(plan.inter_tail_words, @as(u64, 8) << @intCast(c.log));
         }
+        if (!@import("../trace_stream_plan.zig").orderByHeight(&heights, &plan.inter_order, 1, 28 - geometry.beta)) return error.InvalidOuterClassRoster;
         for (geometry.components, geometry.gather, 0..) |c, indices, i| {
             plan.gathered_offsets[i] = plan.gathered_fixed_words;
             for (indices) |index| if (index >= geometry.fixed_logs.len or geometry.fixed_logs[index] != c.log) return error.InvalidOuterFixedGather;
