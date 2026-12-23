@@ -44,12 +44,16 @@ fn evaluateImpl(component: *const C.Parameters, evaluation: *const Eval, part: u
     for (scratch) |*value| value.* = if (simd) .{ .simd = undefined } else .{ .scalar = undefined };
     var jobs: [work.MAX_WORKERS]Job = undefined;
     for (jobs[0..workers], 0..) |*job, i| job.* = .{ .component = component, .evaluation = evaluation, .part = part, .output = output.*, .inverse = inverse, .scratch = if (component.kind == .permutation) &scratch[i] else null, .tiled = tiled, .simd = simd, .start = evaluation.size * i / workers, .end = evaluation.size * (i + 1) / workers };
-    if (workers == 1) {
-        jobs[0].run();
+    return runJobs(pool, output, jobs[0..workers], Job.run);
+}
+/// Join submitted helpers on every exit before the caller releases scratch.
+pub fn runJobs(pool: ?*work.WorkPool, output: *Column, jobs: anytype, comptime run: anytype) !void {
+    if (jobs.len == 1) {
+        run(&jobs[0]);
         output.* = jobs[0].output;
         return;
     }
-    var lease = try pool.?.acquire(try work.WorkerBudget.init(workers));
+    var lease = try pool.?.acquire(try work.WorkerBudget.init(jobs.len));
     defer lease.deinit();
     var group = std.Thread.WaitGroup{};
     defer {
@@ -57,9 +61,9 @@ fn evaluateImpl(component: *const C.Parameters, evaluation: *const Eval, part: u
         lease.completeWave();
     }
     output.next_fresh_index = null;
-    for (jobs[0..workers]) |*job| job.output.next_fresh_index = null;
-    for (jobs[1..workers]) |*job| try lease.spawnWg(&group, Job.run, .{job});
-    jobs[0].run();
+    for (jobs) |*job| job.output.next_fresh_index = null;
+    for (jobs[1..]) |*job| try lease.spawnWg(&group, run, .{job});
+    run(&jobs[0]);
 }
 const Job = struct {
     component: *const C.Parameters,

@@ -198,15 +198,6 @@ fn closure(trace: *const K.trace.Trace, ch: E.Challenges, chi_counts: []const u6
     }
     return sum;
 }
-fn setBit(row: *K.trace.PackedRow, comptime field: []const u8, cell: usize, a_plane: bool, value: u1) void {
-    const words = if (a_plane) &@field(row, field ++ "_a") else &@field(row, field ++ "_b");
-    const bit: u6 = @intCast(cell % 64);
-    words[cell / 64] = (words[cell / 64] & ~(@as(u64, 1) << bit)) | (@as(u64, value) << bit);
-}
-fn getBit(row: *const K.trace.PackedRow, comptime field: []const u8, cell: usize, a_plane: bool) u1 {
-    const words = if (a_plane) &@field(row, field ++ "_a") else &@field(row, field ++ "_b");
-    return @intCast((words[cell / 64] >> @intCast(cell % 64)) & 1);
-}
 /// Logical row holding round `round`'s input state for the first slot.
 fn roundRow(round: usize) usize {
     return 2 + round;
@@ -236,21 +227,21 @@ test "throughput rejects wrong chi outputs (each lane), wrong xor5 parity and wr
     for (0..5) |x| {
         const cell = authority.laneIndex(x, 2) * 64 + 17;
         const row = &trace.metadata[roundRow(5) + 1];
-        setBit(row, "state", cell, true, ~getBit(row, "state", cell, true));
+        row.state_a[cell / 64] ^= @as(u64, 1) << @intCast(cell % 64);
         try expectForged(&trace, honest.chi, honest.xor5, ch);
         @memcpy(trace.metadata, saved);
     }
     // Wrong chi output in the second paired execution (b plane) and on the iota lane.
     {
         const row = &trace.metadata[roundRow(0) + 1];
-        setBit(row, "state", 0, false, ~getBit(row, "state", 0, false));
+        row.state_b[0] ^= 1;
         try expectForged(&trace, honest.chi, honest.xor5, ch);
         @memcpy(trace.metadata, saved);
     }
     // Wrong xor5 parity at (x=3, z=40), round 11.
     {
         const row = &trace.metadata[roundRow(11)];
-        setBit(row, "parity", 3 * 64 + 40, true, ~getBit(row, "parity", 3 * 64 + 40, true));
+        row.parity_a[3] ^= @as(u64, 1) << 40;
         try expectForged(&trace, honest.chi, honest.xor5, ch);
         @memcpy(trace.metadata, saved);
     }
@@ -331,11 +322,20 @@ test "throughput rejects multiplicity forgery and table tamper" {
     const good_claim = try table.generateInteraction(ch);
     const bad_claim = try bad.generateInteraction(ch);
     try std.testing.expect(!good_claim.eql(bad_claim));
-    // Table tamper: flip one output of a used chi row. The fixed root binds the
-    // canonical table (receiver recomputes it), and even the tamper's own
-    // claim does not close against the honest witness.
+    // Rebuild on three workers and compare every prefix after releasing MAIN.
+    var pool: engine.work_pool.WorkPool = .{};
+    try pool.initInPlaceWithOptions(.{ .worker_count = 3, .stack_size = K.parallel.MIN_STACK, .backing_allocator = a });
+    defer pool.deinit();
+    var scope = try engine.work_pool.ScopedPoolBinding.init(&pool);
+    defer scope.deinit();
     var tampered = try K.tables.Trace.initPolicy(a, .chi, .throughput_v1, honest.chi);
     defer tampered.deinit();
+    try std.testing.expectEqualSlices(M, table.fixed, tampered.fixed);
+    try std.testing.expectEqualSlices(M, table.main, tampered.main);
+    try tampered.releaseMain();
+    try std.testing.expect(good_claim.eql(try tampered.generateInteraction(ch)));
+    try std.testing.expectEqualSlices(M, table.interaction, tampered.interaction);
+    // Flip a used fixed entry. Its claim must no longer close against the witness.
     const r = physical(used, 21);
     const n: usize = 1 << 21;
     tampered.fixed[1 * n + r] = M.fromCanonical(tampered.fixed[1 * n + r].toU32() ^ 1);

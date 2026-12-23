@@ -57,6 +57,10 @@ static void exercise(const std::string &directory,uint32_t id) {
   Owner o(0);auto source=o.plane(uint64_t(h[4])*50,1),main=o.plane(n,1923),c=o.plane(1u<<chi_log,1),x=o.plane(1u<<xor_log,1),status=o.plane(1,1);
   o.upload(source,inputs);CHECK(stwo_exec_context_sync(o.ctx));
   StwoRv64KeccakWitness j{source.words,main.words,c.words,x.words,status.words,uint64_t(h[4])*50,1923*n,h[4],h[5],h[3],policy};
+  // A reused allocation must publish every bit and clear all inactive rows.
+  void *stream=nullptr;
+  CHECK(stwo_exec_context_lane_stream(o.ctx,1,&stream));
+  CHECK(cudaMemsetAsync(j.main,0xa5,j.main_words*sizeof(uint32_t),static_cast<cudaStream_t>(stream)));
   CHECK(stwo_rv64_keccak_witness_on(o.ctx,1,&j));CHECK(stwo_exec_context_sync(o.ctx));
   fixture_equal("paired Keccak MAIN",o.read(main),expected);
   fixture_equal("throughput chi counts",o.read(c),chi);
@@ -64,6 +68,7 @@ static void exercise(const std::string &directory,uint32_t id) {
   if(o.read(status)[0])throw std::runtime_error("Keccak witness status");
   auto bad=j;bad.main=source.words;
   if(!stwo_rv64_keccak_witness_on(o.ctx,1,&bad))throw std::runtime_error("Keccak alias accepted");
+  bad=j;--bad.main_words;if(!stwo_rv64_keccak_witness_on(o.ctx,1,&bad))throw std::runtime_error("Keccak truncated MAIN accepted");
   bad=j;bad.policy=2;if(!stwo_rv64_keccak_witness_on(o.ctx,1,&bad))throw std::runtime_error("Keccak invalid policy accepted");
   bad=j;bad.calls=1u<<j.log;if(!stwo_rv64_keccak_witness_on(o.ctx,1,&bad))throw std::runtime_error("Keccak slot overflow accepted");
   bad=j;bad.input_words=0;if(!stwo_rv64_keccak_witness_on(o.ctx,1,&bad))throw std::runtime_error("Keccak input extent accepted");

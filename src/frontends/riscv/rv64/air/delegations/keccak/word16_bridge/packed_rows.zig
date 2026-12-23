@@ -31,9 +31,8 @@ pub fn evaluate(component: *const C.Component, columns: []const []const M, start
         for (1..3) |tree| {
             const offset = if (tree == 1) widths[0] else inter_start;
             for (0..widths[tree]) |c| if (if (tree == 1) L.previousMainFor(component.kind, c) else L.previousInterFor(component.kind, c)) {
-                var lanes: [LANES]M = @splat(M.zero());
-                for (indices[0..count], 0..) |index, lane| lanes[lane] = columns[offset + c][index];
-                if (tree == 1) pm[c] = F.fromLanes(lanes) else pi[c] = F.fromLanes(lanes);
+                const value = rows.gather(columns[offset + c], indices[0..count]);
+                if (tree == 1) pm[c] = value else pi[c] = value;
             };
         }
         var accumulator = E.PackedWeightedAccumulator{ .powers = output.random_coeff_powers };

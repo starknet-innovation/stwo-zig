@@ -51,7 +51,22 @@ pub fn countInto(comptime throughput: bool, trace: *const T.Trace, bins: [2][]u6
     // Any nonzero selector activates counting, even for noncanonical
     // retained flags/fixed values. LogUp separately uses the selector sum.
     var active_rows: u64 = 0;
-    for (0..n) |logical| active_rows += @intFromBool(activeSelectors(trace, logical) != null);
+    const rows = trace.size();
+    if (throughput and n >= rows / 4 and trace.fixed.len >= 26 * rows) {
+        // Stream sixteen physical positions per load. The independent mass
+        // check needs the union of selectors, including noncanonical values.
+        const V = @Vector(16, u32);
+        for (0..rows / 16) |block| {
+            var any: V = @splat(0);
+            for (2..26) |c| any |= @as(V, @bitCast(trace.fixed[c * rows + block * 16 ..][0..16].*));
+            for (0..16) |j| {
+                const i = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(block * 16 + j, trace.log_size), trace.log_size);
+                if (any[j] != 0 and i < n) active_rows += trace.metadata[i].flags & 1;
+            }
+        }
+    } else for (0..n) |logical| {
+        active_rows += @intFromBool(activeSelectors(trace, logical) != null);
+    }
     const mass = [2]u64{ try std.math.mul(u64, active_rows, policy.chiLookups()), try std.math.mul(u64, active_rows, policy.xor5Lookups()) };
     if (active_rows == 0) return;
     if (options.profile) |p| p.* = .{ .workers = workers, .round_rows = active_rows, .chi_queries = mass[0], .xor5_queries = mass[1] };

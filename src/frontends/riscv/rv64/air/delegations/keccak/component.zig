@@ -37,22 +37,11 @@ pub fn ComponentFor(comptime Lane: type) type {
         policy: E.BatchPolicy = .triple_v2,
         const Adapter = core.air.derive.ComponentAdapter(Self, cp.ComponentProver, cp.Trace, accumulation.DomainEvaluationAccumulator);
         pub fn parameters(self: *const Self) Parameters {
-            const emit_q: ScalarEmitter = switch (self.policy) {
-                .throughput_v1 => emitThroughputQ,
-                .throughput_quartet_v1 => emitThroughputQuartetQ,
-                .throughput_r27_v1 => emitThroughputR27Q,
-                else => emitTripleQ,
-            };
-            return .{ .kind = self.kind, .log_size = self.log_size, .calls = self.calls, .first_call_id = self.first_call_id, .offsets = self.offsets, .challenges = self.challenges, .claim = self.claim, .stage_recorder = self.stage_recorder, .policy = self.policy, .batches = self.policy.batches(), .lookup_degree = self.policy.degree(), .emit_q = emit_q };
+            return .{ .kind = self.kind, .log_size = self.log_size, .calls = self.calls, .first_call_id = self.first_call_id, .offsets = self.offsets, .challenges = self.challenges, .claim = self.claim, .stage_recorder = self.stage_recorder, .policy = self.policy, .batches = self.policy.batches(), .lookup_degree = self.policy.degree(), .emit_q = emitter(Q, self.policy) };
         }
         pub fn proverParameters(self: *const Self) Parameters {
             var result = self.parameters();
-            result.emit_packed = switch (self.policy) {
-                .throughput_v1 => emitThroughputPacked,
-                .throughput_quartet_v1 => emitThroughputQuartetPacked,
-                .throughput_r27_v1 => emitThroughputR27Packed,
-                else => emitTriplePacked,
-            };
+            result.emit_packed = emitter(V.PackedBase, self.policy);
             // The tiled gather oracle is sized for the triple-v2 interaction width.
             result.legacy_gather = self.policy == .triple_v2;
             return result;
@@ -155,29 +144,17 @@ pub fn ComponentFor(comptime Lane: type) type {
     };
 }
 pub const Component = ComponentFor(Q);
-fn emitTripleQ(row: E.Row, interaction: []const Q, prior: Q, claim: Q, ch: E.Challenges, public: E.Public, sink: *Sink) void {
-    E.emit(row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputQ(row: E.Row, interaction: []const Q, prior: Q, claim: Q, ch: E.Challenges, public: E.Public, sink: *Sink) void {
-    E.emitThroughputFor(Q, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputPacked(row: E.RowFor(@import("../../evaluation.zig").PackedBase), interaction: []const @import("../../evaluation.zig").PackedSecure, prior: @import("../../evaluation.zig").PackedSecure, claim: Q, ch: E.Challenges, public: E.Public, sink: *@import("../../evaluation.zig").PackedSink) void {
-    E.emitThroughputFor(@import("../../evaluation.zig").PackedBase, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputQuartetQ(row: E.Row, interaction: []const Q, prior: Q, claim: Q, ch: E.Challenges, public: E.Public, sink: *Sink) void {
-    E.emitThroughputQuartetFor(Q, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputQuartetPacked(row: E.RowFor(@import("../../evaluation.zig").PackedBase), interaction: []const @import("../../evaluation.zig").PackedSecure, prior: @import("../../evaluation.zig").PackedSecure, claim: Q, ch: E.Challenges, public: E.Public, sink: *@import("../../evaluation.zig").PackedSink) void {
-    E.emitThroughputQuartetFor(@import("../../evaluation.zig").PackedBase, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputR27Q(row: E.Row, interaction: []const Q, prior: Q, claim: Q, ch: E.Challenges, public: E.Public, sink: *Sink) void {
-    E.emitThroughputR27For(Q, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitThroughputR27Packed(row: E.RowFor(@import("../../evaluation.zig").PackedBase), interaction: []const @import("../../evaluation.zig").PackedSecure, prior: @import("../../evaluation.zig").PackedSecure, claim: Q, ch: E.Challenges, public: E.Public, sink: *@import("../../evaluation.zig").PackedSink) void {
-    E.emitThroughputR27For(@import("../../evaluation.zig").PackedBase, row, interaction, prior, claim, ch, public, sink);
-}
-fn emitTriplePacked(row: E.RowFor(@import("../../evaluation.zig").PackedBase), interaction: []const @import("../../evaluation.zig").PackedSecure, prior: @import("../../evaluation.zig").PackedSecure, claim: Q, ch: E.Challenges, public: E.Public, sink: *@import("../../evaluation.zig").PackedSink) void {
-    E.emitFor(@import("../../evaluation.zig").PackedBase, row, interaction, prior, claim, ch, public, sink);
+// Keep the legacy triple callback for the independently adapted quartet.
+fn emitter(comptime F: type, policy: E.BatchPolicy) if (F == Q) ScalarEmitter else PackedEmitter {
+    const S = V.SecureFor(F);
+    const Target = if (F == Q) Sink else V.PackedSink;
+    return switch (policy) {
+        inline else => |p| struct {
+            fn emit(row: E.RowFor(F), interaction: []const S, prior: S, claim: Q, ch: E.Challenges, public: E.Public, sink: *Target) void {
+                E.emitForPolicy(F, if (p == .quartet_v3) .triple_v2 else p, row, interaction, prior, claim, ch, public, sink);
+            }
+        }.emit,
+    };
 }
 pub const ScalarEmitter = *const fn (E.Row, []const Q, Q, Q, E.Challenges, E.Public, *Sink) void;
 pub const PackedEmitter = *const fn (E.RowFor(@import("../../evaluation.zig").PackedBase), []const @import("../../evaluation.zig").PackedSecure, @import("../../evaluation.zig").PackedSecure, Q, E.Challenges, E.Public, *@import("../../evaluation.zig").PackedSink) void;

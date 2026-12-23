@@ -10,19 +10,13 @@ pub const Buffer = union(enum) {
     }
     pub fn acquire(self: Buffer, cells: usize) ![]M {
         try self.validate(cells);
-        return switch (self) {
-            .owned => |a| a.alloc(M, cells),
-            .borrowed => |values| values,
-        };
+        return if (self == .owned) self.owned.alloc(M, cells) else self.borrowed;
     }
     pub fn release(self: Buffer, values: []M) void {
         if (self == .owned) self.owned.free(values);
     }
     pub fn allocator(self: Buffer) ?std.mem.Allocator {
-        return switch (self) {
-            .owned => |a| a,
-            .borrowed => null,
-        };
+        return if (self == .owned) self.owned else null;
     }
 };
 pub const Slice = struct { values: []M, cells: usize };

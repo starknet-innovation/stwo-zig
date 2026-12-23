@@ -5,6 +5,8 @@ const core = @import("stwo_core");
 const M = core.fields.m31.M31;
 const Q = core.fields.qm31.QM31;
 const physical = @import("../../witness.zig").physical;
+const engine = @import("stwo_prover_engine");
+const scheduler = engine.lookups.row_work;
 const I = @import("interaction.zig");
 const C = @import("component.zig");
 const E = @import("equations.zig");
@@ -70,15 +72,38 @@ pub const Trace = struct {
         const main = try storage.acquire(n);
         errdefer storage.release(main);
         for (multiplicities, counts) |*m, count| m.* = @intCast(count);
-        // Stream all eight destinations in physical order. Only the count read scatters.
-        for (main, 0..) |*out, r| {
-            const i = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
-            const tuple = try tupleAt(policy, kind, i);
-            for (tuple, 0..) |v, c| fixed[c * n + r] = v;
-            fixed[6 * n + r] = M.fromCanonical(@intFromBool(i == 0));
-            out.* = M.fromCanonical(multiplicities[i]);
+        const trace = Trace{ .allocator = a, .kind = kind, .log_size = log, .fixed = fixed, .main = main, .main_allocator = storage.allocator(), .owns_main = storage == .owned, .multiplicities = multiplicities, .policy = policy };
+        var init_rows = Fixed{ .trace = &trace };
+        const used = scheduler.forEachRange(n, &init_rows, .{ .max_shards = workers(n), .min_rows_per_shard = 32768 });
+        for (init_rows.errors[0..used]) |err| if (err) |failure| return failure;
+        return trace;
+    }
+    // The policy, kind and exact power-of-two domain were checked by buildPolicy.
+    const Fixed = struct {
+        trace: *const Trace,
+        errors: [scheduler.MAX_SHARDS]?anyerror = @splat(null),
+        pub fn runRange(pass: *@This(), worker: usize, start: usize, end: usize) void {
+            const t = pass.trace;
+            const n = t.size();
+            for (start..end) |r| {
+                const i = t.logical(r);
+                const tuple = tupleAt(t.policy, t.kind, i) catch |err| {
+                    pass.errors[worker] = err;
+                    return;
+                };
+                for (tuple, 0..) |v, c| t.fixed[c * n + r] = v;
+                t.fixed[6 * n + r] = M.fromCanonical(@intFromBool(i == 0));
+                t.main[r] = M.fromCanonical(t.multiplicities[i]);
+            }
         }
-        return .{ .allocator = a, .kind = kind, .log_size = log, .fixed = fixed, .main = main, .main_allocator = storage.allocator(), .owns_main = storage == .owned, .multiplicities = multiplicities, .policy = policy };
+    };
+    fn workers(n: usize) usize {
+        const pool = engine.work_pool.currentScopedPool() orelse return 1;
+        if (pool.stackSize() < @import("parallel.zig").MIN_STACK) return 1;
+        return @min(scheduler.MAX_SHARDS, pool.workerCount(), @max(1, n / 32768));
+    }
+    fn logical(self: *const Trace, r: usize) usize {
+        return core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, self.log_size), self.log_size);
     }
     pub fn deinit(self: *Trace) void {
         self.allocator.free(self.fixed);
@@ -111,34 +136,18 @@ pub const Trace = struct {
         try self.validateMetadata();
         const data = try self.allocator.alloc(M, 4 * n);
         errdefer self.allocator.free(data);
-        const ch = if (self.kind == .chi) challenges.chi else challenges.xor5;
-        // Fuse the multiplicity into the inversion. Tile boundaries never
-        // reset the logical prefix. Zero weights still check the denominator.
-        var scales: [4096]M = undefined;
-        const work = try self.allocator.alloc(Q, 2 * @as(usize, @min(n, scales.len)));
-        defer self.allocator.free(work);
-        // 256 equal logical runs, indexed by the reversed run number.
-        // Adjacent even physical rows visit adjacent runs at the same step.
-        // The odd partner is its mirror across the whole domain.
-        const runs = 256;
-        var partial = [_]Q{Q.zero()} ** runs;
-        std.debug.assert(n % (2 * runs) == 0);
-        var base: usize = 0;
-        while (base < n) : (base += scales.len) {
-            const len: usize = @min(n - base, scales.len);
-            for (work[0..len], scales[0..len], base..) |*d, *weight, r| {
-                const i = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, self.log_size), self.log_size);
-                d.* = ch.offset;
-                inline for (ch.coefficients, 0..) |coefficient, c| d.* = d.sub(coefficient.mulM31(self.fixed[c * n + r]));
-                weight.* = M.fromCanonical(self.multiplicities[i]);
-            }
-            const terms = work[len..][0..len];
-            try core.fields.qm31_norm_batch.invertScaledOwned(work[0..len], terms, scales[0..len]);
-            for (terms, base..) |term, r| {
-                const lane = ((if (r & 1 == 0) r else n - 1 - r) >> 1) & (runs - 1);
-                partial[lane] = partial[lane].add(term);
-                I.store(data, n, r, 0, term);
-            }
+        const scratch = try self.allocator.alloc(Scratch, workers(n));
+        defer self.allocator.free(scratch);
+        var pass = Invert{ .trace = self, .ch = if (self.kind == .chi) challenges.chi else challenges.xor5, .scratch = scratch, .data = data };
+        const used = scheduler.forEachRange(n / tile, &pass, .{ .max_shards = scratch.len, .min_rows_per_shard = 32768 / tile });
+        // Workers cover disjoint physical tiles. Reduce their 256 logical
+        // run sums only after joining, then scan in the original order.
+        const partial = &scratch[0].partial;
+        for (scratch[0..used], 0..) |*part, i| {
+            if (part.err) |err| return err;
+            if (i != 0) for (partial, part.partial) |*v, delta| {
+                v.* = v.add(delta);
+            };
         }
         var sum = Q.zero();
         for (0..runs) |i| {
@@ -149,7 +158,7 @@ pub const Trace = struct {
         }
         for (0..n / (2 * runs)) |pair| {
             const start = physical(2 * pair, self.log_size);
-            for (&partial, 0..) |*prefix, lane| {
+            for (partial, 0..) |*prefix, lane| {
                 const even = start + 2 * lane;
                 inline for (.{ even, n - 1 - even }) |r| {
                     prefix.* = prefix.add(Q.fromM31(data[r], data[n + r], data[2 * n + r], data[3 * n + r]));
@@ -160,4 +169,44 @@ pub const Trace = struct {
         self.interaction = data;
         return sum;
     }
+    const tile = 1024;
+    const runs = 256;
+    const Scratch = struct {
+        values: [tile]Q,
+        terms: [tile]Q,
+        scales: [tile]M,
+        partial: [runs]Q,
+        err: ?anyerror,
+    };
+    const Invert = struct {
+        trace: *const Trace,
+        ch: E.Lookup,
+        scratch: []Scratch,
+        data: []M,
+        pub fn runRange(pass: *@This(), worker: usize, start: usize, end: usize) void {
+            const t = pass.trace;
+            const n = t.size();
+            const s = &pass.scratch[worker];
+            s.err = null;
+            @memset(&s.partial, Q.zero());
+            for (start..end) |block| {
+                const base = block * tile;
+                for (&s.values, &s.scales, base..) |*d, *weight, r| {
+                    d.* = pass.ch.offset;
+                    inline for (pass.ch.coefficients, 0..) |c, j| d.* = d.sub(c.mulM31(t.fixed[j * n + r]));
+                    weight.* = M.fromCanonical(t.multiplicities[t.logical(r)]);
+                }
+                // Invert every denominator, even for a zero multiplicity.
+                core.fields.qm31_norm_batch.invertScaledOwned(&s.values, &s.terms, &s.scales) catch |err| {
+                    s.err = err;
+                    return;
+                };
+                for (s.terms, base..) |term, r| {
+                    const lane = ((if (r & 1 == 0) r else n - 1 - r) >> 1) & (runs - 1);
+                    s.partial[lane] = s.partial[lane].add(term);
+                    I.store(pass.data, n, r, 0, term);
+                }
+            }
+        }
+    };
 };
