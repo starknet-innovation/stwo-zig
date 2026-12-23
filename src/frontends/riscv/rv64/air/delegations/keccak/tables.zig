@@ -99,18 +99,11 @@ pub const Trace = struct {
         }
     }
     pub fn takeMain(self: *Trace) ![]M {
-        if (!self.owns_main) return error.BorrowedCryptoMain;
-        try self.validateMetadata();
-        if (self.main.len != self.size()) return error.InvalidKeccakMainPhase;
-        const data = self.main;
-        self.main = &.{};
-        return data;
+        return Storage.detachKeccak(self, 1, true);
     }
     pub fn releaseMain(self: *Trace) !void {
-        try self.validateMetadata();
-        if (self.main.len != self.size()) return error.InvalidCryptoMainPhase;
-        if (self.owns_main) (self.main_allocator orelse self.allocator).free(self.main);
-        self.main = &.{};
+        const data = try Storage.detachKeccak(self, 1, false);
+        if (self.owns_main) (self.main_allocator orelse self.allocator).free(data);
     }
     pub fn generateInteraction(self: *Trace, challenges: E.Challenges) !Q {
         if (self.interaction.len != 0) return error.KeccakInteractionAlreadyGenerated;
@@ -124,7 +117,12 @@ pub const Trace = struct {
         var scales: [4096]M = undefined;
         const work = try self.allocator.alloc(Q, 2 * @as(usize, @min(n, scales.len)));
         defer self.allocator.free(work);
-        var sum = Q.zero();
+        // 256 equal logical runs, indexed by the reversed run number.
+        // Adjacent even physical rows visit adjacent runs at the same step.
+        // The odd partner is its mirror across the whole domain.
+        const runs = 256;
+        var partial = [_]Q{Q.zero()} ** runs;
+        std.debug.assert(n % (2 * runs) == 0);
         var base: usize = 0;
         while (base < n) : (base += scales.len) {
             const len: usize = @min(n - base, scales.len);
@@ -136,12 +134,28 @@ pub const Trace = struct {
             }
             const terms = work[len..][0..len];
             try core.fields.qm31_norm_batch.invertScaledOwned(work[0..len], terms, scales[0..len]);
-            for (terms, base..) |term, r| I.store(data, n, r, 0, term);
+            for (terms, base..) |term, r| {
+                const lane = ((if (r & 1 == 0) r else n - 1 - r) >> 1) & (runs - 1);
+                partial[lane] = partial[lane].add(term);
+                I.store(data, n, r, 0, term);
+            }
         }
-        for (0..n) |i| {
-            const r = physical(i, self.log_size);
-            sum = sum.add(Q.fromM31(data[r], data[n + r], data[2 * n + r], data[3 * n + r]));
-            I.store(data, n, r, 0, sum);
+        var sum = Q.zero();
+        for (0..runs) |i| {
+            const lane = core.utils.bitReverseIndex(i, std.math.log2_int(usize, runs));
+            const total = partial[lane];
+            partial[lane] = sum;
+            sum = sum.add(total);
+        }
+        for (0..n / (2 * runs)) |pair| {
+            const start = physical(2 * pair, self.log_size);
+            for (&partial, 0..) |*prefix, lane| {
+                const even = start + 2 * lane;
+                inline for (.{ even, n - 1 - even }) |r| {
+                    prefix.* = prefix.add(Q.fromM31(data[r], data[n + r], data[2 * n + r], data[3 * n + r]));
+                    I.store(data, n, r, 0, prefix.*);
+                }
+            }
         }
         self.interaction = data;
         return sum;

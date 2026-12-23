@@ -96,13 +96,25 @@ fn Adapter(comptime throughput: bool) type {
             };
         }
         fn addRange(trace: *const T.Trace, start: usize, end: usize, bins: [2][]u64) !void {
+            // Private bins are initially zero. Even one bucket receiving every
+            // query fits u32 under this bound. Widen backwards before merging.
+            if (throughput and end - start <= std.math.maxInt(u32) / policy.chiLookups()) {
+                const narrow: [*]u32 = @ptrCast(bins[0].ptr);
+                try fillBins(trace, start, end, narrow[0..bins[0].len], bins[1]);
+                for (0..bins[0].len) |j| {
+                    const i = bins[0].len - j - 1;
+                    bins[0][i] = narrow[i];
+                }
+            } else try fillBins(trace, start, end, bins[0], bins[1]);
+        }
+        fn fillBins(trace: *const T.Trace, start: usize, end: usize, chi: anytype, xor5: []u64) !void {
             var keys: Indices(throughput) = undefined;
             for (start..end) |logical| {
                 const selectors = activeSelectors(trace, logical) orelse continue;
                 try keys.fill(trace, logical, &selectors);
-                if (throughput) for (keys.chi) |index| @prefetch(&bins[0][index], .{ .rw = .write, .locality = 1, .cache = .data });
-                for (keys.chi) |index| bins[0][index] += 1;
-                for (keys.xor5) |index| bins[1][index] += 1;
+                if (throughput) for (keys.chi) |index| @prefetch(&chi[index], .{ .rw = .write, .locality = 1, .cache = .data });
+                for (keys.chi) |index| chi[index] += 1;
+                for (keys.xor5) |index| xor5[index] += 1;
             }
         }
     };

@@ -42,3 +42,12 @@ fn overlaps(a: []const u8, b: []const u8) bool {
     // length arithmetic above prevents constructed role geometry overflowing.
     return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len;
 }
+
+/// Keccak MAIN detachment preserves the distinct take/release phase errors.
+pub fn detachKeccak(trace: anytype, comptime columns: usize, comptime take: bool) ![]M {
+    if (take and !trace.owns_main) return error.BorrowedCryptoMain;
+    try trace.validateMetadata();
+    if (trace.main.len != columns * trace.size()) return if (take) error.InvalidKeccakMainPhase else error.InvalidCryptoMainPhase;
+    defer trace.main = &.{};
+    return trace.main;
+}

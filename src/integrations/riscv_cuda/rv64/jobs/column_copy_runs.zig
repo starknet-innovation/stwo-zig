@@ -53,7 +53,7 @@ pub const Runs = struct {
                 // Validate the first join eagerly. Equal-width runs can defer
                 // further checks because every original boundary is recoverable.
                 const uniform = run.stride == bytes;
-                if ((uniform and run.bytes > bytes) or try self.owns(run.*, dend - run.dst)) {
+                if ((uniform and run.bytes > bytes) or try self.owns(run.src, run.dst, dend - run.dst)) {
                     run.bytes = dend - run.dst;
                     if (!uniform) run.stride = 0;
                     return;
@@ -63,8 +63,20 @@ pub const Runs = struct {
         }
         self.pending = .{ .dst = d, .src = s, .bytes = bytes, .stride = bytes };
     }
-    fn owns(self: *Runs, run: Run, bytes: usize) !bool {
-        for ([_]usize{ run.src, run.dst }) |at| switch (self.validate.?(self.ctx, @ptrFromInt(at), bytes)) {
+    /// Separate transform input and output must each belong to a single
+    /// allocation. Address adjacency alone does not establish that.
+    pub fn separate(self: *Runs, src: [*]const u32, dst: [*]u32, words: usize) !bool {
+        if (self.validate == null or src == dst) return false;
+        const s = @intFromPtr(src);
+        const d = @intFromPtr(dst);
+        const bytes = try std.math.mul(usize, words, 4);
+        const end = try std.math.add(usize, s, bytes);
+        const limit = try std.math.add(usize, d, bytes);
+        if (s < limit and d < end) return false;
+        return self.owns(s, d, bytes);
+    }
+    fn owns(self: *Runs, src: usize, dst: usize, bytes: usize) !bool {
+        for ([_]usize{ src, dst }) |at| switch (self.validate.?(self.ctx, @ptrFromInt(at), bytes)) {
             0 => continue,
             17 => return false,
             else => return error.CudaEnqueueFailed,
@@ -77,7 +89,7 @@ pub const Runs = struct {
         if (self.pending) |run| {
             self.pending = null; // submission failure is terminal, never retried
             const deferred = run.stride != 0 and run.bytes - run.stride > run.stride;
-            const step = if (deferred and !try self.owns(run, run.bytes)) run.stride else run.bytes;
+            const step = if (deferred and !try self.owns(run.src, run.dst, run.bytes)) run.stride else run.bytes;
             var at: usize = 0;
             while (at < run.bytes) : (at += step)
                 if (self.copy(self.ctx, @ptrFromInt(run.dst + at), @ptrFromInt(run.src + at), step) != 0) return error.CudaEnqueueFailed;
@@ -150,19 +162,15 @@ test "deferred validation authorizes the entire run or restores every boundary" 
     }
 }
 test "column copy runs refuse adjacent foreign allocations and overlapping unions" {
+    for ([_]bool{ false, true }) |src_foreign| {
+        var r = Fake.init(true);
+        if (src_foreign) Fake.status = 17 else Fake.destination_status = 17;
+        try r.push(@ptrFromInt(0x1000), @ptrFromInt(0x2000), 4);
+        try r.push(@ptrFromInt(0x1010), @ptrFromInt(0x2010), 4);
+        try r.finish();
+        try std.testing.expectEqual(@as(usize, 2), Fake.copies);
+    }
     var r = Fake.init(true);
-    Fake.status = 17; // existing validate_allocation: no single owning allocation
-    try r.push(@ptrFromInt(0x1000), @ptrFromInt(0x2000), 4);
-    try r.push(@ptrFromInt(0x1010), @ptrFromInt(0x2010), 4);
-    try r.finish();
-    try std.testing.expectEqual(@as(usize, 2), Fake.copies);
-    r = Fake.init(true);
-    Fake.destination_status = 17;
-    try r.push(@ptrFromInt(0x1000), @ptrFromInt(0x2000), 4);
-    try r.push(@ptrFromInt(0x1010), @ptrFromInt(0x2010), 4);
-    try r.finish();
-    try std.testing.expectEqual(@as(usize, 2), Fake.copies);
-    r = Fake.init(true);
     try r.push(@ptrFromInt(0x1000), @ptrFromInt(0x1010), 4);
     try r.push(@ptrFromInt(0x1010), @ptrFromInt(0x1020), 4);
     try r.finish();
@@ -221,4 +229,18 @@ test "authenticated run copies real column bytes exactly once" {
     try r.finish();
     try std.testing.expectEqualSlices(u32, &input, &output);
     try std.testing.expectEqual(@as(usize, 1), host.calls);
+}
+
+test "transform spans require two disjoint authenticated allocations" {
+    const src: [*]const u32 = @ptrFromInt(0x2000);
+    const dst: [*]u32 = @ptrFromInt(0x1000);
+    var runs = Fake.init(false);
+    try std.testing.expect(!try runs.separate(src, dst, 1024));
+    runs = Fake.init(true);
+    try std.testing.expect(!try runs.separate(src, dst, 1025));
+    try std.testing.expect(try runs.separate(src, dst, 1024));
+    Fake.destination_status = 17;
+    try std.testing.expect(!try runs.separate(src, dst, 1024));
+    Fake.status = 42;
+    try std.testing.expectError(error.CudaEnqueueFailed, runs.separate(src, dst, 1024));
 }

@@ -103,18 +103,11 @@ pub const Trace = struct {
         return if (index < self.metadata.len) self.metadata[index].expand() else @splat(M.zero());
     }
     pub fn takeMain(self: *Trace) ![]M {
-        if (!self.owns_main) return error.BorrowedCryptoMain;
-        try self.validateMetadata();
-        if (self.main.len != L.MAIN * self.size()) return error.InvalidKeccakMainPhase;
-        const result = self.main;
-        self.main = &.{};
-        return result;
+        return Storage.detachKeccak(self, L.MAIN, true);
     }
     pub fn releaseMain(self: *Trace) !void {
-        try self.validateMetadata();
-        if (self.main.len != L.MAIN * self.size()) return error.InvalidCryptoMainPhase;
-        if (self.owns_main) (self.main_allocator orelse self.allocator).free(self.main);
-        self.main = &.{};
+        const data = try Storage.detachKeccak(self, L.MAIN, false);
+        if (self.owns_main) (self.main_allocator orelse self.allocator).free(data);
     }
     pub fn mainRow(self: *const Trace, logical: usize) [L.MAIN]M {
         var row: [L.MAIN]M = undefined;

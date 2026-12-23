@@ -16,8 +16,7 @@ const Column = engine.air.accumulation.ColumnAccumulator;
 const points = @import("stwo_riscv_air_lang").evaluation.component_point_support;
 pub const MIN_STACK = if (@import("builtin").mode == .Debug) 1024 * 1024 else 256 * 1024;
 pub fn evaluatePart(component: *const C.Component, evaluation: *const Eval, part: usize, output: *Column, inverse: M, pool: ?*work.WorkPool) !void {
-    const parameters_value = component.proverParameters();
-    return evaluateParameters(&parameters_value, evaluation, part, output, inverse, pool);
+    return evaluateParameters(&component.proverParameters(), evaluation, part, output, inverse, pool);
 }
 pub fn evaluateParameters(component: *const C.Parameters, evaluation: *const Eval, part: usize, output: *Column, inverse: M, pool: ?*work.WorkPool) !void {
     const tiled = if (comptime @import("builtin").is_test) testing.tiled else true;

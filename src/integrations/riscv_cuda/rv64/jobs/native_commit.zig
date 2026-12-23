@@ -1,18 +1,8 @@
-//! Enqueue-only MAIN/INTER trace commitment for the native jobs (spec §3.5:
-//! "MAIN commit (trace_commit kernels, root mixed on device)", INTER commit).
-//!
-//! Same kernels and word layout as the legacy resident commitment
-//! (rv64/trace_commit.zig Job.run, the beta = 1 "separate coefficients"
-//! full-LDE path): columns sorted by height (stable), one compact coefficient
-//! image, B2N for evaluation-encoded runs, N2B column LDE per height, one
-//! mixed-height Blake2s tree. The streamed rebuild (trace_commit streamRoot) is
-//! a storage schedule with identical roots and is not used here.
-//!
-//! Differences (the point of the job path): no lease, no join, no 32-byte
-//! root readback. The root is D2D-copied into a slab field and, when asked,
-//! mixed straight from the device tree into the job's DeviceChannel. The
-//! coefficient image stays a job-arena buffer for the PCS (column views in
-//! ORIGINAL order).
+//! Enqueue-only MAIN/INTER commitments on the job stream. The stable height
+//! order is shared by the B2N, N2B and mixed-height Blake2s tree. The raw
+//! witness can be separate or at its last use. Coefficients stay in the job
+//! arena for PCS, with views indexed by original column. Copy the root to
+//! the slab and optionally mix it directly, without a join or host readback.
 const std = @import("std");
 const api = @import("api.zig");
 const Circle = @import("circle_twiddles.zig");
@@ -195,9 +185,7 @@ pub const CommitPlan = struct {
             self.host_staged = staged;
         }
     }
-    fn granule() usize {
-        return @import("worker.zig").Arena.granule;
-    }
+    const granule = @import("worker.zig").Arena.granule;
     /// The addressed LDE reads its descriptors and twiddles from inside its
     /// arena range (legacy co-locates them), so enqueue allocates an aux region
     /// {forward twiddles, descriptors} right after the evaluations.
@@ -209,9 +197,9 @@ pub const CommitPlan = struct {
     /// the arena reclaims first (high end on bottom, low end on top), so it is
     /// freed after the tree while the coefficients stay for the PCS.
     fn addressedBases(self: *const CommitPlan, placement: api.Placement) [3]usize {
-        const c = std.mem.alignForward(usize, self.coefficient_cells, granule());
-        const v = std.mem.alignForward(usize, self.eval_cells, granule());
-        const x = std.mem.alignForward(usize, self.auxWords(), granule());
+        const c = std.mem.alignForward(usize, self.coefficient_cells, granule);
+        const v = std.mem.alignForward(usize, self.eval_cells, granule);
+        const x = std.mem.alignForward(usize, self.auxWords(), granule);
         return if (placement == .bottom) .{ 0, c, c + v } else .{ x + v, x, 0 };
     }
     /// The legacy descriptor table (trace_commit.zig): per sorted column
@@ -231,7 +219,7 @@ pub const CommitPlan = struct {
     }
     fn regionWords(self: *const CommitPlan) usize {
         // Every part is granule-rounded: the top layout puts aux first.
-        return std.mem.alignForward(usize, self.coefficient_cells, granule()) + std.mem.alignForward(usize, self.eval_cells, granule()) + std.mem.alignForward(usize, self.auxWords(), granule());
+        return std.mem.alignForward(usize, self.coefficient_cells, granule) + std.mem.alignForward(usize, self.eval_cells, granule) + std.mem.alignForward(usize, self.auxWords(), granule);
     }
     fn tail(self: *const CommitPlan, region: api.DeviceBuffer) api.DeviceBuffer {
         const bases = self.addressedBases(self.placement);
@@ -303,13 +291,18 @@ pub const CommitPlan = struct {
     fn ingressAndInterpolate(self: *const CommitPlan, sym: Symbols, ctx: *anyopaque, stream: *anyopaque, inputs: []const Input, coefficients: api.DeviceBuffer) !void {
         const tw = self.twiddles orelse return error.TraceCommitNotStaged;
         var copies = Copies.Runs{ .ctx = ctx, .copy = sym.copy_d2d, .validate = sym.validate_allocation };
-        for (self.order) |original| {
-            const count = @as(usize, 1) << @intCast(self.shapes[original].log_size);
-            const source: [*]const u32 = if (inputs[original].device) |d| d else (self.host_staged orelse return error.TraceCommitNotStaged).ptr + self.host_offsets[original];
-            const dst = coefficients.ptr + self.offsets[original];
-            if (dst != source) try copies.push(dst, source, count);
+        // The compact B2N already takes distinct input/output slabs. In
+        // particular, stage two still needs the raw evaluations after MAIN.
+        const source_image = try self.evaluationImage(inputs, coefficients.ptr, &copies);
+        if (source_image == null) {
+            for (self.order) |original| {
+                const count = @as(usize, 1) << @intCast(self.shapes[original].log_size);
+                const source: [*]const u32 = if (inputs[original].device) |d| d else (self.host_staged orelse return error.TraceCommitNotStaged).ptr + self.host_offsets[original];
+                const dst = coefficients.ptr + self.offsets[original];
+                if (dst != source) try copies.push(dst, source, count);
+            }
+            try copies.finish();
         }
-        try copies.finish();
         var launches: u32 = 0;
         var first: usize = 0;
         while (first < self.order.len) {
@@ -321,10 +314,21 @@ pub const CommitPlan = struct {
             var end = first + 1;
             while (end < self.order.len and self.shapes[self.order[end]].log_size == shape.log_size and self.shapes[self.order[end]].encoding == .evaluations) : (end += 1) {}
             const rows = @as(usize, 1) << @intCast(shape.log_size);
-            const at = coefficients.ptr + self.offsets[self.order[first]];
-            try check(sym.b2n(at, rows, at, rows, shape.log_size, @intCast(end - first), tw.ptr + self.twiddleWords() - rows / 2, @intCast(rows / 2), @intCast(rows / 2), stream, &launches));
+            const offset = self.offsets[self.order[first]];
+            try check(sym.b2n((source_image orelse coefficients.ptr) + offset, rows, coefficients.ptr + offset, rows, shape.log_size, @intCast(end - first), tw.ptr + self.twiddleWords() - rows / 2, @intCast(rows / 2), @intCast(rows / 2), stream, &launches));
             first = end;
         }
+    }
+    fn evaluationImage(self: *const CommitPlan, inputs: []const Input, dst: [*]u32, copies: *Copies.Runs) !?[*]const u32 {
+        const src = inputs[self.order[0]].device orelse return null;
+        if (src == dst or copies.validate == null) return null;
+        for (inputs, self.shapes, self.offsets) |input, shape, offset| {
+            const column = input.device orelse return null;
+            if (shape.encoding != .evaluations) return null;
+            const bytes = try std.math.mul(usize, offset, 4);
+            if (@intFromPtr(column) != try std.math.add(usize, @intFromPtr(src), bytes)) return null;
+        }
+        return if (try copies.separate(src, dst, self.coefficient_cells)) src else null;
     }
     fn treeAndRoot(self: *const CommitPlan, sym: Symbols, e: anytype, segments: []const MixedSegment, root_out: api.DeviceBuffer, mix: bool, retain: bool, owned_nodes: ?api.DeviceBuffer) !?api.DeviceBuffer {
         var prefix_rows: usize = 0;
@@ -409,7 +413,7 @@ pub const CommitPlan = struct {
             const region = try e.alloc(self.regionWords());
             const scratch = try self.enqueueAddressed(sym, e, inputs, region, root_out, mix, retain);
             try check(sym.copy_d2d(e.ctx(), coefficients.ptr, scratch.coefficients.ptr, self.coefficient_cells * 4));
-            e.free(.{ .ptr = scratch.coefficients.ptr, .words = std.mem.alignForward(usize, self.coefficient_cells, granule()) });
+            e.free(.{ .ptr = scratch.coefficients.ptr, .words = std.mem.alignForward(usize, self.coefficient_cells, granule) });
             return .{ .coefficients = coefficients, .root = root_out.ptr, .node_storage = scratch.node_storage };
         }
         const overlap = try self.needsStaging(inputs, coefficients);

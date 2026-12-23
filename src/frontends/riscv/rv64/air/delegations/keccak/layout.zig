@@ -101,7 +101,7 @@ pub fn validateGeometry(calls: usize, first_id: u32, log: u32) !void {
     return validateGeometryFor(.pair29, calls, first_id, log);
 }
 pub fn validateGeometryFor(geometry: Geometry, calls: usize, first_id: u32, log: u32) !void {
-    _ = try logSizeFor(geometry, calls);
+    const minimum = try logSizeFor(geometry, calls);
     if (first_id == 0 or first_id >= @import("stwo_core").fields.m31.Modulus or @as(u64, first_id) + calls > @import("stwo_core").fields.m31.Modulus) return error.InvalidKeccakCallId;
-    if (log < 5 or log > 26 or log < try logSizeFor(geometry, calls)) return error.InvalidKeccakComponentGeometry;
+    if (log < 5 or log > 26 or log < minimum) return error.InvalidKeccakComponentGeometry;
 }

@@ -68,14 +68,12 @@ pub fn ComponentFor(comptime Lane: type) type {
         }
         fn evaluateParallelErased(ctx: *const anyopaque, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator, pool: *engine.work_pool.WorkPool) anyerror!void {
             const self: *const Self = @ptrCast(@alignCast(ctx));
-            const parameters_value = self.proverParameters();
-            return parameters_value.evaluateDomain(trace, accumulator, pool);
+            return self.proverParameters().evaluateDomain(trace, accumulator, pool);
         }
         pub fn validate(self: *const Self) !void {
             // Quartet owns its own adapter (quartet_component.zig).
             if (self.policy == .quartet_v3) return error.InvalidKeccakPolicy;
-            const p = self.parameters();
-            return p.validate();
+            return self.parameters().validate();
         }
         pub fn fixedCount(self: *const Self) usize {
             return if (self.kind == .permutation) L.FIXED else 7;
@@ -94,28 +92,22 @@ pub fn ComponentFor(comptime Lane: type) type {
             return .{ .calls = self.calls, .first_id = self.first_call_id };
         }
         pub fn maxConstraintLogDegreeBound(self: *const Self) u32 {
-            const p = self.parameters();
-            return p.maxConstraintLogDegreeBound();
+            return self.parameters().maxConstraintLogDegreeBound();
         }
         pub fn compositionLogSplit(self: *const Self) u32 {
-            const p = self.parameters();
-            return p.compositionLogSplit();
+            return self.parameters().compositionLogSplit();
         }
         pub fn constraintDegreeBound(self: *const Self, index: usize) !u8 {
-            const p = self.parameters();
-            return p.constraintDegreeBound(index);
+            return self.parameters().constraintDegreeBound(index);
         }
         pub fn traceLogDegreeBounds(self: *const Self, a: std.mem.Allocator) !air.TraceLogDegreeBounds {
-            const p = self.parameters();
-            return p.traceLogDegreeBounds(a);
+            return self.parameters().traceLogDegreeBounds(a);
         }
         pub fn preprocessedColumnIndices(self: *const Self, a: std.mem.Allocator) ![]usize {
-            const p = self.parameters();
-            return p.preprocessedColumnIndices(a);
+            return self.parameters().preprocessedColumnIndices(a);
         }
         pub fn maskPoints(self: *const Self, a: std.mem.Allocator, point: Point, global_log: u32) !air.MaskPoints {
-            const p = self.parameters();
-            return p.maskPoints(a, point, global_log);
+            return self.parameters().maskPoints(a, point, global_log);
         }
         pub fn evaluateConstraintQuotientsAtPoint(self: *const Self, point: Point, mask: *const air.MaskValues, accumulator: *core.air.accumulation.PointEvaluationAccumulator, global_log: u32) !void {
             var sink = Sink{ .values = null, .accumulator = accumulator };
@@ -158,8 +150,7 @@ pub fn ComponentFor(comptime Lane: type) type {
             E.emitForPolicy(F, self.policy, scratch.row(), scratch.interaction[0..batches], previous, self.claim, self.challenges, try self.callSpan(), sink);
         }
         pub fn evaluateConstraintQuotientsOnDomain(self: *const Self, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator) !void {
-            const p = self.proverParameters();
-            return p.evaluateDomain(trace, accumulator, null);
+            return self.proverParameters().evaluateDomain(trace, accumulator, null);
         }
     };
 }

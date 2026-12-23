@@ -160,8 +160,8 @@ pub const Outputs = struct {
     status: api.DeviceBuffer,
 };
 
-/// Stage 2 keeps the raw MAIN witness in original column order. Commitment
-/// coefficient offsets can differ because the PCS sorts columns by height.
+/// Without allocation validation, stage two keeps raw MAIN in original order.
+/// PCS coefficient offsets can differ because it sorts columns by height.
 pub fn mainEvaluations(slab: api.DeviceBuffer, logs: []const u32, first: usize, count: usize, log: u32) !api.DeviceBuffer {
     if (log < 5 or log > 22 or count == 0 or first > logs.len or count > logs.len - first)
         return error.InvalidTruthInteractionGeometry;

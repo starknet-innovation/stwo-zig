@@ -318,7 +318,8 @@ pub const Stage2 = struct {
         const inputs = try self.a.alloc(C.Input, @max(c.main_logs.len, c.inter_logs.len));
         defer self.a.free(inputs);
         const main_inputs = inputs[0..c.main_logs.len];
-        try mainInputs(c, main_eval, main_inputs, false);
+        const sorted_main = sym.commit.validate_allocation != null;
+        try mainInputs(c, main_eval, main_inputs, sorted_main);
         const bytes = try enqueueWitness(c, sym, e, compact, main_inputs, status.ptr + Schema.StatusIndex.witness, self.calls, self.first_id);
         const shared_lde = if (self.shared_commit_evaluations)
             try e.alloc(@max(self.main_plan.eval_cells, self.inter_plan.eval_cells))
@@ -355,7 +356,10 @@ pub const Stage2 = struct {
             const params = try e.alloc(p.program.len * 8);
             try check(sym.gather(ctx, 0, consts.ptr, local.ptr, shared.ptr, null, @ptrCast(staged.ptr + t.programs[2 * i]), @intCast(p.program.len), &bounds, params.ptr, status.ptr + Schema.StatusIndex.params));
             for (0..p.fixed_count) |k| fixed_ptrs[k] = fixed.coefficients.ptr + c.fixed_offsets[p.fixed_first + k];
-            const role_main = try I.mainEvaluations(main_eval, c.main_logs, p.main_first, p.main_count, p.log);
+            const role_main = if (sorted_main)
+                try self.main_plan.sortedSpan(main_eval, p.main_first, p.main_count, .{ .log_size = p.log, .encoding = .evaluations }, error.InvalidTruthInteractionGeometry)
+            else
+                try I.mainEvaluations(main_eval, c.main_logs, p.main_first, p.main_count, p.log);
             outputs[i] = if (written) |buffer| try self.inter_plan.sortedSpan(buffer, column, p.physicalWidth(), .{ .log_size = p.log, .encoding = .evaluations }, error.InvalidTruthInteractionGeometry) else try e.alloc(p.outputWords());
             column += p.width();
             try I.enqueue(p, &sym.interaction, e, .{ .fixed = fixed_ptrs[0..p.fixed_count], .main = role_main, .parameters = params, .twiddles = self.twiddles[i].? }, .{ .output = outputs[i], .claims = claims, .zero = zero, .status = try status.slice(Schema.StatusIndex.first_role + i, 1) });
