@@ -343,59 +343,49 @@ test "prover vcs_lifted: batched leaf building matches original for uniform colu
 }
 
 test "prover vcs_lifted: batched leaf building matches original for mixed log sizes" {
-    // Verifies bit-identical output when columns have different log_sizes,
-    // which exercises the lifting index mapping.
-    const Hasher = @import("stwo_core").vcs_lifted.blake2_merkle.Blake2sMerkleHasher;
-    const Prover = MerkleProverLifted(Hasher);
+    const blake = @import("stwo_core").vcs_lifted.blake2_merkle;
+    inline for (.{ blake.Blake2sMerkleHasher, blake.Blake2sPlainMerkleHasher }) |H| {
+        try checkLifted(H, 0, 4, 8, 9);
+        try checkLifted(H, 0, 63, 1, 10);
+        try checkLifted(H, 0, 64, 15, 10);
+        try checkLifted(H, 0, 65, 16, 10);
+        try checkLifted(H, 0, 1923, 2, 14);
+        const work = @import("stwo_prover_engine").work_pool;
+        var pool: work.WorkPool = .{};
+        try pool.initInPlaceWithOptions(.{ .worker_count = if (@import("builtin").single_threaded) 1 else 3 });
+        defer pool.deinit();
+        var scope = try work.ScopedPoolBinding.init(&pool);
+        defer scope.deinit();
+        try checkLifted(H, 1, 1923, 1, 10);
+        try checkLifted(H, 4, 480, 4, 14);
+        try checkLifted(H, 15, 65, 15, 16);
+    }
+}
+
+fn checkLifted(comptime H: type, front: usize, width: usize, tail: usize, log: u5) !void {
+    const Prover = MerkleProverLifted(H);
     const alloc = std.testing.allocator;
-
-    const large_count: usize = 8;
-    const small_count: usize = 4;
-    const total = large_count + small_count;
-    const large_len: usize = 1 << 9;
-    const small_len: usize = 1 << 7;
-
-    const columns_storage = try alloc.alloc([]M31, total);
+    const columns = try alloc.alloc([]const M31, front + width + tail);
+    var initialized: usize = 0;
     defer {
-        for (columns_storage) |col| alloc.free(col);
-        alloc.free(columns_storage);
+        for (columns[0..initialized]) |col| alloc.free(col);
+        alloc.free(columns);
     }
-    const columns = try alloc.alloc([]const M31, total);
-    defer alloc.free(columns);
-
-    for (0..large_count) |i| {
-        const values = try alloc.alloc(M31, large_len);
-        columns_storage[i] = values;
-        columns[i] = values;
-        for (values, 0..) |*v, r| {
-            v.* = M31.fromU64(@as(u64, @intCast(i * 997 + r * 13 + 5)));
-        }
+    for (columns, 0..) |*column, i| {
+        const height: u5 = if (i < tail) (if (width == 4 or i == 0) log else log - 1) else if (i < tail + front) 5 else 7;
+        const values = try alloc.alloc(M31, @as(usize, 1) << height);
+        column.* = values;
+        initialized += 1;
+        for (values, 0..) |*v, r| v.* = M31.fromU64(if (i < tail) i * 997 + r * 13 + 5 else i * 1223 + r * 19 + 7);
     }
-    for (0..small_count) |offset| {
-        const i = large_count + offset;
-        const values = try alloc.alloc(M31, small_len);
-        columns_storage[i] = values;
-        columns[i] = values;
-        for (values, 0..) |*v, r| {
-            v.* = M31.fromU64(@as(u64, @intCast(i * 1223 + r * 19 + 7)));
-        }
-    }
-
     const sorted = try Prover.sortColumnsByLogSizeAsc(alloc, columns);
     defer alloc.free(sorted);
-    const layer_alloc = alloc;
-
-    const original_leaves = try Prover.testing.buildLeaves(alloc, layer_alloc, sorted);
-    defer layer_alloc.free(original_leaves);
-
-    inline for ([_]usize{ 8, 128, 512 }) |batch_sz| {
-        const batched_leaves = try Prover.testing.buildLeavesBatched(alloc, layer_alloc, sorted, batch_sz);
-        defer layer_alloc.free(batched_leaves);
-
-        try std.testing.expectEqual(original_leaves.len, batched_leaves.len);
-        for (original_leaves, batched_leaves) |orig, bat| {
-            try std.testing.expectEqualSlices(u8, orig[0..], bat[0..]);
-        }
+    const original = try Prover.testing.buildLeaves(alloc, alloc, sorted);
+    defer alloc.free(original);
+    for ([_]usize{ 8, 128, 512 }) |batch| {
+        const leaves = try Prover.testing.buildLeavesBatched(alloc, alloc, sorted, batch);
+        defer alloc.free(leaves);
+        try std.testing.expectEqualSlices(H.Hash, original, leaves);
     }
 }
 
