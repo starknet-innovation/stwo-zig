@@ -17,7 +17,6 @@ const H = core.vcs_lifted.blake2_merkle.Blake2sPrefixedMerkleHasher;
 pub const Tree = @import("../../vcs_lifted/prover.zig").MerkleProverLifted(H);
 const wave_columns = 32;
 
-const Column = @import("stwo_prover_api").ColumnEvaluation;
 const openCoefficients = @import("../../pcs/coefficient_opening.zig").decommit;
 
 pub const Scope = struct {
@@ -217,6 +216,38 @@ fn bytesForColumn(log: u32) usize {
     return @sizeOf(Base) * (@as(usize, 1) << @intCast(log));
 }
 
+/// Borrow the source until the coefficient queue has joined. A singleton
+/// already has the right representation and consumes no packing scratch.
+const Column = struct {
+    log_size: u32,
+    count: usize,
+    index: usize,
+    layout: *const Layout,
+    logical: []const Coefficients,
+
+    fn group(self: Column) Stack.Group {
+        return self.layout.groups.groups[self.layout.merkle_order[self.index]];
+    }
+    pub fn validateRetained(self: Column) !void {
+        const g = self.group();
+        if (g.targetLog() >= self.log_size or self.log_size > max_log) return error.InvalidPackedSourceGeometry;
+        const length = self.count >> g.log_width;
+        for (self.layout.groups.members(g)) |i| {
+            if (self.logical[i].coefficients().len != length) return error.InvalidPackedSourceShape;
+        }
+    }
+    pub fn packingLength(self: Column) usize {
+        return if (self.group().log_width == 0) 0 else self.count;
+    }
+    pub fn packInto(self: Column, buffer: []Base) ![]const Base {
+        const g = self.group();
+        if (g.log_width == 0) return self.logical[self.layout.groups.members(g)[0]].coefficients();
+        if (buffer.len < self.count) return error.PackedCoefficientBudget;
+        try self.layout.packColumn(self.index, self.logical, buffer[0..self.count]);
+        return buffer[0..self.count];
+    }
+};
+
 /// The held tree owns only its Merkle levels. The layout and source
 /// coefficients are borrowed, immutable, and belong to the same PCS worker.
 pub fn open(
@@ -231,33 +262,17 @@ pub fn open(
         return error.InvalidPackedSourceGeometry;
     const columns = try a.alloc(Column, layout.column_logs.len);
     defer a.free(columns);
-    var initialized: usize = 0;
-    defer for (columns[0..initialized], 0..) |column, index| {
-        const group = layout.groups.groups[layout.merkle_order[index]];
-        if (group.log_width != 0) a.free(column.coefficient_values.?);
-    };
-    var used: usize = 0;
     for (columns, layout.column_logs, 0..) |*column, log, index| {
         const group = layout.groups.groups[layout.merkle_order[index]];
-        const members = layout.groups.members(group);
-        const coefficients = if (members.len == 1) blk: {
-            const input = logical[members[0]].coefficients();
-            if (input.len * @sizeOf(Base) != bytesForColumn(group.source_log))
-                return error.InvalidPackedSourceGeometry;
-            break :blk input;
-        } else blk: {
-            const bytes = bytesForColumn(group.targetLog());
-            if (bytes > packed_bytes - used) return error.PackedCoefficientBudget;
-            const output = try a.alloc(Base, bytes / @sizeOf(Base));
-            errdefer a.free(output);
-            try layout.packColumn(index, logical, output);
-            used += bytes;
-            break :blk output;
+        column.* = .{
+            .log_size = log,
+            .count = @as(usize, 1) << @intCast(group.targetLog()),
+            .index = index,
+            .layout = layout,
+            .logical = logical,
         };
-        column.* = .{ .log_size = log, .values = &.{}, .coefficient_values = coefficients };
-        initialized += 1;
     }
-    return openCoefficients(H, a, .{ .columns = columns, .commitment = tree.* }, positions);
+    return openCoefficients(H, a, .{ .columns = columns, .commitment = tree.*, .packed_bytes = packed_bytes }, positions);
 }
 
 const test_allocator = std.testing.allocator;

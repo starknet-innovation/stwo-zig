@@ -4493,6 +4493,7 @@
       "status": "retire-after-native-default",
       "date": "2026-11-08",
       "references": [
+        "scripts/rv64/rv64_m8_bench15_lib/cpu.py",
         "scripts/rv64_m8_bench15.py",
         "scripts/tests/test_rv64_m8_bench15.py",
         "src/products/ethereum/statement/cpu/word16_global_execution/ethereum/truth_plan.zig"
@@ -4601,6 +4602,7 @@
         "scripts/rv64/rv64_gate.py",
         "scripts/rv64/rv64_m3_pod.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
+        "scripts/rv64_m8_bench15.py",
         "src/integrations/riscv_cpu/word16_execution/native_policy.zig",
         "src/products/ethereum/statement/cuda/rv64_resident_stage_two_parity_main.zig"
       ],
@@ -4705,6 +4707,8 @@
         "scripts/rv64/rv64_m3_pod.py",
         "scripts/rv64/rv64_m5_canon_vk_tamper.py",
         "scripts/rv64/rv64_m5_negative_corpus.py",
+        "scripts/rv64/rv64_m8_bench15_lib/cpu.py",
+        "scripts/tests/test_rv64_m8_bench15.py",
         "src/integrations/circuit_cpu/om31/protocol.zig"
       ],
       "default_evidence": {

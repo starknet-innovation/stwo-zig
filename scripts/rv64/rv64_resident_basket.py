@@ -283,7 +283,14 @@ def recursive_snapshot(proof, leaf_count, grouped=False):
     final = f"fold-{len(nodes)-1:06}.proof" if physical_leaves > 1 else "leaf-000000.proof"
     if hashes["root.proof"] != hashes[final]:
         raise ValueError("root proof differs from the physical final node")
-    return {"proof_sha256": hashes, "tree_sha256": B.sha(directory / "tree.json")}
+    sizes = {name: (directory / name).stat().st_size for name in names}
+    if min(sizes.values()) <= 0:
+        raise ValueError("empty physical recursive proof")
+    # root.proof is a publication copy of the final node, never a second proof.
+    root_bytes = sizes.pop("root.proof")
+    physical = dict(leaf_proofs=physical_leaves, fold_proofs=expected - physical_leaves,
+                    fold_arity=arity, recursive_proof_bytes=sum(sizes.values()), root_bytes=root_bytes)
+    return {"proof_sha256": hashes, "tree_sha256": B.sha(directory / "tree.json"), "physical": physical}
 
 
 def planned_fold_count(leaves, arity):

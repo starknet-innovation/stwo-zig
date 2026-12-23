@@ -41,7 +41,8 @@ class BasketTests(unittest.TestCase):
         from scripts.rv64.rv64_m8_bench15_lib import cpu
         pins = cpu.statements()
         self.assertEqual(15, len(pins))
-        samples = [dict(block=b, arm=arm, trial=i, prove_s=t, verify_s=4, verified_wall_s=t + 5)
+        samples = [dict(block=b, arm=arm, trial=i, prove_s=t, verify_s=4, verified_wall_s=t + 5,
+                        proof_count=3, recursive_proof_bytes=200 + i, root_bytes=40)
                    for b in pins for arm in ('base', 'candidate')
                    for i, t in enumerate((3, 10, 2) if arm == 'base' else (2, 9, 1))]
         result = cpu.summary(samples[::-1], 3)
@@ -50,6 +51,7 @@ class BasketTests(unittest.TestCase):
         self.assertEqual(result['mean']['base_prove_s'], 3)
         self.assertEqual(result['median']['candidate_prove_s'], 2)
         self.assertEqual(result['median']['candidate_verified_wall_s'], 7)
+        self.assertEqual(result['mean']['candidate_recursive_proof_bytes'], 201)
         for bad in (samples[1:], samples + samples[:1], samples[1:] + samples[1:2],
                     samples[1:] + [dict(samples[0], block=0)], samples[1:] + [dict(samples[0], prove_s=0)]):
             with self.assertRaises(ValueError):
@@ -77,6 +79,10 @@ class BasketTests(unittest.TestCase):
                    restored_leaves=0, restored_folds=0, gpu_new_leaf_proofs=0, gpu_new_fold_proofs=0)
         result = dict(accepted=True, completed_ethereum_block=True, output=[3], recursive=rec)
         check_root(result, '03', 3)
+        k4 = dict(result, recursive=dict(rec, fold_arity=4, fold_proofs=1))
+        check_root(k4, '03', 3, 4)
+        with self.assertRaises(ValueError):
+            check_root(k4, '03', 3)
         for key, value in (('accepted', False), ('outer_backend', 'cuda'), ('gpu_new_leaf_proofs', 1),
                            ('leaf_proofs', 2), ('fold_proofs', 1),
                            ('restored_folds', 1), ('assignment_source', 'gpu_original_circuit_dag')):
@@ -97,7 +103,7 @@ class BasketTests(unittest.TestCase):
             job = dict(config=config, resources=dict(fixed_setup_bytes=15), block=1234, segments=11,
                        expected_output='03', terminal_instructions=101, input_sha256=cpu.sha(root / 'input'))
             rec = dict(accepted=True, outer_backend='cpu', assignment_source='cpu_circuit_builder',
-                       leaf_proofs=13, fold_proofs=12,
+                       leaf_proofs=13, fold_proofs=12, fold_arity=2, root_proof_bytes=9,
                        restored_leaves=0, restored_folds=0, gpu_new_leaf_proofs=0, gpu_new_fold_proofs=0)
             accepted = dict(accepted=True, completed_ethereum_block=True, output=[3])
             executions = []
@@ -115,6 +121,7 @@ class BasketTests(unittest.TestCase):
                     store = dict(parking_enabled=True, merkle_parking_enabled=True, total_bytes=15)
                     cpu.write(proof / 'report.json', dict(accepted, capture_source='in_process_execution',
                               keccak_uniform_throughput=True, cpu_proofs=11, truth_proofs=2,
+                              coalesce_truth_families=json.loads(Path(argv[8]).read_text()).get('coalesce_truth_families'),
                               retained_main=store, total_steps=101))
                 elif name == 'recursion':
                     self.assertEqual(argv[3], 'recurse-candidate')
@@ -126,16 +133,27 @@ class BasketTests(unittest.TestCase):
                     self.assertEqual(argv[3], files['base']['binary'])
                     self.assertEqual(argv[6], 'verify-recursion-candidate')
                     self.assertEqual(env['STWO_RV64_FOLD_CLASS_CACHE'], '0')
-                    restored = dict(rec, leaf_proofs=13, fold_proofs=12, restored_leaves=13, restored_folds=12)
+                    if rec.get('fold_arity') == 4:
+                        self.assertEqual(env['STWO_RV64_OUTER_PROFILE'], 'cpu_direct_products_k4_cap3_b2_q108_p20_fold4_v1')
+                    restored = dict(rec, restored_leaves=13, restored_folds=rec['fold_proofs'])
                     cpu.write(case / 'strict-receiver.stdout', dict(accepted, recursive=restored,
                               native=dict(accepted, security_profile=cpu.PROFILE, total_steps=101, cpu_proofs=11)))
                 return dict(exit_code=0, wall_ns=100)
 
-            with patch.object(cpu.resident.B, 'measure', side_effect=child):
+            metrics = dict(leaf_proofs=13, fold_proofs=12, fold_arity=2, root_bytes=9, recursive_proof_bytes=225)
+            with patch.object(cpu.resident.B, 'measure', side_effect=child), \
+                    patch.object(cpu.resident, 'recursive_snapshot', return_value={'physical': metrics}):
                 row = cpu.measure(root / 'a', job, files, 'candidate', 0)
                 self.assertEqual(executions, ['native', 'recursion', 'strict-receiver'])
                 self.assertTrue(row['receiver']['accepted'])
                 self.assertGreater(row['verified_wall_s'], row['prove_s'])
+                self.assertEqual(row['proof_count'], 25)
+                rec.update(fold_arity=4, fold_proofs=4)
+                metrics.update(fold_arity=4, fold_proofs=4, recursive_proof_bytes=153)
+                job.update(comparison='coalesced-k4')
+                row = cpu.measure(root / 'k4', job, files, 'candidate', 1)
+                self.assertEqual(row['proof_count'], 17)
+                self.assertEqual(row['recursive_proof_bytes'], 153)
                 with patch.object(cpu, 'receive_one', return_value={'accepted': False}):
                     with self.assertRaisesRegex(RuntimeError, 'incomplete'):
                         cpu.measure(root / 'b', job, files, 'candidate', 1)
@@ -143,7 +161,7 @@ class BasketTests(unittest.TestCase):
                 (root / 'input').write_text('tampered')
                 with self.assertRaisesRegex(RuntimeError, 'pinned asset changed'):
                     cpu.measure(root / 'c', job, files, 'candidate', 2)
-                self.assertEqual(len(executions), 5)
+                self.assertEqual(len(executions), 8)
 
 
     def test_cpu_pair_order_and_publication_barrier(self):
@@ -159,7 +177,8 @@ class BasketTests(unittest.TestCase):
 
             def sample(case, job, files, arm, trial):
                 order.append(arm)
-                return dict(block=job['block'], arm=arm, trial=trial, prove_s=2, verify_s=1, verified_wall_s=4)
+                return dict(block=job['block'], arm=arm, trial=trial, prove_s=2, verify_s=1, verified_wall_s=4,
+                            proof_count=10, recursive_proof_bytes=125, root_bytes=10)
 
             with patch.object(cpu, 'measure', side_effect=sample):
                 cpu.run(args)
@@ -359,6 +378,27 @@ class LiveBasketTests(unittest.TestCase):
             staged = json.loads((work/'inputs/requests/10.json').read_text())
             self.assertEqual(staged['symbols'], {'heap': 101})
             self.assertEqual(json.loads(request_path.read_text()), old)
+            gpu = {'10': dict(pin['10'], keccak_max_log=19)}
+            trial = Path(tmp) / 'gpu'
+            staged_gpu = prepare_inputs(trial, root, [10], common, new_elf, gpu, guest_execution='cuda')
+            self.assertEqual(staged_gpu[10]['keccak_max_log'], 19)
+            wide = {'10': dict(gpu['10'], batch_steps=(1 << 23) - 1, cpu_segments=1, terminal_instructions=103)}
+            stage = Path(tmp)/'wide'
+            geometry = prepare_inputs(stage, root, [10], common, new_elf, wide, guest_execution='cuda')
+            self.assertEqual(geometry[10]['batch_steps'], (1 << 23) - 1)
+            with self.assertRaises(ValueError):
+                pin_workload(stage/'inputs', [10], {'10': dict(wide['10'], batch_steps=(1 << 22) - 1)},
+                             guest_execution='cuda')
+            with self.assertRaises(ValueError):
+                prepare_inputs(Path(tmp)/'oversize', root, [10], common, new_elf,
+                               {'10': dict(wide['10'], batch_steps=1 << 23)}, guest_execution='cuda')
+            with self.assertRaises(ValueError):
+                pin_workload(trial/'inputs', [10], pin, guest_execution='cuda')
+            with self.assertRaises(ValueError):
+                prepare_inputs(Path(tmp)/'cpu19', root, [10], common, new_elf, gpu)
+            with self.assertRaises(ValueError):
+                prepare_inputs(Path(tmp)/'gpu20', root, [10], common, new_elf,
+                               {'10': dict(pin['10'], keccak_max_log=20)}, guest_execution='cuda')
             self.assertEqual(json.loads(plan_path.read_text())['jobs'], [job])
             self.assertEqual(staged['terminal_pc'], 444)
             epilogue = {'10': dict(pin['10'], instructions=64, terminal_instructions=65)}
@@ -512,6 +552,14 @@ class LiveBasketTests(unittest.TestCase):
             self.assertIn('staged trace ingress', measured['backend'])
             self.assertEqual([row['guest']['retirements'] for row in measured['requests']], [12, 12])
             self.assertEqual([row['census_instructions'] for row in measured['requests']], [11, 11])
+            schedule = {b: dict(row, keccak_max_log=19) for b, row in census.items()}
+            with self.assertRaisesRegex(ValueError, 'service geometry'):
+                accepted_run(run, blocks, pins, False, require_native=True, guest_census=schedule)
+            native_manifest['resources'].update(keccak_max_log=19, keccak_uniform_throughput=True,
+                                                coalesce_truth_families=True)
+            (run / 'manifest.json').write_text(json.dumps(native_manifest))
+            with self.assertRaisesRegex(ValueError, 'physical proof'):
+                accepted_run(run, blocks, pins, False, require_native=True, guest_census=schedule)
             receipt['live_service']['qualified_latency'] = True
             path.write_text(json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, 'proofless device geometry setup'):

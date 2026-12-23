@@ -1,6 +1,7 @@
 """Admission and reporting for the single-process recursive Ethereum benchmark."""
 import json
 import os
+import statistics
 from pathlib import Path
 
 from scripts.rv64.rv64_m7_integration_stack import write
@@ -34,8 +35,16 @@ def prepare_inputs(root, base, blocks, guest_request, guest_elf, census, *, gues
     for job in jobs:
         block = str(job['block'])
         row = census[block]
+        if 'keccak_max_log' in row:
+            job['resources'] = dict(job.get('resources', {}), keccak_max_log=row['keccak_max_log'],
+                                    keccak_uniform_throughput=True)
         original = json.loads((base / f'inputs/requests/{block}.json').read_text())
         steps = common.get('batch_steps', 1 << 20)
+        if 'batch_steps' in row:
+            steps = row['batch_steps']
+            if (guest_execution != 'cuda' or type(steps) is not int or steps not in ((1 << 22) - 1, (1 << 23) - 1)
+                    or 'terminal_instructions' not in row):
+                raise ValueError('invalid measured CUDA segment width')
         instructions = row['instructions']
         terminal = row.get('terminal_instructions', instructions)
         if (type(instructions) is not int or type(terminal) is not int or
@@ -53,6 +62,8 @@ def prepare_inputs(root, base, blocks, guest_request, guest_elf, census, *, gues
         request = dict(common, elf=str(elf), input=str(data.resolve(strict=True)),
                        input_sha256=row['input_sha256'], expected_output=row['output'], output_directory=None)
         path = inputs / f'requests/{block}.json'
+        if 'batch_steps' in row:
+            request['batch_steps'] = steps
         write(path, request)
         job.update(segments=row['cpu_segments'], request=str(path), request_sha256=sha(path))
     write(inputs / 'plan-template.json', dict(plan, elf_sha256=common['elf_sha256'], jobs=jobs))
@@ -70,6 +81,13 @@ def pin_workload(inputs, blocks, census, *, guest_execution="cpu"):
         if str(block) not in census or block not in by_block:
             raise ValueError(f'{block} missing from the guest census or plan')
         row, job = census[str(block)], by_block[block]
+        resources = job.get('resources', {})
+        limit = row.get('keccak_max_log', 18)
+        if ('keccak_max_log' in row or resources.get('keccak_max_log', 18) == 19) and (
+                guest_execution != 'cuda' or type(limit) is not int or limit not in (18, 19) or
+                resources.get('keccak_max_log') != limit or resources.get('keccak_uniform_throughput') is not True
+                or resources.get('one_truth_per_family')):
+            raise ValueError('expected pinned uniform CUDA Keccak geometry')
         path = inputs / 'requests' / f'{block}.json'
         request = json.loads(path.read_text())
         if guest_execution == 'cuda' and request.get('execution_profile') != 'ethereum_services_v3':
@@ -88,6 +106,16 @@ def pin_workload(inputs, blocks, census, *, guest_execution="cpu"):
                              input_sha256=row['input_sha256'], output=row['output'], request_sha256=sha(path))
         if 'terminal_instructions' in row:
             pinned[block]['terminal_instructions'] = row['terminal_instructions']
+        if 'keccak_max_log' in row:
+            pinned[block]['keccak_max_log'] = limit
+        if 'batch_steps' in row:
+            steps = row['batch_steps']
+            if (guest_execution != 'cuda' or type(steps) is not int or steps not in ((1 << 22) - 1, (1 << 23) - 1)
+                    or request.get('batch_steps') != steps or row['cpu_segments'] != (row['terminal_instructions'] - 1) // steps + 1):
+                raise ValueError('CUDA segment width disagrees with the measured workload')
+            pinned[block]['batch_steps'] = steps
+    if len({p.get('keccak_max_log') for p in pinned.values()}) > 1:
+        raise ValueError('one service requires a common Keccak limit')
     return pinned
 
 
@@ -137,9 +165,20 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
                 submitted < last or not 0 < proving <= latency):
             raise ValueError(f'inconsistent published proof or clock for block {blocks[index]}')
         receiver = by_proof[request['proof']]
+        physical = receiver.get('physical')
+        if physical and physical['root_bytes'] != request['proof_bytes_root']:
+            raise ValueError('physical recursive root size differs from ticket')
         expected_steps = expected_launches = None
         if guest_census is not None:
             census = guest_census[str(request['block'])]
+            if 'keccak_max_log' in census:
+                resources = manifest['resources']
+                if (resources.get('keccak_max_log') != census['keccak_max_log'] or
+                        resources.get('keccak_uniform_throughput') is not True or
+                        resources.get('coalesce_truth_families') is not True):
+                    raise ValueError('service geometry differs from the workload')
+                if not physical or physical['fold_arity'] != 4:
+                    raise ValueError('missing four-way physical proof measurements')
             # The census stops at the guest halt flag. The authenticated
             # statement also covers the epilogue up to the terminal PC.
             expected_steps = receiver.get('verified_total_steps')
@@ -159,7 +198,7 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
         last = submitted + latency
         rows.append(dict(block=blocks[index], proving_s=proving / 1e9, ticket_to_root_s=latency / 1e9,
                          fresh_verify_s=receiver['process']['wall_ns'] / 1e9,
-                         root_bytes=request['proof_bytes_root'], **device))
+                         root_bytes=request['proof_bytes_root'], physical=physical, **device))
     clocks = {}
     clock_file = run / 'service-ready-clock.json'
     if clock_file.is_file():
@@ -196,6 +235,8 @@ def accepted_run(run, blocks, assets, qualified, *, require_native=False, guest_
                 first_ticket_to_last_root_s=(last - first) / 1e9,
                 ticket_to_root_s_sum=ticket_total, ticket_to_root_mean_s=ticket_total / len(rows),
                 proving_mean_s=proving_total / len(rows),
+                proving_median_s=statistics.median(r['proving_s'] for r in rows),
+                ticket_to_root_median_s=statistics.median(r['ticket_to_root_s'] for r in rows),
                 startup_amortized_proving_mean_s=(receipt['service_start_s'] + proving_total) / len(rows),
                 fresh_verify_mean_s=sum(row['fresh_verify_s'] for row in rows) / len(rows),
                 requests=rows, receiver=verdict, **clocks)

@@ -101,6 +101,7 @@ fn decommitQueued(comptime H: type, a: std.mem.Allocator, tree: anytype, queries
     var leaves = try collectLeaves(a, tree, queries);
     defer leaves.deinit(a);
     const columns = tree.columns;
+    const streamed = @hasDecl(std.meta.Elem(@TypeOf(columns)), "packInto");
     for (columns) |column| {
         try column.validateRetained();
         if (column.log_size > max_log) return error.InvalidColumnSize;
@@ -117,9 +118,12 @@ fn decommitQueued(comptime H: type, a: std.mem.Allocator, tree: anytype, queries
     defer work.deinit(a);
     var selected_len: usize = 0;
     var max_scratch: usize = 0;
+    var max_packed: usize = 0;
     for (columns, offsets, 0..) |column, *offset, i| {
         offset.* = selected_len;
-        if (column.coefficient_values == null) continue;
+        if (streamed) {
+            max_packed = @max(max_packed, column.packingLength());
+        } else if (column.coefficient_values == null) continue;
         if (plans[column.log_size] == null) plans[column.log_size] = try PositionPlan.init(a, max_log, column.log_size, queries, leaves.items);
         selected_len = try std.math.add(usize, selected_len, plans[column.log_size].?.positions.len);
         max_scratch = @max(max_scratch, scratchLength(column, half));
@@ -138,13 +142,16 @@ fn decommitQueued(comptime H: type, a: std.mem.Allocator, tree: anytype, queries
     };
     std.sort.heap(usize, work.items, Largest{ .columns = columns }, Largest.less);
     if (work.items.len != 0) {
+        const packed_workers = if (streamed and max_packed != 0) tree.packed_bytes / @sizeOf(M31) / max_packed else work_pool.MAX_WORKERS;
+        if (packed_workers == 0) return error.PackedCoefficientBudget;
         var transform = try twiddles.precomputeM31(a, poly.CanonicCoset.new(max_log).circleDomain().half_coset);
         defer twiddles.deinitM31(a, &transform);
         const pool = work_pool.getGlobalPool();
         const scratch_bytes = try std.math.mul(usize, max_scratch, @sizeOf(M31));
         const budget_workers = @max(1, batch_byte_limit / scratch_bytes);
-        const workers = @min(@min(if (pool) |active| active.workerCount() else 1, budget_workers), @min(work.items.len, work_pool.MAX_WORKERS));
-        const scratch = try a.alloc(M31, try std.math.mul(usize, max_scratch, workers));
+        const workers = @min(if (pool) |active| active.workerCount() else 1, budget_workers, work.items.len, work_pool.MAX_WORKERS, packed_workers);
+        const stride = try std.math.add(usize, max_scratch, max_packed);
+        const scratch = try a.alloc(M31, try std.math.mul(usize, stride, workers));
         defer a.free(scratch);
         var queue: Queue(@TypeOf(columns)) = .{
             .columns = columns,
@@ -153,7 +160,7 @@ fn decommitQueued(comptime H: type, a: std.mem.Allocator, tree: anytype, queries
             .offsets = offsets,
             .selected = selected,
             .scratch = scratch,
-            .scratch_len = max_scratch,
+            .scratch_len = stride,
             .half = half,
             .transform = .{ .root_coset = transform.root_coset, .twiddles = transform.twiddles, .itwiddles = transform.itwiddles },
         };
@@ -175,7 +182,7 @@ fn decommitQueued(comptime H: type, a: std.mem.Allocator, tree: anytype, queries
     for (indices) |index| {
         const column = columns[index];
         const shift: std.math.Log2Int(usize) = @intCast(max_log - column.log_size + 1);
-        if (column.coefficient_values != null) {
+        if (streamed or column.coefficient_values != null) {
             const plan = &plans[column.log_size].?;
             const source = selected[offsets[index]..][0..plan.positions.len];
             for (plan.query_indices, values[index]) |at, *value| value.* = source[at];
@@ -218,11 +225,16 @@ fn Queue(comptime Columns: type) type {
 
         fn expand(self: *@This(), index: usize, scratch: []M31) !void {
             const column = self.columns[index];
-            const coefficients = column.coefficient_values.?;
             const plan = &self.plans[column.log_size].?;
             const out = self.selected[self.offsets[index]..][0..plan.positions.len];
             const domain = poly.CanonicCoset.new(column.log_size).circleDomain();
             const values = scratch[0..scratchLength(column, self.half)];
+            // One disjoint packing window per active worker, reused only
+            // after the previous transform has consumed the coefficients.
+            const coefficients = if (@hasDecl(@TypeOf(column), "packInto"))
+                try column.packInto(scratch[values.len..])
+            else
+                column.coefficient_values.?;
             if (self.half) return transforms.evaluateSelectedCoefficientsWithTwiddles(coefficients, values, domain, self.transform, plan.positions, out);
             @memcpy(values[0..coefficients.len], coefficients);
             try transforms.evaluateSelectedBufferWithTwiddles(values, coefficients.len, domain, self.transform, plan.positions);
@@ -460,9 +472,10 @@ const Expansion = struct {
     }
 };
 
-fn scratchLength(column: Column, half: bool) usize {
+fn scratchLength(column: anytype, half: bool) usize {
     const n = @as(usize, 1) << @intCast(column.log_size);
-    return if (half) transforms.selectedCoefficientScratchLength(column.coefficient_values.?.len, column.log_size) else n;
+    const count = if (@hasDecl(@TypeOf(column), "packInto")) column.count else column.coefficient_values.?.len;
+    return if (half) transforms.selectedCoefficientScratchLength(count, column.log_size) else n;
 }
 
 /// Project and canonicalize once per native height, not once per column.

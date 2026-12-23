@@ -190,14 +190,14 @@ pub fn appendKeccakV3(a: std.mem.Allocator, out: *std.ArrayList(W.TruthDeclarati
     const throughput = options.throughput();
     const leaf_log = @min(max_log, 18);
     const max_keccak = keccakCapacity(throughput.geometry(), leaf_log);
+    // Above log17 capacity the second shard already pays for log18.
+    // Pair only on the flat split route, without adding permutation rows.
+    const second_min = if (max_log == 19 and options.split_families) keccakCapacity(throughput.geometry(), 17) + 1 else max_keccak;
     var next: u32 = 1;
     while (next <= total[0]) {
         const remaining = total[0] - next + 1;
-        // Two full adjacent shards already pay for exactly 2^19 permutation
-        // rows. Their union pays for one set of fixed tables and one recursive
-        // leaf. Use the ordinary tail policy below for even one fewer call.
-        if (max_log == 19 and remaining >= 2 * max_keccak) {
-            const calls = 2 * max_keccak;
+        if (max_log == 19 and remaining >= max_keccak + second_min) {
+            const calls: u32 = @min(remaining, 2 * max_keccak);
             try A.crypto.keccak.layout.validateGeometryFor(throughput.geometry(), calls, next, max_log);
             _ = try A.crypto.keccak.layout.admitRoster(&.{calls}, &.{});
             try out.append(a, .{ .family = .keccak, .first_id = next, .calls = calls, .logs = .{ max_log, W.keccakProfileWord(throughput) } });
@@ -459,51 +459,52 @@ test "strict Keccak tails charge canonical padding before choosing recursive lea
     try std.testing.expectEqual(1, tail.items.len);
     try std.testing.expectEqual(3358, tail.items[0].calls);
 }
-test "resident Keccak pairs preserve exact ID coverage without widening a partial shard" {
+test "resident Keccak pairs preserve coverage and combine equally padded tails only on the split route" {
     const a = std.testing.allocator;
-    const o = KeccakTruthOptions{ .v3 = true, .uniform_throughput = true, .coalesce_families = true };
-    const cap = keccakCapacity(o.throughput().geometry(), 18);
-    for ([_]u32{ 0, 1, cap, cap + 1, 2 * cap - 1, 2 * cap, 2 * cap + 1, 4 * cap + 5259 }) |n| {
-        var base: std.ArrayList(W.TruthDeclaration) = .empty;
-        defer base.deinit(a);
-        try appendKeccakSecp(a, &base, .{ n, 0, 0 }, 18, o);
-        var merged: std.ArrayList(W.TruthDeclaration) = .empty;
-        defer merged.deinit(a);
-        try appendKeccakSecp(a, &merged, .{ n, 0, 0 }, 19, o);
-        var consumed: usize = 0;
-        var next: u32 = 1;
-        for (merged.items) |d| {
-            try std.testing.expectEqual(next, d.first_id);
-            try std.testing.expectEqual(base.items[consumed].logs[1], d.logs[1]);
-            const k = A.crypto.keccak.layout;
-            try k.validateGeometryFor(o.throughput().geometry(), d.calls, next, d.logs[0]);
-            _ = try k.admitRoster(&.{d.calls}, &.{});
-            if (d.logs[0] == 19) {
-                try std.testing.expectEqual(2 * cap, d.calls);
-                try std.testing.expectEqual(cap, base.items[consumed].calls);
-                try std.testing.expectEqual(cap, base.items[consumed + 1].calls);
-                consumed += 2;
-            } else {
-                try std.testing.expectEqualDeep(base.items[consumed], d);
+    var o = KeccakTruthOptions{ .v3 = true, .uniform_throughput = true, .coalesce_families = true };
+    const geometry = o.throughput().geometry();
+    const cap = keccakCapacity(geometry, 18);
+    const half = keccakCapacity(geometry, 17);
+    try std.testing.expect(keccakTruthCells(o.throughput(), 19) < 2 * keccakTruthCells(o.throughput(), 18));
+    for ([_]bool{ false, true }) |split| {
+        o.split_families = split;
+        for ([_]u32{ 0, 1, cap, cap + 1, cap + half - 1, cap + half, cap + half + 1, 2 * cap - 1, 2 * cap, 2 * cap + 1, 3 * cap + half + 1, 4 * cap + 5259, 11 * cap - 1 }) |n| {
+            const calls = [_]u32{n} ++ [_]u32{0} ** (ST.FAMILIES - 1);
+            const base = try truthsForServiceCounts(a, calls, o, 18);
+            defer a.free(base);
+            const merged = try truthsForServiceCounts(a, calls, o, 19);
+            defer a.free(merged);
+            var consumed: usize = 0;
+            var next: u32 = 1;
+            for (merged) |d| {
+                const first = base[consumed];
                 consumed += 1;
+                try std.testing.expectEqual(next, d.first_id);
+                try A.crypto.keccak.layout.validateGeometryFor(geometry, d.calls, next, d.logs[0]);
+                _ = try A.crypto.keccak.layout.admitRoster(&.{d.calls}, &.{});
+                if (consumed < base.len and (base[consumed].calls == cap or (split and base[consumed].logs[0] == 18))) {
+                    try std.testing.expectEqualDeep([2]u32{ 19, first.logs[1] }, d.logs);
+                    try std.testing.expectEqual(cap, first.calls);
+                    try std.testing.expectEqual(cap + base[consumed].calls, d.calls);
+                    consumed += 1;
+                } else try std.testing.expectEqualDeep(first, d);
+                next += d.calls;
             }
-            next += d.calls;
+            try std.testing.expectEqual(n + 1, next);
+            try std.testing.expectEqual(base.len, consumed);
+            try std.testing.expectEqual(base.len - n / (2 * cap) - @intFromBool(split and n % (2 * cap) > cap + half), merged.len);
         }
-        try std.testing.expectEqual(n + 1, next);
-        try std.testing.expectEqual(base.items.len, consumed);
-        try std.testing.expectEqual(base.items.len - n / (2 * cap), merged.items.len);
     }
-    var empty: std.ArrayList(W.TruthDeclaration) = .empty;
-    defer empty.deinit(a);
-    try std.testing.expectError(error.UnsupportedEthereumKeccakShardLog, appendKeccakSecp(a, &empty, .{ cap, 0, 0 }, 19, .{}));
-    try std.testing.expectError(error.UnsupportedEthereumKeccakShardLog, appendKeccakSecp(a, &empty, .{ cap, 0, 0 }, 20, o));
+    const pair = [_]u32{2 * cap} ++ [_]u32{0} ** (ST.FAMILIES - 1);
+    try std.testing.expectError(error.UnsupportedEthereumKeccakShardLog, truthsForServiceCounts(a, pair, .{}, 19));
+    try std.testing.expectError(error.UnsupportedEthereumKeccakShardLog, truthsForServiceCounts(a, pair, o, 20));
+    o.rung_bound = true;
+    try std.testing.expectError(error.UnsupportedEthereumKeccakShardLog, truthsForServiceCounts(a, pair, o, 19));
 }
 
 test "keccak truth plan sizes prefixes below the log18 bound without u15 wrap" {
     const calls: u32 = 3934;
-    const narrowed = @min(@as(u32, ((1 << 18) / 29) * 2), calls);
-    _ = narrowed;
-    try std.testing.expectEqual(@as(u32, 16), try A.crypto.keccak.layout.logSize(calls));
+    try std.testing.expectEqual(@as(u32, 16), try A.crypto.keccak.layout.logSize(@as(u32, @min(((1 << 18) / 29) * 2, calls))));
 }
 test "v3 keccak truth takes the throughput tables exactly where they commit fewer cells" {
     try std.testing.expectEqual(KeccakPolicy.triple_v2, keccakTruthPolicy(false, 18));

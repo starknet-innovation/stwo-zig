@@ -441,6 +441,12 @@ class ResidentBasket(unittest.TestCase):
         proof, directory, nodes = self.recursive_tree()
         snapshot = R.recursive_snapshot(proof, 2)
         self.assertEqual(len(snapshot["proof_sha256"]), 4)
+        self.assertEqual(snapshot["physical"], dict(leaf_proofs=2, fold_proofs=1, fold_arity=2,
+                                                   recursive_proof_bytes=13, root_bytes=4))
+        (directory / "leaf-000001.proof").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            R.recursive_snapshot(proof, 2)
+        (directory / "leaf-000001.proof").write_bytes(b"right")
         (directory / "root.proof").write_bytes(b"corrupted")
         with self.assertRaisesRegex(ValueError, "physical final node"):
             R.recursive_snapshot(proof, 2)
