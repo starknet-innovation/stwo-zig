@@ -2,10 +2,12 @@
 """RV64 M8 15-block benchmark: one command, the M3 basket, the final M8 path.
 
 Runs the live recursive service or compares pinned benchmark arms.
+The standalone cpu command requires neither the pod tree nor a GPU.
 
 Subcommands (run on the pod from /workspace/m3/src/<stream>, never wrapped in
 `flock gpu.lock`: the harness takes the GPU lock per service itself):
 
+  cpu       paired CPU production through recursive publication and fresh verification
   pin       freeze driver/receiver/CUDA image/addons into assets.json (sha256)
   check     inventory every input the basket needs (paths, sizes, sha256),
             report anything missing and how to regenerate it; no GPU
@@ -770,6 +772,12 @@ def arms_type(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='mode', required=True)
+    cpu = sub.add_parser('cpu', help='compare two CPU builds across all 15 full blocks')
+    cpu.add_argument('--workload', type=Path, required=True, help='guest, execution census and resource limits')
+    cpu.add_argument('--assets', type=Path, help='SHA-256 pinned base and candidate CPU executables')
+    cpu.add_argument('--rounds', type=positive_capacity, default=3, help='pairs per block')
+    cpu.add_argument('--check-only', action='store_true', help='check inputs and any supplied executables only')
+    cpu.add_argument('--out', type=Path, help='new evidence directory for both arms')
     p = sub.add_parser('pin', help='freeze the benchmark assets')
     p.add_argument('--runtime', type=Path, default=RUNTIME, help='frozen CUDA runtime (library/sparse/observer/guard)')
     for name in ('driver', 'receiver', 'addon', 'outer_fs'):
@@ -829,7 +837,12 @@ def main():
     t.add_argument('--out', required=True, type=Path)
     t.add_argument('--arms', type=arms_type)
     args = parser.parse_args()
-    if args.mode == 'pin':
+    if args.mode == 'cpu':
+        from scripts.rv64.rv64_m8_bench15_lib.cpu import run
+        if not args.check_only and (not args.assets or not args.out):
+            parser.error('cpu requires --assets and --out unless --check-only is selected')
+        run(args)
+    elif args.mode == 'pin':
         pin(args)
     elif args.mode == 'check':
         if check(args)['status'] != 'READY':

@@ -18,7 +18,7 @@ def use_grouped_verifier(resources, proof):
     return [worker["declaration"]["family"] for worker in truths[-3:]] == ["add", "sha256", "arith256_mod"]
 
 
-def receive_one(plan, block, proof, out_root, workers, *, grouped=None):
+def receive_one(plan, block, proof, out_root, workers, *, grouped=None, parked_cpu=False):
     job = next(j for j in plan["jobs"] if j["block"] == block)
     report = B.load(proof / "report.json")
     count = report["cpu_proofs"] + report["truth_proofs"]
@@ -49,10 +49,15 @@ def receive_one(plan, block, proof, out_root, workers, *, grouped=None):
                              "STWO_ZIG_RV64_SETUP_CACHE": "unset", "STWO_RV64_OUTER_PLAN_CLASS_STORE": "unset",
                              "STWO_RV64_FOLD_CLASS_CACHE": "0"}}
     try:
+        if parked_cpu:
+            verdict["store_present_during_receive"] = bool(plan.get("store") or "STWO_RV64_OUTER_PLAN_CLASS_STORE" in environment)
         if usage.get("exit_code") != 0:
             raise ValueError(f"receiver exit {usage.get('exit_code')}")
         received = B.load(out / "strict-receiver.stdout")
-        R.check_trial(report, received["native"], job, plan["profile"])
+        if parked_cpu:
+            R.check_parked_trial(report, received["native"], job, plan["profile"])
+        else:
+            R.check_trial(report, received["native"], job, plan["profile"])
         if received.get("accepted") is not True or received.get("completed_ethereum_block") is not True:
             raise ValueError("fresh recursive receiver rejected the complete statement")
         R.check_recursive_report(received["recursive"], count - (2 if grouped else 0), restored=True)

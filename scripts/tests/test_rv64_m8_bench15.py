@@ -37,6 +37,143 @@ def service(arm, role, warm_s, cold_s=None, status='ok', **extra):
 
 
 class BasketTests(unittest.TestCase):
+    def test_cpu_pair_reduces_repetitions_before_gas_and_latency_statistics(self):
+        from scripts.rv64.rv64_m8_bench15_lib import cpu
+        pins = cpu.statements()
+        self.assertEqual(15, len(pins))
+        samples = [dict(block=b, arm=arm, trial=i, prove_s=t, verify_s=4, verified_wall_s=t + 5)
+                   for b in pins for arm in ('base', 'candidate')
+                   for i, t in enumerate((3, 10, 2) if arm == 'base' else (2, 9, 1))]
+        result = cpu.summary(samples[::-1], 3)
+        self.assertEqual(result['mean']['gas'], 445399117 / 15)
+        self.assertEqual(result['median']['gas'], 22277128)
+        self.assertEqual(result['mean']['base_prove_s'], 3)
+        self.assertEqual(result['median']['candidate_prove_s'], 2)
+        self.assertEqual(result['median']['candidate_verified_wall_s'], 7)
+        for bad in (samples[1:], samples + samples[:1], samples[1:] + samples[1:2],
+                    samples[1:] + [dict(samples[0], block=0)], samples[1:] + [dict(samples[0], prove_s=0)]):
+            with self.assertRaises(ValueError):
+                cpu.summary(bad, 3)
+
+    def test_cpu_parked_receipt_is_not_a_resident_receipt(self):
+        from scripts.rv64 import rv64_resident_basket as resident
+        native = dict(completed_ethereum_block=True, output=[3], capture_source='in_process_execution',
+                      keccak_uniform_throughput=True, cpu_proofs=41, total_steps=101,
+                      retained_main=dict(parking_enabled=True, merkle_parking_enabled=True, total_bytes=11))
+        received = dict(accepted=True, completed_ethereum_block=True, security_profile='profile',
+                        total_steps=101, output=[3], cpu_proofs=41)
+        job = dict(segments=41, expected_output='03', terminal_instructions=101)
+        resident.check_parked_trial(native, received, job, 'profile')
+        with self.assertRaises(ValueError):
+            resident.check_trial(native, received, job, 'profile')
+        for bad in (dict(native, retained_main=None), dict(native, total_steps=100),
+                    dict(native, cpu_proofs=40), dict(native, completed_ethereum_block=False)):
+            with self.assertRaises(ValueError):
+                resident.check_parked_trial(bad, received, job, 'profile')
+
+    def test_cpu_recursion_rejects_restores_and_gpu_work(self):
+        from scripts.rv64.rv64_m8_bench15_lib.cpu import check_root
+        rec = dict(accepted=True, outer_backend='cpu', assignment_source='cpu_circuit_builder', leaf_proofs=3, fold_proofs=2,
+                   restored_leaves=0, restored_folds=0, gpu_new_leaf_proofs=0, gpu_new_fold_proofs=0)
+        result = dict(accepted=True, completed_ethereum_block=True, output=[3], recursive=rec)
+        check_root(result, '03', 3)
+        for key, value in (('accepted', False), ('outer_backend', 'cuda'), ('gpu_new_leaf_proofs', 1),
+                           ('leaf_proofs', 2), ('fold_proofs', 1),
+                           ('restored_folds', 1), ('assignment_source', 'gpu_original_circuit_dag')):
+            with self.assertRaises(ValueError):
+                check_root(dict(result, recursive=dict(rec, **{key: value})), '03', 3)
+        with self.assertRaises(ValueError):
+            check_root(result, '04', 3)
+
+    def test_cpu_subprocess_order_pins_and_fresh_receiver_failure(self):
+        from scripts.rv64.rv64_m8_bench15_lib import cpu
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('input', 'guest', 'base', 'candidate'):
+                (root / name).write_text(name)
+            files = {k: dict(binary=str(root / k), sha256=cpu.sha(root / k)) for k in cpu.ARMS}
+            config = dict(elf=str(root / 'guest'), elf_sha256=cpu.sha(root / 'guest'),
+                          input=str(root / 'input'), workers=2)
+            job = dict(config=config, resources=dict(fixed_setup_bytes=15), block=1234, segments=11,
+                       expected_output='03', terminal_instructions=101, input_sha256=cpu.sha(root / 'input'))
+            rec = dict(accepted=True, outer_backend='cpu', assignment_source='cpu_circuit_builder',
+                       leaf_proofs=13, fold_proofs=12,
+                       restored_leaves=0, restored_folds=0, gpu_new_leaf_proofs=0, gpu_new_fold_proofs=0)
+            accepted = dict(accepted=True, completed_ethereum_block=True, output=[3])
+            executions = []
+
+            def child(argv, case, name, env, cwd):
+                self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '')
+                self.assertEqual(env['STWO_RV64_GPU_PCS_HELPER'], '/bin/false')
+                executions.append(name)
+                if name == 'native':
+                    self.assertEqual(argv[0], files['candidate']['binary'])
+                    self.assertEqual(argv[3], 'produce-candidate')
+                    self.assertEqual((argv[5], argv[7]), ('-', '0'))
+                    proof = Path(argv[6])
+                    proof.mkdir()
+                    store = dict(parking_enabled=True, merkle_parking_enabled=True, total_bytes=15)
+                    cpu.write(proof / 'report.json', dict(accepted, capture_source='in_process_execution',
+                              keccak_uniform_throughput=True, cpu_proofs=11, truth_proofs=2,
+                              retained_main=store, total_steps=101))
+                elif name == 'recursion':
+                    self.assertEqual(argv[3], 'recurse-candidate')
+                    directory = Path(argv[5]) / 'recursion-om31'
+                    directory.mkdir()
+                    (directory / 'root.proof').write_bytes(b'unit test')
+                    cpu.write(case / 'recursion.stdout', dict(accepted, recursive=rec))
+                else:
+                    self.assertEqual(argv[3], files['base']['binary'])
+                    self.assertEqual(argv[6], 'verify-recursion-candidate')
+                    self.assertEqual(env['STWO_RV64_FOLD_CLASS_CACHE'], '0')
+                    restored = dict(rec, leaf_proofs=13, fold_proofs=12, restored_leaves=13, restored_folds=12)
+                    cpu.write(case / 'strict-receiver.stdout', dict(accepted, recursive=restored,
+                              native=dict(accepted, security_profile=cpu.PROFILE, total_steps=101, cpu_proofs=11)))
+                return dict(exit_code=0, wall_ns=100)
+
+            with patch.object(cpu.resident.B, 'measure', side_effect=child):
+                row = cpu.measure(root / 'a', job, files, 'candidate', 0)
+                self.assertEqual(executions, ['native', 'recursion', 'strict-receiver'])
+                self.assertTrue(row['receiver']['accepted'])
+                self.assertGreater(row['verified_wall_s'], row['prove_s'])
+                with patch.object(cpu, 'receive_one', return_value={'accepted': False}):
+                    with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                        cpu.measure(root / 'b', job, files, 'candidate', 1)
+                self.assertFalse((root / 'b/accepted.json').exists())
+                (root / 'input').write_text('tampered')
+                with self.assertRaisesRegex(RuntimeError, 'pinned asset changed'):
+                    cpu.measure(root / 'c', job, files, 'candidate', 2)
+                self.assertEqual(len(executions), 5)
+
+
+    def test_cpu_pair_order_and_publication_barrier(self):
+        from scripts.rv64.rv64_m8_bench15_lib import cpu
+        jobs = cpu.statements()
+        arms = {a: dict(commit=a) for a in cpu.ARMS}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cpu, 'workload', return_value=jobs), \
+                patch.object(cpu, 'executables', return_value=arms), patch.dict(cpu.os.environ, {}, clear=True), \
+                patch('builtins.print'):
+            path = Path(tmp)
+            args = argparse.Namespace(workload=Path(__file__), assets=path, rounds=2, out=path / 'run', check_only=False)
+            order = []
+
+            def sample(case, job, files, arm, trial):
+                order.append(arm)
+                return dict(block=job['block'], arm=arm, trial=trial, prove_s=2, verify_s=1, verified_wall_s=4)
+
+            with patch.object(cpu, 'measure', side_effect=sample):
+                cpu.run(args)
+            self.assertEqual(60, len(order))
+            self.assertEqual(['base', 'candidate', 'candidate', 'base'], order[:4])
+            self.assertEqual(order[:2][::-1], order[30:32])
+            self.assertIn('22,277,128', (args.out / 'cpu.md').read_text())
+            args.out = path / 'failed'
+            with patch.object(cpu, 'measure', side_effect=ValueError('rejected')), self.assertRaises(ValueError):
+                cpu.run(args)
+            self.assertTrue((args.out / 'failure.json').exists())
+            self.assertFalse((args.out / 'cpu.md').exists())
+            self.assertFalse((args.out / 'cpu.json').exists())
+
     def test_verified_request_cost_joins_only_the_matching_proof(self):
         row = service('gpu-native', 'headline', 5, run='retained', service_start_s=3, round=0)
         for ordinal, request in enumerate(row['requests']):
