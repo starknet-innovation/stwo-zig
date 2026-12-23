@@ -106,3 +106,16 @@ test "Keccak packed lookup preserves errors and noncanonical selector behavior" 
     for (skipped.chi) |n| total += n;
     try std.testing.expectEqual(23 * L.STATE, total);
 }
+
+test "Keccak packed zero multiplicity checks the second tile and allows retry" {
+    var t = try K.tables.Trace.init(a, .chi, &@as([8192]u64, @splat(0)));
+    defer t.deinit();
+    var channel = core.channel.blake2s.Blake2sChannel{};
+    const good = K.equations.Challenges.draw(&channel);
+    var bad = good;
+    bad.chi.offset = K.equations.Q.zero();
+    for (try K.tables.tupleAt(.triple_v2, .chi, 8191), good.chi.coefficients) |v, c| bad.chi.offset = bad.chi.offset.add(c.mulM31(v));
+    try std.testing.expectError(error.DivisionByZero, t.generateInteraction(bad));
+    try std.testing.expectEqual(0, t.interaction.len);
+    try std.testing.expectEqualDeep(K.equations.Q.zero(), try t.generateInteraction(good));
+}

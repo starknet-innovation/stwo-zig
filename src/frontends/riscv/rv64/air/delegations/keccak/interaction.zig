@@ -9,7 +9,7 @@ const L = @import("layout.zig");
 const E = @import("equations.zig");
 const T = @import("trace.zig");
 const physical = @import("../../witness.zig").physical;
-const tables = @import("stwo_riscv_precompiles").air.keccakf_tables;
+const Kind = @import("component.zig").Kind;
 const Indices = @import("packed_row.zig").Indices;
 const KT = @import("tables.zig");
 pub const Counts = @import("counts.zig").Counts;
@@ -35,33 +35,33 @@ fn generateImpl(trace: *T.Trace, ch: E.Challenges, options: Options, faults: wav
     try trace.validateMetadata();
     const n = trace.size();
     const workers = try waves.workerCount(n, options.pool);
-    // Tables and consumer share this exact qualified tuple encoding. Only the
-    // native witness recipe uses the dictionary; AIR/OODS equations are unchanged.
     const chi_rows = @as(usize, 1) << @intCast(policy.tableLog(.chi));
-    const xor5_rows = @as(usize, 1) << @intCast(policy.tableLog(.xor5));
-    const dictionary_size = chi_rows + xor5_rows;
-    const dictionary = try trace.allocator.alloc(Q, 2 * dictionary_size);
-    defer trace.allocator.free(dictionary);
-    const denominators = dictionary[0..dictionary_size];
-    const inverses = dictionary[dictionary_size..];
+    const size = chi_rows + (@as(usize, 1) << @intCast(policy.tableLog(.xor5)));
+    const inverses = try trace.allocator.alloc(Q, size);
+    defer trace.allocator.free(inverses);
     {
         var dictionary_stage = try engine.stage_profile.StageScope.begin(options.recorder, "keccak_interaction_dictionary", "Keccak inverse dictionary");
         defer dictionary_stage.end();
-        for ([_]tables.Kind{ .chi, .xor5 }) |kind| {
-            const offset: usize = if (kind == .chi) 0 else chi_rows;
-            const challenges = if (kind == .chi) ch.chi else ch.xor5;
-            for (denominators[offset..][0..(if (kind == .chi) chi_rows else xor5_rows)], 0..) |*value, i| {
-                const base = if (policy.throughputTables()) try KT.tupleAt(policy, if (kind == .chi) .chi else .xor5, i) else try tables.tupleAt(kind, i);
-                var tuple: [6]Q = undefined;
-                for (&tuple, base) |*v, b| v.* = Q.fromBase(b);
-                value.* = challenges.denominator(&tuple);
+        // The inverse dictionary survives the prefix waves. Only one tile
+        // of denominators is live. Check all rows, including unused ones.
+        const ones = [_]M{M.one()} ** 4096;
+        const scratch = try trace.allocator.alloc(Q, ones.len);
+        defer trace.allocator.free(scratch);
+        inline for ([_]Kind{ .chi, .xor5 }, .{ inverses[0..chi_rows], inverses[chi_rows..] }) |kind, output| {
+            const lookup = if (kind == .chi) ch.chi else ch.xor5;
+            var base: usize = 0;
+            while (base < output.len) : (base += scratch.len) {
+                const tile = scratch[0..@min(output.len - base, scratch.len)];
+                for (tile, base..) |*value, i| {
+                    value.* = lookup.offset;
+                    inline for (try KT.tupleAt(policy, kind, i), lookup.coefficients) |v, c| value.* = value.sub(c.mulM31(v));
+                }
+                try core.fields.qm31_norm_batch.invertScaledOwned(tile, output[base..][0..tile.len], ones[0..tile.len]);
             }
         }
-        try core.fields.batchInverseInPlace(Q, denominators, inverses);
     }
     const data = try trace.allocator.alloc(M, policy.interactionCount() * n);
     errdefer trace.allocator.free(data);
-    if (workers > 1) @import("../../native_output_pages.zig").prepare(data);
     const prepared = Prepared{ .trace = trace, .ch = ch, .inverses = inverses, .data = data, .batch_policy = policy };
     const sum = if (workers == 1) blk: {
         var stage = try engine.stage_profile.StageScope.begin(options.recorder, "keccak_interaction_prefix", "Keccak serial lookup prefix");
@@ -84,15 +84,35 @@ pub const Prepared = struct {
         }
         return sum;
     }
-    // Histograms and LogUp consume the same checked keys. Keep the event
-    // order and every prefix boundary, including the final partial batch.
+    pub fn fillPhysical(self: *const Prepared, start: usize, end: usize, offsets: []Q) !void {
+        const log = self.trace.log_size;
+        switch (self.batch_policy) {
+            inline else => |policy| for (start..end) |r| {
+                const logical = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, log), log);
+                var sum = Q.zero();
+                try self.fillRow(policy, logical, &sum);
+                offsets[logical] = sum;
+            },
+        }
+    }
+    // Preserve every batch boundary, including the partial final group.
     fn fillRow(self: *const Prepared, comptime policy: E.BatchPolicy, logical: usize, sum: *Q) !void {
         const width = comptime policy.width();
         const n = self.trace.size();
         const r = physical(logical, self.trace.log_size);
+        if (logical >= self.trace.metadata.len) {
+            for (0..policy.batches()) |batch| store(self.data, n, r, batch, sum.*);
+            return;
+        }
         var fixed: [L.FIXED]M = undefined;
         for (&fixed, 0..) |*v, c| v.* = self.trace.fixed[c * n + r];
-        const main = try self.trace.metadataRow(logical);
+        // A round only needs header bits and packed keys. Expand the
+        // expensive state columns exclusively for active IO below.
+        const current = &self.trace.metadata[logical];
+        if (current.flags > 3 or current.id >= core.fields.m31.Modulus) return error.InvalidKeccakMetadata;
+        var main: [L.MAIN]M = undefined;
+        main[L.ACTIVE_A] = M.fromCanonical(current.flags & 1);
+        main[L.ACTIVE_B] = M.fromCanonical(current.flags >> 1);
         const state = main[0..L.STATE];
         var row = E.RowFor(M){ .main = &main, .fixed = &fixed, .state_minus_two = state, .state_minus_one = state, .state_plus_one = state, .state_plus_two = state };
         const round = E.roundActiveFor(M, row);
@@ -101,45 +121,44 @@ pub const Prepared = struct {
             var keys: Indices(policy.throughputTables()) = undefined;
             try keys.fill(self.trace, logical, fixed[2..26]);
             for (0..policy.roundBatches()) |batch| {
-                for (0..width) |i| {
+                // A batch shares one round weight. Four canonical limbs
+                // sum to less than 2^33, so reduce once per stored prefix.
+                var accum: [4]u64 = @splat(0);
+                inline for (0..width) |i| {
                     const event = width * batch + i;
-                    if (event >= policy.lookups()) continue;
-                    const index = if (event < policy.chiLookups()) keys.chi[event] else chi_rows + keys.xor5[event - policy.chiLookups()];
-                    const inverse = self.inverses[index];
-                    sum.* = sum.*.sub(if (round.isOne()) inverse else inverse.mulM31(round));
+                    if (event < policy.lookups()) {
+                        const index = if (event < policy.chiLookups()) keys.chi[event] else chi_rows + keys.xor5[event - policy.chiLookups()];
+                        inline for (&accum, self.inverses[index].toM31Array()) |*v, x| v.* += x.v;
+                    }
                 }
+                const delta = Q.fromM31(M.fromU64(accum[0]), M.fromU64(accum[1]), M.fromU64(accum[2]), M.fromU64(accum[3]));
+                sum.* = sum.sub(if (round.isOne()) delta else delta.mulM31(round));
                 store(self.data, n, r, batch, sum.*);
             }
         } else for (0..policy.roundBatches()) |batch| store(self.data, n, r, batch, sum.*);
-        // Evaluate IO directly in M31. Use the AIR's own accessors for
-        // both layouts, including the split A/B weights of the 27-row slot.
+        // Each IO plane shares one AIR weight (two planes at R27).
         const split = comptime policy.geometry() == .pair27;
         const entries = comptime policy.ioLookups();
-        var weights: [entries]M = undefined;
-        var any = false;
-        for (&weights, 0..) |*w, entry| {
-            w.* = if (split) E.ioActiveR27For(M, row, entry) else E.ioActiveFor(M, row);
-            any = any or !w.isZero();
-        }
+        const weight_a = if (split) E.ioActiveR27For(M, row, 0) else E.ioActiveFor(M, row);
+        const weight_b = if (split) E.ioActiveR27For(M, row, L.IO_LANES) else weight_a;
+        const any = !weight_a.isZero() or !weight_b.isZero();
         var inverses: [entries]Q = undefined;
         if (any) {
+            main = try current.expand();
             const previous = if (split) try self.trace.metadataRow((logical + n - 1) % n) else {};
             if (split) row.state_minus_one = previous[0..L.STATE];
             var denominators: [entries]Q = undefined;
-            for (&denominators, 0..) |*d, i| {
-                if (weights[i].isZero()) {
-                    d.* = Q.one();
-                    continue;
-                }
-                const tuple = if (split) E.ioTupleR27For(M, row, i) else E.ioTupleFor(M, row, i);
-                d.* = self.ch.io.denominatorBase(&tuple);
+            var weights: [entries]M = undefined;
+            for (&denominators, &weights, 0..) |*d, *w, i| {
+                w.* = if (i < L.IO_LANES) weight_a else weight_b;
+                d.* = if (w.isZero()) Q.one() else self.ch.io.denominatorBase(&if (split) E.ioTupleR27For(M, row, i) else E.ioTupleFor(M, row, i));
             }
-            try core.fields.batchInverseInPlace(Q, &denominators, &inverses);
+            try core.fields.qm31_norm_batch.invertScaledOwned(&denominators, &inverses, &weights);
         }
         for (0..policy.ioBatches()) |batch| {
             const start = batch * width;
-            if (any) for (start..@min(start + width, entries)) |i| {
-                sum.* = sum.*.add(inverses[i].mulM31(weights[i]));
+            if (any) for (inverses[start..@min(start + width, entries)]) |term| {
+                sum.* = sum.add(term);
             };
             store(self.data, n, r, policy.roundBatches() + batch, sum.*);
         }

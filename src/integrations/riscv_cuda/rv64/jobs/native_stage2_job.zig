@@ -222,8 +222,8 @@ pub const Stage2Job = struct {
         try c.composition.stage(s);
         try c.composition.bindPcsTables(c.pcs);
         self.inter_inputs = try self.a.alloc(C.Input, c.inter.shapes.len);
-        @memset(self.inter_inputs, .{ .device = @ptrFromInt(@alignOf(u32)) });
-        try c.inter.stage(s, self.inter_inputs);
+        @memset(self.inter_inputs, .{});
+        try c.inter.stageDevice(s, self.inter_inputs.len);
         self.pinned = try s.pinned(@intCast(c.pcs.ingressWords()));
     }
 

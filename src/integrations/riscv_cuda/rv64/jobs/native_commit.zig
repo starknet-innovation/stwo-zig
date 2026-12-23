@@ -188,16 +188,10 @@ pub const CommitPlan = struct {
     }
     pub fn stage(self: *CommitPlan, s: *api.Stager, inputs: []const Input) !void {
         try self.stageDevice(s, inputs.len);
-        var host_words: usize = 0;
-        for (inputs, self.shapes, self.host_offsets) |input, shape, *offset| {
-            offset.* = host_words;
-            if (input.device != null) continue;
-            if (input.host.len != @as(usize, 1) << @intCast(shape.log_size)) return error.InvalidTraceCommitInput;
-            host_words += input.host.len;
-        }
+        const host_words = try Copies.hostWords(inputs, self.shapes, self.host_offsets, error.InvalidTraceCommitInput);
         if (host_words != 0) {
             const staged = try s.alloc(host_words);
-            for (inputs, self.host_offsets) |input, offset| if (input.device == null) try s.upload(try staged.slice(offset, input.host.len), input.host);
+            try Copies.uploadHost(s, staged, inputs, self.host_offsets);
             self.host_staged = staged;
         }
     }
@@ -531,13 +525,14 @@ test "compact and addressed LDE share a single staged log vector" {
         host: [14]u32 = undefined,
         device: [14]u32 = undefined,
         uploads: usize = 0,
-        fn alloc(self: *@This(), n: usize) !api.DeviceBuffer {
+        pub fn alloc(self: *@This(), n: usize) !api.DeviceBuffer {
             return .{ .ptr = &self.device, .words = n };
         }
-        fn pinned(self: *@This(), n: usize) ![]u32 {
+        pub fn pinned(self: *@This(), n: usize) ![]u32 {
+            if (n > self.host.len) return error.JobFootprintExceedsPinned;
             return self.host[0..n];
         }
-        fn upload(self: *@This(), dst: api.DeviceBuffer, src: []const u32) !void {
+        pub fn upload(self: *@This(), dst: api.DeviceBuffer, src: []const u32) !void {
             @memcpy(dst.ptr[0..dst.words], src);
             self.uploads += 1;
         }
@@ -552,6 +547,14 @@ test "compact and addressed LDE share a single staged log vector" {
         try std.testing.expectEqualSlices(u32, &.{ 3, 5 }, logs.ptr[0..logs.words]);
         if (beta > 1) try std.testing.expect(logs.ptr == plan.descriptors_device.?.ptr + 12);
     };
+    var s = Stage{ .placement = .top };
+    const mixed = [_]Input{ .{ .host = &.{ 4, 1 } }, .{ .device = &s.device }, .{ .host = &.{ 5, 9 } } };
+    var offsets: [3]usize = undefined;
+    const n = try Copies.hostWords(&mixed, &[_]u32{ 1, 2, 1 }, &offsets, error.InvalidTraceCommitInput);
+    try Copies.uploadHost(&s, try s.alloc(n), &mixed, &offsets);
+    try std.testing.expectEqualSlices(u32, &.{ 4, 1, 5, 9 }, s.device[0..n]);
+    try std.testing.expectEqual(1, s.uploads);
+    try std.testing.expectError(error.InvalidTraceCommitInput, Copies.hostWords(&mixed, &[_]u32{ 1, 2, 2 }, &offsets, error.InvalidTraceCommitInput));
 }
 
 test "beta 2 descriptors address coefficients and evaluations from the lower buffer per placement" {

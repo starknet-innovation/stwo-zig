@@ -45,24 +45,21 @@ pub const Trace = struct {
         return buildPolicy(a, .{ .owned = a }, kind, policy, counts);
     }
     pub fn initWithMainAllocator(a: std.mem.Allocator, main_allocator: std.mem.Allocator, kind: C.Kind, counts: []const u64) !Trace {
-        return build(a, .{ .owned = main_allocator }, kind, counts);
+        return buildPolicy(a, .{ .owned = main_allocator }, kind, .triple_v2, counts);
     }
     pub fn initWithMainBuffer(a: std.mem.Allocator, kind: C.Kind, counts: []const u64, main: []M) !Trace {
-        return build(a, .{ .borrowed = main }, kind, counts);
-    }
-    fn build(a: std.mem.Allocator, storage: Storage.Buffer, kind: C.Kind, counts: []const u64) !Trace {
-        return buildPolicy(a, storage, kind, .triple_v2, counts);
+        return buildPolicy(a, .{ .borrowed = main }, kind, .triple_v2, counts);
     }
     fn buildPolicy(a: std.mem.Allocator, storage: Storage.Buffer, kind: C.Kind, policy: Policy, counts: []const u64) !Trace {
         if (kind == .permutation or policy == .quartet_v3) return error.InvalidKeccakTable;
         const log = policy.tableLog(tableOf(kind));
         const n = @as(usize, 1) << @intCast(log);
         if (counts.len != n) return error.InvalidKeccakTableCounts;
+        const valid = semanticRows(policy, kind);
         var total: u64 = 0;
         for (counts, 0..) |count, i| {
             total = try std.math.add(u64, total, count);
-            if (total >= core.fields.m31.Modulus) return error.InvalidKeccakTableCounts;
-            if (count != 0 and i >= semanticRows(policy, kind)) return error.InvalidKeccakTableCounts;
+            if (total >= core.fields.m31.Modulus or (count != 0 and i >= valid)) return error.InvalidKeccakTableCounts;
         }
         try storage.validate(n);
         if (storage == .borrowed) try Storage.exclude(&.{.{ .values = storage.borrowed, .cells = n }}, std.mem.sliceAsBytes(counts));
@@ -122,31 +119,28 @@ pub const Trace = struct {
         const data = try self.allocator.alloc(M, 4 * n);
         errdefer self.allocator.free(data);
         const ch = if (self.kind == .chi) challenges.chi else challenges.xor5;
-        if (self.policy.throughputTables()) {
-            // 2^21 rows: one batched inversion; same prefix as the serial loop.
-            const work = try self.allocator.alloc(Q, 2 * n);
-            defer self.allocator.free(work);
-            for (work[0..n], 0..) |*value, i| {
-                const r = physical(i, self.log_size);
-                var tuple: [6]Q = undefined;
-                for (&tuple, 0..) |*v, c| v.* = Q.fromBase(self.fixed[c * n + r]);
-                value.* = ch.denominator(&tuple);
-            }
-            try core.fields.batchInverseInPlace(Q, work[0..n], work[n..]);
-            var total = Q.zero();
-            for (work[n..], 0..) |inverse, i| {
-                total = total.add(inverse.mulM31(M.fromCanonical(self.multiplicities[i])));
-                I.store(data, n, physical(i, self.log_size), 0, total);
-            }
-            self.interaction = data;
-            return total;
-        }
+        // Fuse the multiplicity into the inversion. Tile boundaries never
+        // reset the logical prefix. Zero weights still check the denominator.
+        var scales: [4096]M = undefined;
+        const work = try self.allocator.alloc(Q, 2 * @as(usize, @min(n, scales.len)));
+        defer self.allocator.free(work);
         var sum = Q.zero();
+        var base: usize = 0;
+        while (base < n) : (base += scales.len) {
+            const len: usize = @min(n - base, scales.len);
+            for (work[0..len], scales[0..len], base..) |*d, *weight, r| {
+                const i = core.utils.circleDomainIndexToCosetIndex(core.utils.bitReverseIndex(r, self.log_size), self.log_size);
+                d.* = ch.offset;
+                inline for (ch.coefficients, 0..) |coefficient, c| d.* = d.sub(coefficient.mulM31(self.fixed[c * n + r]));
+                weight.* = M.fromCanonical(self.multiplicities[i]);
+            }
+            const terms = work[len..][0..len];
+            try core.fields.qm31_norm_batch.invertScaledOwned(work[0..len], terms, scales[0..len]);
+            for (terms, base..) |term, r| I.store(data, n, r, 0, term);
+        }
         for (0..n) |i| {
             const r = physical(i, self.log_size);
-            var tuple: [6]Q = undefined;
-            for (&tuple, 0..) |*v, c| v.* = Q.fromBase(self.fixed[c * n + r]);
-            sum = sum.add((try ch.denominator(&tuple).inv()).mulM31(M.fromCanonical(self.multiplicities[i])));
+            sum = sum.add(Q.fromM31(data[r], data[n + r], data[2 * n + r], data[3 * n + r]));
             I.store(data, n, r, 0, sum);
         }
         self.interaction = data;

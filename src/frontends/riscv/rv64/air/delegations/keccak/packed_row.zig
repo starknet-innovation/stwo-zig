@@ -105,20 +105,6 @@ fn bits(x: u64) V {
     return @select(u8, @as(@Vector(64, bool), @bitCast(x)), @as(V, @splat(1)), @as(V, @splat(0)));
 }
 
-// Generate the expected outputs and verify the inverse encoding against
-// every canonical table entry. No allocation or table generation at runtime.
-fn rowOutputs(comptime kind: tables.Kind) [tables.size(kind)]u8 {
-    @setEvalBranchQuota(14_000_000);
-    var outputs: [tables.size(kind)]u8 = undefined;
-    for (&outputs, 0..) |*expected, i| {
-        const t = tables.tupleAt(kind, i) catch unreachable;
-        if ((tables.index(kind, &t) catch unreachable) != i) @compileError("Keccak table encoding changed");
-        expected.* = @intCast(t[if (kind == .chi) 4 else 5].v);
-    }
-    return outputs;
-}
-const chiOutput = rowOutputs(.chi);
-const parityOutput = rowOutputs(.xor5);
 fn oneRound(selectors: *const [24]M) ?usize {
     var which: ?usize = null;
     for (selectors, 0..) |s, i| {
@@ -147,16 +133,17 @@ fn fillPacked(comptime throughput: bool, cur: *const PackedRow, next: *const Pac
         for (0..5) |x| {
             const lane = A.laneIndex(x, y);
             if (throughput) wide |= @as(@Vector(64, u32), @intCast(d[x])) << @splat(@intCast(4 * x));
-            const expected: [64]u8 = bits(next.state_a[lane]) | (bits(next.state_b[lane]) << @splat(3));
-            const U = @Vector(64, u16);
-            var keys: U = @as(U, @intCast(d[x])) | (@as(U, @intCast(d[(x + 1) % 5])) << @splat(4)) |
-                (@as(U, @intCast(d[(x + 2) % 5])) << @splat(8));
-            if (lane == 0) keys |= @as(U, @intCast(bits(A.round_constants[round]))) << @splat(12);
-            const indices: [64]u16 = keys;
-            for (indices, expected, 0..) |i, out, z| {
-                if (chiOutput[i] != out) return error.InvalidTuple;
-                // The compact event varies x first, then z, then y.
-                if (!throughput) result.chi[(64 * y + z) * 5 + x] = i;
+            const iota: V = if (lane == 0) bits(A.round_constants[round]) else @splat(0);
+            // Bits 0 and 2 are the two independent theta parities. Check all
+            // 64 successors together, including the iota bit on both planes.
+            const chi = (d[x] ^ (~d[(x + 1) % 5] & d[(x + 2) % 5]) ^ (iota * @as(V, @splat(5)))) & @as(V, @splat(5));
+            const expected = bits(next.state_a[lane]) | (bits(next.state_b[lane]) << @splat(2));
+            if (@reduce(.Or, chi != expected)) return error.InvalidTuple;
+            if (!throughput) {
+                const U = @Vector(64, u16);
+                const indices: [64]u16 = @as(U, @intCast(d[x])) | (@as(U, @intCast(d[(x + 1) % 5])) << @splat(4)) |
+                    (@as(U, @intCast(d[(x + 2) % 5])) << @splat(8)) | (@as(U, @intCast(iota)) << @splat(12));
+                for (indices, 0..) |i, z| result.chi[(64 * y + z) * 5 + x] = i;
             }
         }
         if (throughput) {
@@ -168,20 +155,19 @@ fn fillPacked(comptime throughput: bool, cur: *const PackedRow, next: *const Pac
     var sums: [A.geometry.xor5_batch * A.geometry.xor5_lookups_per_round]u8 = @splat(0);
     for (0..5) |x| {
         var total: V = @splat(0);
+        var parity: @Vector(2, u64) = @splat(0);
         const U = @Vector(64, u16);
         var keys: U = @splat(0);
         inline for (0..5) |y| {
             const lane = A.laneIndex(x, y);
+            parity ^= @Vector(2, u64){ cur.state_a[lane], cur.state_b[lane] };
             if (throughput) total += bits(cur.state_a[lane]) + bits(cur.state_b[lane]) * @as(V, @splat(6));
             const digits = bits(cur.state_a[lane]) | (bits(cur.state_b[lane]) << @splat(1));
             keys |= @as(U, @intCast(digits)) << @splat(2 * y);
         }
         const indices: [64]u16 = keys;
         if (throughput) sums[64 * x ..][0..64].* = total else result.xor5[64 * x ..][0..64].* = indices;
-        const expected: [64]u8 = bits(cur.parity_a[x]) | (bits(cur.parity_b[x]) << @splat(3));
-        for (indices, expected) |i, out| {
-            if (parityOutput[i] != out) return error.InvalidTuple;
-        }
+        if (parity[0] != cur.parity_a[x] or parity[1] != cur.parity_b[x]) return error.InvalidTuple;
     }
     if (throughput) {
         for (&result.xor5, 0..) |*index, j| {

@@ -1,5 +1,35 @@
 //! Private ingress batching. A run never gains authority from adjacency alone.
 const std = @import("std");
+pub fn hostWords(inputs: anytype, shapes: anytype, offsets: []usize, comptime invalid: anyerror) !usize {
+    var words: usize = 0;
+    for (inputs, shapes, offsets) |input, shape, *offset| {
+        offset.* = words;
+        if (input.device != null) continue;
+        const log = if (@TypeOf(shape) == u32) shape else shape.log_size;
+        if (input.host.len != @as(usize, 1) << @intCast(log)) return invalid;
+        words = try std.math.add(usize, words, input.host.len);
+    }
+    return words;
+}
+/// Batch at column boundaries in one job-owned slab. Keep large uploads
+/// streaming and preserve the original path for already pinned inputs.
+pub fn uploadHost(s: anytype, dst: anytype, inputs: anytype, offsets: []const usize) !void {
+    const host = s.pinned(dst.words) catch |err| {
+        if (err != error.JobFootprintExceedsPinned) return err;
+        for (inputs, offsets) |input, at| if (input.device == null) try s.upload(try dst.slice(at, input.host.len), input.host);
+        return;
+    };
+    var start: usize = 0;
+    for (inputs, offsets) |input, at| {
+        if (input.device != null) continue;
+        const end = at + input.host.len;
+        @memcpy(host[at..end], input.host);
+        if (end == host.len or end - start >= 8 * 1024 * 1024) {
+            try s.upload(try dst.slice(start, end - start), host[start..end]);
+            start = end;
+        }
+    }
+}
 pub const Copy = *const fn (*anyopaque, *anyopaque, *const anyopaque, usize) callconv(.c) c_int;
 pub const Validate = *const fn (*anyopaque, *const anyopaque, usize) callconv(.c) c_int;
 pub const Runs = struct {
@@ -19,20 +49,16 @@ pub const Runs = struct {
         const send = try std.math.add(usize, s, bytes);
         if (self.pending) |run| {
             if (self.validate) |validate| {
-                if (try std.math.add(usize, run.dst, run.bytes) == d and
-                    try std.math.add(usize, run.src, run.bytes) == s and
-                    (dend <= run.src or send <= run.dst))
-                {
+                const adjacent = try std.math.add(usize, run.dst, run.bytes) == d and try std.math.add(usize, run.src, run.bytes) == s;
+                if (adjacent and (dend <= run.src or send <= run.dst)) {
                     const total = try std.math.add(usize, run.bytes, bytes);
-                    const source_status = validate(self.ctx, @ptrFromInt(run.src), total);
-                    if (source_status != 0 and source_status != 17) return error.CudaEnqueueFailed;
-                    if (source_status == 0) {
-                        const destination_status = validate(self.ctx, @ptrFromInt(run.dst), total);
-                        if (destination_status != 0 and destination_status != 17) return error.CudaEnqueueFailed;
-                        if (destination_status == 0) {
-                            self.pending.?.bytes = total;
-                            return;
-                        }
+                    for ([_]usize{ run.src, run.dst }) |at| switch (validate(self.ctx, @ptrFromInt(at), total)) {
+                        0 => continue,
+                        17 => break, // the union crosses an allocation
+                        else => return error.CudaEnqueueFailed,
+                    } else {
+                        self.pending.?.bytes = total;
+                        return;
                     }
                 }
             }
