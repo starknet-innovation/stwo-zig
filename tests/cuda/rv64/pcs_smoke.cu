@@ -25,10 +25,10 @@ static void same(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b,
         throw std::runtime_error(std::string("OM31 PCS mismatch: ") + label);
     }
 }
-static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulate) {
+static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulate, uint32_t pad) {
     Owner o(0);
     const uint32_t result_count = count >> steps;
-    const auto input = o.plane(count + 3, 8), output = o.plane(result_count + 5, 8),
+    const auto input = o.plane(count + pad, 8), output = o.plane(result_count + 5, 8),
                twiddles = o.plane(2 * count + 16, 1), alpha = o.plane(1, 8);
     std::vector<uint32_t> in(input.stride * 8, guard), out(output.stride * 8, guard),
         tw(twiddles.stride), av(8);
@@ -114,10 +114,10 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
     CHECK(stwo_exec_context_dependency_release(o.ctx, &ready));
     o.close();
 }
-static void leaves(uint32_t count, uint32_t log, bool prefixed) {
+static void leaves(uint32_t count, uint32_t log, bool prefixed, uint32_t pad) {
     Owner o(0);
     const uint32_t n = count >> log;
-    const auto input = o.plane(count + 3, 8), output = o.plane(8 * n + 8, 1);
+    const auto input = o.plane(count + pad, 8), output = o.plane(8 * n + 8, 1);
     std::vector<uint32_t> in(input.stride * 8, guard), out(output.stride, guard);
     for (uint32_t i = 0; i < count; ++i)
         store(in.data(), input.stride, i, random_value(99 + i));
@@ -152,17 +152,20 @@ int main() {
         uint32_t cases = 0;
         for (uint32_t log : {1, 2, 3, 4, 5, 8, 10, 16}) {
             const uint32_t count = 1u << log;
-            for (uint32_t s = 1; s <= std::min(4u, log); ++s) {
-                exercise(count, s, false, false);
-                exercise(count, s, true, false);
-                cases += 2;
-            }
-            exercise(count, 1, true, true);
-            ++cases;
-            for (uint32_t l = 0; l <= std::min(4u, log); ++l) {
-                leaves(count, l, false);
-                leaves(count, l, true);
-                cases += 2;
+            // Exercise the vector path and the odd-stride fallback with guards.
+            for (uint32_t pad : {3u, 4u}) {
+                for (uint32_t s = 1; s <= std::min(4u, log); ++s) {
+                    exercise(count, s, false, false, pad);
+                    exercise(count, s, true, false, pad);
+                    cases += 2;
+                }
+                exercise(count, 1, true, true, pad);
+                ++cases;
+                for (uint32_t l = 0; l <= std::min(4u, log); ++l) {
+                    leaves(count, l, false, pad);
+                    leaves(count, l, true, pad);
+                    cases += 2;
+                }
             }
         }
         std::printf("{\"schema\":\"rv64-om31-pcs-smoke-v1\",\"cases\":%u,\"fold_steps\":[1,2,3,4],"

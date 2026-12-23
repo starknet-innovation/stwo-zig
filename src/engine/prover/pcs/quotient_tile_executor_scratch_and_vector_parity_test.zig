@@ -19,7 +19,6 @@ const MAX_SCRATCH_BYTES_PER_WORKER = Owner.MAX_SCRATCH_BYTES_PER_WORKER;
 const Scratch = Owner.Scratch;
 const rowCapacityForBatchCount = Owner.rowCapacityForBatchCount;
 const accumulateLiftedRuns = Owner.accumulateLiftedRuns;
-const finalizeGroupVec4 = Owner.finalizeGroupVec4;
 
 test "quotient tile scratch is bounded and rejects overflowing geometry" {
     var scratch = try Scratch.init(std.testing.allocator, 3, tile_sink.DEFAULT_TILE_ROWS);
@@ -73,7 +72,7 @@ test "lifted run accumulation matches scalar lifting across boundaries" {
     }
 }
 
-test "packed finalize matches scalar finalizeRowQuotients for all batch counts" {
+pub fn checkFinalizer(comptime F: type) !void {
     const allocator = std.testing.allocator;
     var rng_state: u64 = 0x9e3779b97f4a7c15;
     const nextM31 = struct {
@@ -103,7 +102,7 @@ test "packed finalize matches scalar finalizeRowQuotients for all batch counts" 
             };
         }
 
-        const row_capacity: usize = 8;
+        const row_capacity = 2 * F.lanes;
         var scratch = try Scratch.init(allocator, batch_count, row_capacity);
         defer scratch.deinit(allocator);
         for (scratch.numerators) |*v| v.* = nextM31(&rng_state);
@@ -127,14 +126,14 @@ test "packed finalize matches scalar finalizeRowQuotients for all batch counts" 
             }
         }
 
-        for ([_]usize{ 0, 4 }) |row| {
-            const packed_q = finalizeGroupVec4(
+        for ([_]usize{ 0, F.lanes }) |row| {
+            const packed_q = F.eval(
                 &constants,
-                m31.loadVec4(ys[row..].ptr),
+                F.load(ys[row..].ptr),
                 &scratch,
                 row,
             );
-            inline for (0..m31.VEC_WIDTH) |lane| {
+            inline for (0..F.lanes) |lane| {
                 var numerators: [3]QM31 = undefined;
                 for (0..batch_count) |batch| {
                     numerators[batch] = QM31.fromM31(

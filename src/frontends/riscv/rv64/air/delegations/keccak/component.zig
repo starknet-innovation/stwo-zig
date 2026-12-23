@@ -49,7 +49,7 @@ pub fn ComponentFor(comptime Lane: type) type {
         pub fn asProverComponent(self: *const Self) cp.ComponentProver {
             var result = Adapter.asProverComponent(self);
             result.domain_parallel_evaluator = evaluateParallelErased;
-            result.pool_exclusive_domain = self.kind == .permutation;
+            result.pool_exclusive_domain = self.kind == .permutation or self.log_size >= 17;
             return result;
         }
         pub fn asVerifierComponent(self: *const Self) air.Component {
@@ -64,12 +64,8 @@ pub fn ComponentFor(comptime Lane: type) type {
             if (self.policy == .quartet_v3) return error.InvalidKeccakPolicy;
             return self.parameters().validate();
         }
-        pub fn fixedCount(self: *const Self) usize {
-            return if (self.kind == .permutation) L.FIXED else 7;
-        }
-        pub fn mainCount(self: *const Self) usize {
-            return if (self.kind == .permutation) L.MAIN else 1;
-        }
+        pub const fixedCount = Geometry(Self, L).fixedCount;
+        pub const mainCount = Geometry(Self, L).mainCount;
         pub fn interactionCount(self: *const Self) usize {
             return if (self.kind == .permutation) self.policy.interactionCount() else 4;
         }
@@ -80,24 +76,14 @@ pub fn ComponentFor(comptime Lane: type) type {
             if (comptime V.isExternalLane(Lane)) return .{ .calls = self.calls, .first_id = self.first_call_id, .nonempty = self.calls_nonzero orelse return error.MissingRv64LaneFlag };
             return .{ .calls = self.calls, .first_id = self.first_call_id };
         }
-        pub fn maxConstraintLogDegreeBound(self: *const Self) u32 {
-            return self.parameters().maxConstraintLogDegreeBound();
-        }
-        pub fn compositionLogSplit(self: *const Self) u32 {
-            return self.parameters().compositionLogSplit();
-        }
+        pub const maxConstraintLogDegreeBound = Geometry(Self, L).maxConstraintLogDegreeBound;
+        pub const compositionLogSplit = Geometry(Self, L).compositionLogSplit;
         pub fn constraintDegreeBound(self: *const Self, index: usize) !u8 {
             return self.parameters().constraintDegreeBound(index);
         }
-        pub fn traceLogDegreeBounds(self: *const Self, a: std.mem.Allocator) !air.TraceLogDegreeBounds {
-            return self.parameters().traceLogDegreeBounds(a);
-        }
-        pub fn preprocessedColumnIndices(self: *const Self, a: std.mem.Allocator) ![]usize {
-            return self.parameters().preprocessedColumnIndices(a);
-        }
-        pub fn maskPoints(self: *const Self, a: std.mem.Allocator, point: Point, global_log: u32) !air.MaskPoints {
-            return self.parameters().maskPoints(a, point, global_log);
-        }
+        pub const traceLogDegreeBounds = Geometry(Self, L).traceLogDegreeBounds;
+        pub const preprocessedColumnIndices = Geometry(Self, L).preprocessedColumnIndices;
+        pub const maskPoints = Geometry(Self, L).maskPoints;
         pub fn evaluateConstraintQuotientsAtPoint(self: *const Self, point: Point, mask: *const air.MaskValues, accumulator: *core.air.accumulation.PointEvaluationAccumulator, global_log: u32) !void {
             var sink = Sink{ .values = null, .accumulator = accumulator };
             self.evaluateQuotientsAtPointFor(Q, point, global_log, lane.NativeMasks{ .values = mask }, &sink) catch |err| return if (err == error.InvalidRv64MaskShape) error.InvalidKeccakMaskShape else err;
@@ -185,74 +171,25 @@ pub const Parameters = struct {
             .xor5 => if (self.log_size != self.policy.tableLog(.xor5) or self.calls != 0) return error.InvalidKeccakComponentGeometry,
         }
     }
-    pub fn fixedCount(self: *const Parameters) usize {
-        return if (self.kind == .permutation) L.FIXED else 7;
-    }
-    pub fn mainCount(self: *const Parameters) usize {
-        return if (self.kind == .permutation) L.MAIN else 1;
-    }
+    pub const fixedCount = Geometry(Parameters, L).fixedCount;
+    pub const mainCount = Geometry(Parameters, L).mainCount;
     pub fn interactionCount(self: *const Parameters) usize {
         return if (self.kind == .permutation) 4 * self.batches else 4;
     }
     pub fn nConstraints(self: *const Parameters) usize {
         return if (self.kind == .permutation) L.DIRECT + self.batches else 1;
     }
-    pub fn maxConstraintLogDegreeBound(self: *const Parameters) u32 {
-        return self.log_size + 2;
-    }
-    pub fn compositionLogSplit(_: *const Parameters) u32 {
-        return 2;
-    }
+    pub const maxConstraintLogDegreeBound = Geometry(Parameters, L).maxConstraintLogDegreeBound;
+    pub const compositionLogSplit = Geometry(Parameters, L).compositionLogSplit;
     pub fn constraintDegreeBound(self: *const Parameters, index: usize) !u8 {
         if (index >= self.nConstraints()) return error.InvalidConstraintIndex;
         if (self.kind != .permutation) return 2;
         return if (index < L.DIRECT) 4 else self.lookup_degree;
     }
-    pub fn traceLogDegreeBounds(self: *const Parameters, a: std.mem.Allocator) !air.TraceLogDegreeBounds {
-        try self.validate();
-        const fixed = try points.emptyOrFilledLogs(a, self.fixedCount(), self.log_size);
-        errdefer a.free(fixed);
-        const main = try points.emptyOrFilledLogs(a, self.mainCount(), self.log_size);
-        errdefer a.free(main);
-        const inter = try points.emptyOrFilledLogs(a, self.interactionCount(), self.log_size);
-        errdefer a.free(inter);
-        return air.TraceLogDegreeBounds.initOwned(try a.dupe([]u32, &.{ fixed, main, inter }));
-    }
-    pub fn preprocessedColumnIndices(self: *const Parameters, a: std.mem.Allocator) ![]usize {
-        const result = try a.alloc(usize, self.fixedCount());
-        for (result, 0..) |*v, i| v.* = self.offsets.fixed + i;
-        return result;
-    }
-    pub fn maskPoints(self: *const Parameters, a: std.mem.Allocator, point: Point, global_log: u32) !air.MaskPoints {
-        try self.validate();
-        _ = try geometry.localPoint(point, global_log, self.log_size);
-        const fixed = try points.currentPointColumns(a, self.fixedCount(), point);
-        errdefer points.freePointColumns(a, fixed);
-        const main = try points.currentPointColumns(a, self.mainCount(), point);
-        errdefer points.freePointColumns(a, main);
-        const inter = try points.currentPointColumns(a, self.interactionCount(), point);
-        errdefer points.freePointColumns(a, inter);
-        const step = canonic.CanonicCoset.new(global_log).coset().step;
-        const lifted: Point = .{ .x = Q.fromBase(step.x), .y = Q.fromBase(step.y) };
-        if (self.kind == .permutation) for (main[0..L.STATE]) |*column| {
-            var samples: [5]Point = undefined;
-            for (&samples, L.MASK_OFFSETS) |*sample, offset| sample.* = point.add(lifted.mulSigned(offset));
-            const replacement = try a.dupe(Point, &samples);
-            a.free(column.*);
-            column.* = replacement;
-        };
-        if (self.kind == .permutation) for (main[L.ACTIVE_A..]) |*column| {
-            const replacement = try a.dupe(Point, &.{ point, geometry.previousPoint(point, global_log) });
-            a.free(column.*);
-            column.* = replacement;
-        };
-        for (inter[inter.len - 4 ..]) |*column| {
-            const replacement = try a.dupe(Point, &.{ point, geometry.previousPoint(point, global_log) });
-            a.free(column.*);
-            column.* = replacement;
-        }
-        return air.MaskPoints.initOwned(try a.dupe([][]Point, &.{ fixed, main, inter }));
-    }
+    pub const traceLogDegreeBounds = Geometry(Parameters, L).traceLogDegreeBounds;
+    pub const preprocessedColumnIndices = Geometry(Parameters, L).preprocessedColumnIndices;
+    pub const maskPoints = Geometry(Parameters, L).maskPoints;
+    pub const evaluateDomain = Geometry(Parameters, L).evaluateDomain;
     pub fn evaluateConstraintQuotientsAtPoint(self: *const Parameters, point: Point, mask: *const air.MaskValues, accumulator: *core.air.accumulation.PointEvaluationAccumulator, global_log: u32) !void {
         try self.validate();
         if (mask.items.len < 3 or mask.items[0].len < self.offsets.fixed + self.fixedCount() or mask.items[1].len < self.offsets.main + self.mainCount() or mask.items[2].len < self.offsets.interaction + self.interactionCount()) return error.InvalidKeccakMaskShape;
@@ -284,47 +221,176 @@ pub const Parameters = struct {
     pub fn evaluateConstraintQuotientsOnDomain(self: *const Parameters, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator) !void {
         return self.evaluateDomain(trace, accumulator, null);
     }
-    pub fn evaluateDomain(self: *const Parameters, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator, pool: ?*engine.work_pool.WorkPool) !void {
-        try self.validate();
-        if (self.kind == .permutation and self.emit_packed == null) return error.InvalidKeccakRowEvaluator;
-        if (pool) |active| if (active.stackSize() < @import("parallel.zig").MIN_STACK) return error.InvalidKeccakWorkerStack;
-        const a = accumulator.allocator;
-        if (trace.polys.items.len != 3 or trace.polys.items[0].len < self.offsets.fixed + self.fixedCount() or trace.polys.items[1].len < self.offsets.main + self.mainCount() or trace.polys.items[2].len < self.offsets.interaction + self.interactionCount()) return error.InvalidKeccakTraceShape;
-        const total = self.fixedCount() + self.mainCount() + self.interactionCount();
-        const polys = try a.alloc(cp.Poly, total);
-        defer a.free(polys);
-        const fm = self.fixedCount() + self.mainCount();
-        @memcpy(polys[0..self.fixedCount()], trace.polys.items[0][self.offsets.fixed..][0..self.fixedCount()]);
-        @memcpy(polys[self.fixedCount()..fm], trace.polys.items[1][self.offsets.main..][0..self.mainCount()]);
-        @memcpy(polys[fm..], trace.polys.items[2][self.offsets.interaction..][0..self.interactionCount()]);
-        const previous = try a.alloc(bool, total);
-        defer a.free(previous);
-        @memset(previous, false);
-        if (self.kind == .permutation) {
-            @memset(previous[self.fixedCount()..][0..L.STATE], true);
-            @memset(previous[self.fixedCount() + L.ACTIVE_A ..][0..3], true);
+    // A size-n circle basis ends in sin(n t/2)/(n/2). Only the product
+    // of two such terms can contribute cos(n t), invisible on the 2n LDE.
+    // A one-row shift negates the sine. Restore the missing term before
+    // division, even for arbitrary polynomials that violate the constraint.
+    fn tableLde(self: *const Parameters, polys: []const cp.Poly, acc: *accumulation.DomainEvaluationAccumulator, pool: ?*engine.work_pool.WorkPool) !bool {
+        const log = self.maxConstraintLogDegreeBound();
+        const buckets = if (acc.polynomial_extension_active) acc.polynomial_extension_accumulations.? else acc.sub_accumulations;
+        if (self.kind == .permutation or log > acc.max_log_size or buckets[log] != null) return false;
+        const n = @as(usize, 1) << @intCast(self.log_size);
+        var top: [12]M = undefined;
+        for (polys, &top) |p, *t| {
+            const c = p.coefficients orelse return false;
+            if (p.device != null or p.log_size != self.log_size + 1 or p.values.len != 2 * n or c.coefficients().len != n or c.logSize() != self.log_size) return false;
+            t.* = c.coefficients()[n - 1];
         }
-        @memset(previous[total - 4 ..], true);
-        var evaluation = try cosets.Evaluation.init(a, polys, self.log_size, previous);
-        defer evaluation.deinit();
-        const outputs = try accumulator.columns(a, &.{.{ .log_size = self.log_size + 2, .n_cols = self.nConstraints() }});
+        const a = acc.allocator;
+        const outputs = try acc.columns(a, &.{.{ .log_size = log, .n_cols = 1 }});
         defer a.free(outputs);
-        var output = outputs[0];
-        for (0..cosets.PARTS) |part| {
-            {
-                var stage = try engine.stage_profile.StageScope.begin(self.stage_recorder, "keccak_coset_fft", "Keccak quotient coset FFT");
-                defer stage.end();
-                try evaluation.evaluatePartWithPool(part, pool);
+        const out = &outputs[0];
+        var stage = try engine.stage_profile.StageScope.begin(self.stage_recorder, "keccak_table_lde", "Keccak table numerator extension");
+        defer stage.end();
+        const ch = if (self.kind == .chi) self.challenges.chi else self.challenges.xor5;
+        var linear = Q.zero();
+        for (ch.coefficients, top[0..6]) |weight, t| linear = linear.add(weight.mulM31(t));
+        const high = Q.fromM31Array(top[8..].*);
+        const scale = try M.fromU64(@as(u64, n) * n / 2).inv();
+        const correction = linear.mul(high.add(high).add(self.claim.mulM31(top[6]))).mul(out.random_coeff_powers[0]).mulM31(scale).toM31Array();
+        // Borrow both halves of the canonical LDE directly. The output is
+        // a fresh bucket, so its lower half can serve as the transform buffer.
+        var current: [12][]const M = undefined;
+        var prior: [12][]const M = undefined;
+        const view = cosets.Evaluation{ .allocator = a, .sources = polys, .previous_columns = &.{}, .trace_log = self.log_size, .log_expansion = 1, .size = n, .current_values = &current, .previous_values = &prior, .buffers = &.{}, .unshifted_buffers = &.{}, .scratch = &.{} };
+        for (0..2) |part| {
+            for (polys, &current, &prior) |p, *x, *y| {
+                x.* = p.values[part * n ..][0..n];
+                y.* = p.values[(part ^ 1) * n ..][0..n];
             }
-            const inverse = try evaluation.denominatorInverse(part);
-            {
-                var stage = try engine.stage_profile.StageScope.begin(self.stage_recorder, "keccak_constraint_rows", "Keccak quotient constraint rows");
-                defer stage.end();
-                try @import("parallel.zig").evaluateParameters(self, &evaluation, part, &output, inverse, pool);
+            try @import("parallel.zig").evaluateParameters(self, &view, part, out, M.one(), pool);
+        }
+        const target = canonic.CanonicCoset.new(self.log_size + 2).circleDomain();
+        const tw = engine.poly.twiddles;
+        var owned = try (if (pool != null and pool == engine.work_pool.currentScopedPool()) tw.precomputeM31Parallel(a, target.half_coset) else tw.precomputeM31(a, target.half_coset));
+        defer tw.deinitM31(a, &owned);
+        const tree = tw.TwiddleTree([]const M).init(owned.root_coset, owned.twiddles, owned.itwiddles);
+        var halves: [4][]M = undefined;
+        for (&halves, out.col.columns) |*half, col| half.* = col[0 .. 2 * n];
+        const poly = engine.poly.circle.poly;
+        try poly.interpolateBuffersWithTwiddlesWithPool(&halves, canonic.CanonicCoset.new(self.log_size + 1).circleDomain(), tree, pool);
+        try poly.evaluateExtensionBuffersWithTwiddlesWithPool(&out.col.columns, target, tree, pool);
+        const F = V.PackedBase;
+        for (0..4) |part| {
+            const p = (try engine.poly.circle.coset_partition.domain(target, 2, part)).at(0);
+            const zn = try core.constraints.cosetVanishing(M, canonic.CanonicCoset.new(self.log_size).coset(), p).inv();
+            const z2 = core.constraints.cosetVanishing(M, canonic.CanonicCoset.new(self.log_size + 1).coset(), p);
+            for (out.col.columns, correction) |col, c| {
+                const add = F.splat(c.mul(z2));
+                var r = part * n;
+                while (r < (part + 1) * n) : (r += V.LANES) F.load(col.ptr + r).add(add).mul(F.splat(zn)).store(col.ptr + r);
             }
         }
+        return true;
     }
 };
+fn replace(a: std.mem.Allocator, columns: [][]Point, samples: []const Point) !void {
+    for (columns) |*column| {
+        const new = try a.dupe(Point, samples);
+        a.free(column.*);
+        column.* = new;
+    }
+}
+// Both adapters share trace order and masks. Pair2n appends two
+// unshifted enable columns after the three original permutation headers.
+pub fn Geometry(comptime Self: type, comptime Layout: type) type {
+    const pair = Layout != L;
+    return struct {
+        pub fn fixedCount(self: *const Self) usize {
+            return if (self.kind == .permutation) Layout.FIXED else 7;
+        }
+        pub fn mainCount(self: *const Self) usize {
+            return if (self.kind == .permutation) Layout.MAIN else 1;
+        }
+        pub fn maxConstraintLogDegreeBound(self: *const Self) u32 {
+            return self.log_size + self.compositionLogSplit();
+        }
+        pub fn compositionLogSplit(_: *const Self) u32 {
+            return if (pair) 1 else 2;
+        }
+        pub fn traceLogDegreeBounds(self: *const Self, a: std.mem.Allocator) !air.TraceLogDegreeBounds {
+            try self.validate();
+            const fixed = try points.emptyOrFilledLogs(a, self.fixedCount(), self.log_size);
+            errdefer a.free(fixed);
+            const main = try points.emptyOrFilledLogs(a, self.mainCount(), self.log_size);
+            errdefer a.free(main);
+            const inter = try points.emptyOrFilledLogs(a, self.interactionCount(), self.log_size);
+            errdefer a.free(inter);
+            return air.TraceLogDegreeBounds.initOwned(try a.dupe([]u32, &.{ fixed, main, inter }));
+        }
+        pub fn preprocessedColumnIndices(self: *const Self, a: std.mem.Allocator) ![]usize {
+            const result = try a.alloc(usize, self.fixedCount());
+            for (result, 0..) |*v, i| v.* = self.offsets.fixed + i;
+            return result;
+        }
+        pub fn maskPoints(self: *const Self, a: std.mem.Allocator, point: Point, global_log: u32) !air.MaskPoints {
+            try self.validate();
+            _ = try geometry.localPoint(point, global_log, self.log_size);
+            const fixed = try points.currentPointColumns(a, self.fixedCount(), point);
+            errdefer points.freePointColumns(a, fixed);
+            const main = try points.currentPointColumns(a, self.mainCount(), point);
+            errdefer points.freePointColumns(a, main);
+            const inter = try points.currentPointColumns(a, self.interactionCount(), point);
+            errdefer points.freePointColumns(a, inter);
+            const previous = [_]Point{ point, geometry.previousPoint(point, global_log) };
+            if (self.kind == .permutation) {
+                const step = canonic.CanonicCoset.new(global_log).coset().step;
+                const lifted = Point{ .x = Q.fromBase(step.x), .y = Q.fromBase(step.y) };
+                var samples: [5]Point = undefined;
+                for (&samples, L.MASK_OFFSETS) |*sample, offset| sample.* = point.add(lifted.mulSigned(offset));
+                try replace(a, main[0..L.STATE], &samples);
+                try replace(a, main[L.ACTIVE_A..L.MAIN], &previous);
+            }
+            try replace(a, inter[inter.len - 4 ..], &previous);
+            return air.MaskPoints.initOwned(try a.dupe([][]Point, &.{ fixed, main, inter }));
+        }
+        pub fn evaluateDomain(self: *const Self, trace: *const cp.Trace, accumulator: *accumulation.DomainEvaluationAccumulator, pool: ?*engine.work_pool.WorkPool) !void {
+            try self.validate();
+            if (!pair and self.kind == .permutation and self.emit_packed == null) return error.InvalidKeccakRowEvaluator;
+            if (!pair) if (pool) |active| if (active.stackSize() < @import("parallel.zig").MIN_STACK) return error.InvalidKeccakWorkerStack;
+            const a = accumulator.allocator;
+            const counts = [_]usize{ self.fixedCount(), self.mainCount(), self.interactionCount() };
+            const offsets = [_]usize{ self.offsets.fixed, self.offsets.main, self.offsets.interaction };
+            if (trace.polys.items.len != 3) return error.InvalidKeccakTraceShape;
+            const total = counts[0] + counts[1] + counts[2];
+            const polys = try a.alloc(cp.Poly, total);
+            defer a.free(polys);
+            var at: usize = 0;
+            for (counts, offsets, trace.polys.items) |count, offset, columns| {
+                if (offset > columns.len or count > columns.len - offset) return error.InvalidKeccakTraceShape;
+                @memcpy(polys[at..][0..count], columns[offset..][0..count]);
+                at += count;
+            }
+            if (!pair and try self.tableLde(polys, accumulator, pool)) return;
+            const previous = try a.alloc(bool, total);
+            defer a.free(previous);
+            @memset(previous, false);
+            if (self.kind == .permutation) {
+                @memset(previous[self.fixedCount()..][0..L.STATE], true);
+                @memset(previous[self.fixedCount() + L.ACTIVE_A ..][0..3], true);
+            }
+            @memset(previous[total - 4 ..], true);
+            var evaluation = try (if (pair) cosets.Evaluation.initDegreeThree else cosets.Evaluation.init)(a, polys, self.log_size, previous);
+            defer evaluation.deinit();
+            const outputs = try accumulator.columns(a, &.{.{ .log_size = self.maxConstraintLogDegreeBound(), .n_cols = self.nConstraints() }});
+            defer a.free(outputs);
+            var output = outputs[0];
+            for (0..(if (pair) 2 else cosets.PARTS)) |part| {
+                {
+                    var stage = try engine.stage_profile.StageScope.begin(self.stage_recorder, if (pair) "keccak_pair2n_fft" else "keccak_coset_fft", if (pair) "Keccak pair2n quotient coset FFT" else "Keccak quotient coset FFT");
+                    defer stage.end();
+                    try evaluation.evaluatePartWithPool(part, pool);
+                }
+                const inverse = try evaluation.denominatorInverse(part);
+                {
+                    var stage = try engine.stage_profile.StageScope.begin(self.stage_recorder, if (pair) "keccak_pair2n_rows" else "keccak_constraint_rows", if (pair) "Keccak pair2n quotient rows" else "Keccak quotient constraint rows");
+                    defer stage.end();
+                    try (if (pair) @import("pair2n/parallel.zig").evaluate else @import("parallel.zig").evaluateParameters)(self, &evaluation, part, &output, inverse, pool);
+                }
+            }
+        }
+    };
+}
 
 pub const Scratch = ScratchFor(Q);
 pub fn ScratchFor(comptime F: type) type {

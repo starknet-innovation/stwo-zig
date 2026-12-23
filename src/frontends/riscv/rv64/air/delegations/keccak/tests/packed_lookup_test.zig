@@ -119,3 +119,32 @@ test "Keccak packed zero multiplicity checks the second tile and allows retry" {
     try std.testing.expectEqual(0, t.interaction.len);
     try std.testing.expectEqualDeep(K.equations.Q.zero(), try t.generateInteraction(good));
 }
+
+test "Keccak packed table LDE restores the top harmonic for arbitrary polynomials" {
+    const engine = @import("stwo_prover_engine");
+    const cp = engine.air.component_prover;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var channel = core.channel.blake2s.Blake2sChannel{};
+    const comp = K.component.Component{ .kind = .xor5, .log_size = 10, .challenges = K.equations.Challenges.draw(&channel), .claim = channel.drawSecureFelt() };
+    const rc = channel.drawSecureFelt();
+    var ps: [12]cp.Poly = undefined;
+    var random = std.Random.DefaultPrng.init(550);
+    for (&ps) |*p| {
+        const c = try alloc.alloc(M, 1024);
+        for (c) |*x| x.* = M.fromU64(random.random().int(u32));
+        const poly = try engine.poly.circle.CircleCoefficients.initBorrowed(c);
+        const lde = try poly.evaluate(alloc, core.poly.circle.canonic.CanonicCoset.new(11).circleDomain());
+        p.* = .{ .log_size = 11, .values = lde.values, .coefficients = poly };
+    }
+    var cols = [_][]const cp.Poly{ ps[0..7], ps[7..8], ps[8..] };
+    const trace = cp.Trace{ .polys = .{ .items = &cols } };
+    var both: [2]engine.air.accumulation.DomainEvaluationAccumulator = undefined;
+    for (&both) |*acc| {
+        acc.* = try engine.air.accumulation.DomainEvaluationAccumulator.init(alloc, rc, 12, 2);
+        try comp.evaluateConstraintQuotientsOnDomain(&trace, acc);
+        for (&ps) |*p| p.values = &.{};
+    }
+    for (both[0].sub_accumulations[12].?.columns, both[1].sub_accumulations[12].?.columns) |x, y| try std.testing.expectEqualSlices(M, x, y);
+}

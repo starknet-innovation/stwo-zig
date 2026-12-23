@@ -197,19 +197,19 @@ fn executeBatched(work: *Work, scratch: *Scratch) !void {
         accumulateTile(work, scratch, tile_start, row_count);
 
         var row: usize = 0;
-        while (row + m31.VEC_WIDTH <= row_count) : (row += m31.VEC_WIDTH) {
-            var ys: [m31.VEC_WIDTH]M31 = undefined;
-            inline for (0..m31.VEC_WIDTH) |lane| {
+        while (row + Native.lanes <= row_count) : (row += Native.lanes) {
+            var ys: [Native.lanes]M31 = undefined;
+            inline for (0..Native.lanes) |lane| {
                 ys[lane] = scratch.row_scratch.domain_points[row + lane].y;
             }
-            const quotient = finalizeGroupVec4(
+            const quotient = Native.eval(
                 work.quotient_constants,
-                m31.loadVec4(&ys),
+                Native.load(&ys),
                 scratch,
                 row,
             );
             inline for (0..qm31.SECURE_EXTENSION_DEGREE) |coordinate| {
-                m31.storeVec4(
+                Native.store(
                     work.out_columns[coordinate][tile_start + row - work.output_start ..].ptr,
                     quotient[coordinate],
                 );
@@ -579,81 +579,77 @@ fn executeScalar(work: *Work) !void {
     }
 }
 
-/// Karatsuba CM31 multiply over four packed rows. Identical field
-/// operations to the scalar CM31.mul, one row per lane.
-inline fn mulCM31Vec4(
-    lhs_re: m31.Vec4u32,
-    lhs_im: m31.Vec4u32,
-    rhs_re: m31.Vec4u32,
-    rhs_im: m31.Vec4u32,
-) struct { re: m31.Vec4u32, im: m31.Vec4u32 } {
-    const ac = m31.mulVec4(lhs_re, rhs_re);
-    const bd = m31.mulVec4(lhs_im, rhs_im);
-    const cross = m31.mulVec4(
-        m31.addVec4(lhs_re, lhs_im),
-        m31.addVec4(rhs_re, rhs_im),
-    );
-    return .{
-        .re = m31.subVec4(ac, bd),
-        .im = m31.subVec4(m31.subVec4(cross, ac), bd),
-    };
-}
-
-/// Finalizes one quotient for VEC_WIDTH rows in packed lanes.
-///
-/// Computes, per row, sum over batches of
-/// `(numerator_batch - linear_term_batch(y)) * denominator_inverse_batch`,
-/// reading numerator coordinate planes directly (no per-row QM31 repack).
-/// Every operation is the same exact field arithmetic as
-/// `quotients.finalizeRowQuotients`, so each output cell is byte-identical
-/// to the scalar row loop.
-pub fn finalizeGroupVec4(
-    quotient_constants: *const quotients.QuotientConstants,
-    ys: m31.Vec4u32,
-    scratch: *const Scratch,
-    row: usize,
-) [qm31.SECURE_EXTENSION_DEGREE]m31.Vec4u32 {
-    var acc: [qm31.SECURE_EXTENSION_DEGREE]m31.Vec4u32 = @splat(@splat(0));
-    for (quotient_constants.batch_linear_terms, 0..) |linear_term, batch| {
-        const a_coords = linear_term.sum_a.toM31Array();
-        const b_coords = linear_term.sum_b.toM31Array();
-        var diff: [qm31.SECURE_EXTENSION_DEGREE]m31.Vec4u32 = undefined;
-        inline for (0..qm31.SECURE_EXTENSION_DEGREE) |coordinate| {
-            const lt = m31.addVec4(
-                m31.mulVec4(@as(m31.Vec4u32, @splat(a_coords[coordinate].v)), ys),
-                @as(m31.Vec4u32, @splat(b_coords[coordinate].v)),
-            );
-            const plane = batch * qm31.SECURE_EXTENSION_DEGREE + coordinate;
-            diff[coordinate] = m31.subVec4(
-                m31.loadVec4(scratch.numerators.ptr + plane * scratch.row_capacity + row),
-                lt,
-            );
+pub const finalizeGroupVec4 = Finalizer(m31.VEC_WIDTH).eval;
+const Native = Finalizer(@max(m31.PACK_WIDTH, m31.VEC_WIDTH));
+fn Finalizer(comptime width: usize) type {
+    return struct {
+        pub const lanes = width;
+        const Vec = @Vector(width, u32);
+        pub const load = if (width == 4) m31.loadVec4 else m31.loadPacked;
+        const store = if (width == 4) m31.storeVec4 else m31.storePacked;
+        const add = if (width == 4) m31.addVec4 else m31.addPacked;
+        const sub = if (width == 4) m31.subVec4 else m31.subPacked;
+        const mul = if (width == 4) m31.mulVec4 else m31.mulPacked;
+        // Deinterleave a,b pairs from two adjacent vectors of CM31 words.
+        fn indices(comptime part: i32) @Vector(width, i32) {
+            var mask: [width]i32 = undefined;
+            for (0..width) |i| {
+                const j = @as(i32, @intCast(i * 2)) + part;
+                mask[i] = if (j < @as(i32, width)) j else ~(j - @as(i32, width));
+            }
+            return mask;
         }
-        const inverse_words: [*]const M31 = @ptrCast(
-            scratch.row_scratch.batchMajorInversePtr(batch, row),
-        );
-        const inverse_lo = m31.loadVec4(inverse_words);
-        const inverse_hi = m31.loadVec4(inverse_words + m31.VEC_WIDTH);
-        const inv_re = @shuffle(
-            u32,
-            inverse_lo,
-            inverse_hi,
-            @Vector(4, i32){ 0, 2, -1, -3 },
-        );
-        const inv_im = @shuffle(
-            u32,
-            inverse_lo,
-            inverse_hi,
-            @Vector(4, i32){ 1, 3, -2, -4 },
-        );
-        const q0 = mulCM31Vec4(diff[0], diff[1], inv_re, inv_im);
-        const q1 = mulCM31Vec4(diff[2], diff[3], inv_re, inv_im);
-        acc[0] = m31.addVec4(acc[0], q0.re);
-        acc[1] = m31.addVec4(acc[1], q0.im);
-        acc[2] = m31.addVec4(acc[2], q1.re);
-        acc[3] = m31.addVec4(acc[3], q1.im);
-    }
-    return acc;
+        /// Karatsuba CM31 multiply over independent packed rows. Identical field
+        /// operations to the scalar CM31.mul, one row per lane.
+        inline fn mulCM(lhs_re: Vec, lhs_im: Vec, rhs_re: Vec, rhs_im: Vec) struct { re: Vec, im: Vec } {
+            const ac = mul(lhs_re, rhs_re);
+            const bd = mul(lhs_im, rhs_im);
+            const cross = mul(add(lhs_re, lhs_im), add(rhs_re, rhs_im));
+            return .{
+                .re = sub(ac, bd),
+                .im = sub(sub(cross, ac), bd),
+            };
+        }
+
+        /// Finalizes one vector of quotients in packed lanes.
+        ///
+        /// Computes, per row, sum over batches of
+        /// `(numerator_batch - linear_term_batch(y)) * denominator_inverse_batch`,
+        /// reading numerator coordinate planes directly (no per-row QM31 repack).
+        /// Every operation is the same exact field arithmetic as
+        /// `quotients.finalizeRowQuotients`, so each output cell is byte-identical
+        /// to the scalar row loop.
+        pub fn eval(
+            quotient_constants: *const quotients.QuotientConstants,
+            ys: Vec,
+            scratch: *const Scratch,
+            row: usize,
+        ) [qm31.SECURE_EXTENSION_DEGREE]Vec {
+            var acc: [qm31.SECURE_EXTENSION_DEGREE]Vec = @splat(@splat(0));
+            for (quotient_constants.batch_linear_terms, 0..) |linear_term, batch| {
+                const a_coords = linear_term.sum_a.toM31Array();
+                const b_coords = linear_term.sum_b.toM31Array();
+                var diff: [qm31.SECURE_EXTENSION_DEGREE]Vec = undefined;
+                inline for (0..qm31.SECURE_EXTENSION_DEGREE) |coordinate| {
+                    const lt = add(mul(@splat(a_coords[coordinate].v), ys), @splat(b_coords[coordinate].v));
+                    const plane = batch * qm31.SECURE_EXTENSION_DEGREE + coordinate;
+                    diff[coordinate] = sub(load(scratch.numerators.ptr + plane * scratch.row_capacity + row), lt);
+                }
+                const inverse_words: [*]const M31 = @ptrCast(scratch.row_scratch.batchMajorInversePtr(batch, row));
+                const inverse_lo = load(inverse_words);
+                const inverse_hi = load(inverse_words + width);
+                const inv_re = @shuffle(u32, inverse_lo, inverse_hi, indices(0));
+                const inv_im = @shuffle(u32, inverse_lo, inverse_hi, indices(1));
+                const q0 = mulCM(diff[0], diff[1], inv_re, inv_im);
+                const q1 = mulCM(diff[2], diff[3], inv_re, inv_im);
+                acc[0] = add(acc[0], q0.re);
+                acc[1] = add(acc[1], q0.im);
+                acc[2] = add(acc[2], q1.re);
+                acc[3] = add(acc[3], q1.im);
+            }
+            return acc;
+        }
+    };
 }
 
 fn writeRow(work: *Work, position: usize, domain_y: M31, inverses: []const CM31) !void {
@@ -819,6 +815,8 @@ pub fn executeParallel(
     };
 }
 
-test {
-    _ = @import("quotient_tile_executor_scratch_and_vector_parity_test.zig");
+test "packed finalize matches scalar finalizeRowQuotients for all batch counts" {
+    const parity = @import("quotient_tile_executor_scratch_and_vector_parity_test.zig");
+    try parity.checkFinalizer(Finalizer(m31.VEC_WIDTH));
+    if (Native.lanes > m31.VEC_WIDTH) try parity.checkFinalizer(Native);
 }

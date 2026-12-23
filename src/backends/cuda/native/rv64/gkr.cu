@@ -47,20 +47,18 @@ __global__ void layer(StwoRv64Plane n, StwoRv64Plane d, uint32_t out_count, Stwo
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= out_count) return;
     const uint32_t first = i << Levels;
-    Fraction result;
-    if constexpr (BaseNumerator) {
-        result = combine_base(n.words[first], load(d.words, d.stride, first),
-                              n.words[first + 1], load(d.words, d.stride, first + 1));
-        if constexpr (Levels == 2)
-            result = combine(
-                result, combine_base(n.words[first + 2], load(d.words, d.stride, first + 2),
-                                     n.words[first + 3], load(d.words, d.stride, first + 3)));
-    } else {
-        result = combine(read_fraction(n, d, first), read_fraction(n, d, first + 1));
-        if constexpr (Levels == 2)
-            result = combine(result, combine(read_fraction(n, d, first + 2),
-                                             read_fraction(n, d, first + 3)));
+    OM31 ds[1u << Levels], ns[1u << Levels];
+    load_rows(d.words + first, d.stride, ds);
+    if constexpr (!BaseNumerator) load_rows(n.words + first, n.stride, ns);
+    Fraction pairs[1u << (Levels - 1)];
+#pragma unroll
+    for (unsigned k = 0; k < (1u << Levels); k += 2) {
+        if constexpr (BaseNumerator)
+            pairs[k / 2] = combine_base(n.words[first + k], ds[k], n.words[first + k + 1], ds[k + 1]);
+        else pairs[k / 2] = combine({ns[k], ds[k]}, {ns[k + 1], ds[k + 1]});
     }
+    Fraction result = pairs[0];
+    if constexpr (Levels == 2) result = combine(result, pairs[1]);
     store(on.words, on.stride, i, result.n);
     store(od.words, od.stride, i, result.d);
 }
@@ -75,16 +73,6 @@ __global__ void fold_layer(StwoRv64Plane n, StwoRv64Plane d, uint32_t half, cons
 }
 __global__ void eq_seed(const uint32_t* y, uint32_t variables, StwoRv64Plane output) {
     store(output.words, output.stride, 0, variables ? sub(one(), from_words(y)) : one());
-}
-__global__ void eq_expand(const uint32_t* y, uint32_t coordinate_index, uint32_t half,
-                          StwoRv64Plane output) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= half) return;
-    const OM31 v = load(output.words, output.stride, i);
-    const OM31 x = from_words(y + 8 * coordinate_index);
-    // Each thread owns i and i+half; every input lies in the old prefix.
-    store(output.words, output.stride, i, mul(v, sub(one(), x)));
-    store(output.words, output.stride, i + half, mul(v, x));
 }
 template <uint32_t Levels>
 __global__ void eq_tile_kernel(const uint32_t* point, uint32_t first, uint32_t half,
@@ -239,24 +227,8 @@ extern "C" int stwo_rv64_gkr_fold_on(void* context, uint32_t lane, StwoRv64Plane
     fold_layer<<<blocks(count / 2), threads, 0, c.stream>>>(n, d, count / 2, x, on, od);
     return launch_status();
 }
-extern "C" int stwo_rv64_gkr_eq_on(void* context, uint32_t lane, const uint32_t* y,
-                                   uint32_t variables, StwoRv64Plane output) {
-    if (variables > 28) return int(cudaErrorInvalidValue);
-    const uint32_t count = variables ? 1u << (variables - 1) : 1;
-    Custody c(context, lane);
-    if ((variables && !c.range(y, 8ull * variables, false)) || !c.plane(output, count, 8, true))
-        return c.status;
-    eq_seed<<<1, 1, 0, c.stream>>>(y, variables, output);
-    int status = launch_status();
-    for (uint32_t at = variables, half = 1; !status && at > 1; half <<= 1) {
-        --at;
-        eq_expand<<<blocks(half), threads, 0, c.stream>>>(y, at, half, output);
-        status = launch_status();
-    }
-    return status;
-}
-extern "C" int stwo_rv64_gkr_eq_fused_on(void* context, uint32_t lane, const uint32_t* point,
-                                         uint32_t variables, StwoRv64Plane output) {
+static int expand_eq(bool fused, void* context, uint32_t lane, const uint32_t* point,
+                     uint32_t variables, StwoRv64Plane output) {
     if (variables > 28) return int(cudaErrorInvalidValue);
     const uint32_t count = variables ? 1u << (variables - 1) : 1;
     Custody c(context, lane);
@@ -267,31 +239,28 @@ extern "C" int stwo_rv64_gkr_eq_fused_on(void* context, uint32_t lane, const uin
     int status = launch_status();
     uint32_t remaining = variables ? variables - 1 : 0, half = 1;
     while (!status && remaining) {
-        const uint32_t levels = remaining >= 4 ? 4 : remaining;
+        const uint32_t levels = !fused ? 1 : (remaining >= 4 ? 4 : remaining);
         const uint32_t first = remaining + 1 - levels;
+        const auto grid = blocks(half);
         switch (levels) {
-            case 4:
-                eq_tile_kernel<4>
-                    <<<blocks(half), threads, 0, c.stream>>>(point, first, half, output);
-                break;
-            case 3:
-                eq_tile_kernel<3>
-                    <<<blocks(half), threads, 0, c.stream>>>(point, first, half, output);
-                break;
-            case 2:
-                eq_tile_kernel<2>
-                    <<<blocks(half), threads, 0, c.stream>>>(point, first, half, output);
-                break;
-            default:
-                eq_tile_kernel<1>
-                    <<<blocks(half), threads, 0, c.stream>>>(point, first, half, output);
-                break;
+            case 1: eq_tile_kernel<1><<<grid, threads, 0, c.stream>>>(point, first, half, output); break;
+            case 2: eq_tile_kernel<2><<<grid, threads, 0, c.stream>>>(point, first, half, output); break;
+            case 3: eq_tile_kernel<3><<<grid, threads, 0, c.stream>>>(point, first, half, output); break;
+            case 4: eq_tile_kernel<4><<<grid, threads, 0, c.stream>>>(point, first, half, output); break;
         }
         status = launch_status();
         remaining -= levels;
         half <<= levels;
     }
     return status;
+}
+extern "C" int stwo_rv64_gkr_eq_on(void* context, uint32_t lane, const uint32_t* y,
+                                   uint32_t variables, StwoRv64Plane output) {
+    return expand_eq(false, context, lane, y, variables, output);
+}
+extern "C" int stwo_rv64_gkr_eq_fused_on(void* context, uint32_t lane, const uint32_t* point,
+                                         uint32_t variables, StwoRv64Plane output) {
+    return expand_eq(true, context, lane, point, variables, output);
 }
 static int finish_sum(cudaStream_t stream, uint32_t groups, StwoRv64Plane a, StwoRv64Plane b,
                       StwoRv64Plane out) {

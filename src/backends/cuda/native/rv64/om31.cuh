@@ -2,6 +2,7 @@
 #define STWO_CUDA_RV64_OM31_CUH
 
 #include "oods/field.cuh"
+#include <string.h>
 
 // Same basis as core/fields/om31.zig: i^2=-1, u^2=2+i, v^2=u.
 // Coordinate order: 1,i,u,iu,v,iv,uv,iuv. No reinterpretation as QM31 pairs
@@ -72,6 +73,25 @@ __host__ __device__ __forceinline__ OM31 load(const uint32_t* p, uint64_t stride
 __host__ __device__ __forceinline__ void store(uint32_t* p, uint64_t stride, uint64_t i,
                                                OM31 a) {
     for (uint32_t c = 0; c < 8; ++c) p[c * stride + i] = coordinate(a, c);
+}
+// One consecutive group per coordinate. The plane ABI permits odd
+// strides and offsets. Only issue vector loads when every lane is aligned.
+template <unsigned N>
+__device__ __forceinline__ void load_rows(const uint32_t *p, uint64_t stride, OM31 (&out)[N]) {
+    static_assert(N == 1 || N == 2 || N == 4);
+    if (N == 1 || reinterpret_cast<uintptr_t>(p) % (4 * N) || stride % N) {
+#pragma unroll
+        for (unsigned j = 0; j < N; ++j) out[j] = load(p, stride, j);
+        return;
+    }
+    alignas(4 * N) uint32_t w[8][N];
+#pragma unroll
+    for (unsigned c = 0; c < 8; ++c)
+        memcpy(w[c], __builtin_assume_aligned(p + stride * c, 4 * N), sizeof(w[c]));
+#pragma unroll
+    for (unsigned j = 0; j < N; ++j)
+        out[j] = {{{w[0][j], w[1][j]}, {w[2][j], w[3][j]}},
+                  {{w[4][j], w[5][j]}, {w[6][j], w[7][j]}}};
 }
 struct Fraction {
     OM31 n, d;
