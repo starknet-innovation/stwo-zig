@@ -6,6 +6,12 @@
 #include <cstring>
 using namespace stwo::cuda::rv64;
 constexpr uint32_t guard = 0xdeadbeefu;
+// Keep the host oracle independent of the device's lazy reductions and
+// Karatsuba schedule. Multiply directly in QM31[v] modulo v^2 - u.
+static OM31 reference_product(OM31 a, OM31 b) {
+    return {q::add(q::mul(a.c0, b.c0), mul_u(q::mul(a.c1, b.c1))),
+            q::add(q::mul(a.c0, b.c1), q::mul(a.c1, b.c0))};
+}
 static OM31 random_value(uint32_t seed) {
     uint32_t w[8];
     for (auto &x : w) {
@@ -52,16 +58,9 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
     StwoCudaDependency ready{};
     CHECK(stwo_exec_context_dependency_record(o.ctx, 0, 0, &ready));
     CHECK(stwo_exec_context_dependency_wait(o.ctx, 1, &ready));
-    StwoRv64FriFold job{input,
-                        output,
-                        twiddles.words,
-                        tw.size(),
-                        alpha.words,
+    StwoRv64FriFold job{input, output, twiddles.words, tw.size(), alpha.words,
                         {1, count + 2, count + count / 2 + 3, count + count / 2 + count / 4 + 4},
-                        count,
-                        steps,
-                        uint32_t(circle),
-                        uint32_t(accumulate)};
+                        count, steps, uint32_t(circle), uint32_t(accumulate)};
     // All invalid descriptors must fail before enqueue, including late ranges.
     auto reject = [&](StwoRv64FriFold bad) {
         if (stwo_rv64_fri_fold_on(o.ctx, 1, &bad) != int(cudaErrorInvalidValue))
@@ -98,15 +97,15 @@ static void exercise(uint32_t count, uint32_t steps, bool circle, bool accumulat
             } else
                 x = tw[job.offsets[s] + i];
             next[i] = add(add(current[2 * i], current[2 * i + 1]),
-                          scale(mul(power, sub(current[2 * i], current[2 * i + 1])), x));
+                          scale(reference_product(power, sub(current[2 * i], current[2 * i + 1])), x));
         }
         current = std::move(next);
-        power = mul(power, power);
+        power = reference_product(power, power);
     }
     for (uint32_t i = 0; i < result_count; ++i) {
         auto v = current[i];
         if (accumulate)
-            v = add(v, mul(power, load(before.data(), output.stride, i)));
+            v = add(v, reference_product(power, load(before.data(), output.stride, i)));
         store(out.data(), output.stride, i, v);
     }
     same(o.read(output), out, "fold/guards");

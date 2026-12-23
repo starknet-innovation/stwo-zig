@@ -32,34 +32,7 @@ extern "C" int stwo_lde_n2b_query_columns_on(
     uint32_t *, uint32_t *, void *) __attribute__((weak));
 namespace {
 using namespace rv64_pcs_pipeline;
-namespace q = stwo::cuda::rv64::q;
 thread_local std::string last_error;
-struct DomainPoint {
-  uint32_t x, y;
-};
-__device__ DomainPoint domain_add(DomainPoint a, DomainPoint b) {
-  return {q::sub(q::mul(a.x, b.x), q::mul(a.y, b.y)),
-          q::add(q::mul(a.x, b.y), q::mul(a.y, b.x))};
-}
-// Same construction as the resident owner's cached domain (pcs_native.cu).
-__global__ void job_make_domain(uint32_t *out, uint32_t log, DomainPoint initial,
-                                DomainPoint step) {
-  const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= (1u << log))
-    return;
-  const uint32_t index = __brev(row) >> (32 - log);
-  const bool conjugate = index >= (1u << (log - 1));
-  uint32_t exponent = index & ((1u << (log - 1)) - 1);
-  DomainPoint value = initial;
-  while (exponent) {
-    if (exponent & 1)
-      value = domain_add(value, step);
-    step = domain_add(step, step);
-    exponent >>= 1;
-  }
-  out[uint64_t(row) * 2] = value.x;
-  out[uint64_t(row) * 2 + 1] = conjugate ? q::sub(0, value.y) : value.y;
-}
 bool deviceTableSection(size_t i) { return i == 12 || i == 14; }
 
 Input inputFrom(const StwoRv64PcsNativeRequest *request, bool device_tables) {
@@ -282,9 +255,7 @@ struct JobOwner {
       if (word >= 0x7fffffffu) throw std::runtime_error("noncanonical domain setup");
     if (!log) throw std::runtime_error("domain log");
     auto p = plane(words, 1);
-    job_make_domain<<<((1u << log) + 127) / 128, 128, 0, stream>>>(
-        p.words, log, {parameters[0], parameters[1]}, {parameters[2], parameters[3]});
-    CHECK(cudaPeekAtLastError());
+    launch_domain(p.words, log, parameters.data(), stream);
     return p;
   }
 };

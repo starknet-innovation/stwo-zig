@@ -228,6 +228,11 @@ pub fn Operations(comptime H: type) type {
                 if (ctx.start % 4 == 0 and ctx.end % 4 == 0) {
                     const seed = H.leafSeed();
                     var position = ctx.start;
+                    if (comptime blake2_stream4.supports(H)) {
+                        const B = @import("stwo_core").crypto.blake2s_backend.Blake2sHasher;
+                        const prefix = if (H.domainPrefixBytes() == 0) null else seed;
+                        position += B.writeLiftedLeaves(prefix, ctx.sorted_columns, position, ctx.max_log_size, ctx.out[position..ctx.end]);
+                    }
                     while (position < ctx.end) : (position += 4) {
                         ctx.out[position..][0..4].* = H.hashDirectLiftedM31LeavesWithSeed4(seed, ctx.sorted_columns, position, ctx.max_log_size);
                     }
@@ -551,18 +556,8 @@ pub fn Operations(comptime H: type) type {
 
         pub fn finalizeHashers(hashers: []H, out: []H.Hash) void {
             std.debug.assert(hashers.len == out.len);
-            if (hashers.len < parallel_min_nodes or builtin.single_threaded) {
-                if (comptime @hasDecl(H, "finalize4")) {
-                    finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                return;
-            }
-            finalizeHashersParallel(hashers, out);
-        }
-
-        fn finalizeHashersParallel(hashers: []H, out: []H.Hash) void {
-            std.debug.assert(hashers.len >= parallel_min_nodes);
-
+            const all = FinalizeRangeCtx{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len };
+            if (hashers.len < parallel_min_nodes or builtin.single_threaded) return finalizeRange(&all);
             const worker_count = blk: {
                 const capacity = hashers.len / parallel_min_nodes_per_worker;
                 if (capacity < 2) break :blk @as(usize, 1);
@@ -572,25 +567,8 @@ pub fn Operations(comptime H: type) type {
                 break :blk @min(@min(cpu_count, capacity), max_parallel_workers);
             };
 
-            if (worker_count <= 1) {
-                if (comptime @hasDecl(H, "finalize4")) {
-                    finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                return;
-            }
-
-            // Try to use the unified global pool first, then the Merkle shared pool.
-            const pool_ptr: *ThreadPool = blk: {
-                if (work_pool_mod.getGlobalPool()) |global_pool| {
-                    break :blk &global_pool.pool;
-                }
-                break :blk LayerOps.sharedThreadPool() orelse {
-                    if (comptime @hasDecl(H, "finalize4")) {
-                        finalizeRange(&.{ .hashers = hashers, .out = out, .start = 0, .end = hashers.len });
-                    } else for (hashers, 0..) |*hasher, i| out[i] = hasher.finalize();
-                    return;
-                };
-            };
+            if (worker_count <= 1) return finalizeRange(&all);
+            const pool_ptr: *ThreadPool = if (work_pool_mod.getGlobalPool()) |pool| &pool.pool else LayerOps.sharedThreadPool() orelse return finalizeRange(&all);
 
             var contexts: [max_parallel_workers]FinalizeRangeCtx = undefined;
             const chunk_len = (hashers.len + worker_count - 1) / worker_count;

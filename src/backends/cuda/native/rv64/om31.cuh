@@ -1,7 +1,7 @@
 #ifndef STWO_CUDA_RV64_OM31_CUH
 #define STWO_CUDA_RV64_OM31_CUH
 
-#include "oods/field.cuh"
+#include "deep_lazy.cuh"
 #include <string.h>
 
 // Same basis as core/fields/om31.zig: i^2=-1, u^2=2+i, v^2=u.
@@ -32,9 +32,12 @@ __host__ __device__ __forceinline__ q::QM31 mul_u(q::QM31 a) {
     return {q::detail::mul_twist(a.b), a.a};
 }
 __host__ __device__ __forceinline__ OM31 mul(OM31 a, OM31 b) {
-    const auto ac = q::mul(a.c0, b.c0), bd = q::mul(a.c1, b.c1);
-    const auto cross = q::sub(q::sub(q::mul(q::add(a.c0, a.c1), q::add(b.c0, b.c1)), ac), bd);
-    return {q::add(ac, mul_u(bd)), cross};
+    // Karatsuba in v, four products per coordinate in u. Each QM31
+    // product reduces four times and returns canonical coordinates.
+    const auto ac = lazy::qmul(a.c0, lazy::prepare(b.c0));
+    const auto bd = lazy::qmul(a.c1, lazy::prepare(b.c1));
+    const auto both = lazy::qmul(q::add(a.c0, a.c1), lazy::prepare(q::add(b.c0, b.c1)));
+    return {q::add(ac, mul_u(bd)), q::sub(both, q::add(ac, bd))};
 }
 __host__ __device__ __forceinline__ OM31 scale(OM31 a, uint32_t b) {
     return {q::mul(b, a.c0), q::mul(b, a.c1)};
@@ -43,8 +46,8 @@ __host__ __device__ __forceinline__ OM31 scale(OM31 a, uint32_t b) {
 // quartic inverse, rather than exponentiating in the eight-coordinate field.
 __host__ __device__ __forceinline__ OM31 inverse_nonzero(OM31 a) {
     const auto norm = q::sub(q::square(a.c0), mul_u(q::square(a.c1)));
-    const auto reciprocal = q::inverse(norm);
-    return {q::mul(a.c0, reciprocal), q::mul(q::sub(q::zero(), a.c1), reciprocal)};
+    const auto reciprocal = lazy::prepare(q::inverse(norm));
+    return {lazy::qmul(a.c0, reciprocal), lazy::qmul(q::sub(q::zero(), a.c1), reciprocal)};
 }
 __host__ __device__ __forceinline__ OM31 fold(OM31 a, OM31 b, OM31 x) {
     return add(a, mul(sub(b, a), x));

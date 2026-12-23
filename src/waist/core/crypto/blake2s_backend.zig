@@ -608,43 +608,59 @@ pub const Blake2sHasher = struct {
             return out;
         }
 
-        var states: [8]V4 = undefined;
-        for (0..8) |word_index| states[word_index] = @splat(initial_state[word_index]);
-
-        var column_at: usize = 0;
-        var counter = initial_counter;
-        while (column_at + 16 < columns.len) : (column_at += 16) {
-            var messages: [16]V4 = undefined;
-            inline for (0..16) |word| {
-                messages[word] = loadM31Column4(columns[column_at + word], position, lifted, max_log_size);
-            }
-            counter +%= 64;
-            compressParallel4(&states, &messages, counter, 0, 0);
-        }
-
-        var final_messages: [16]V4 = @splat(@splat(0));
-        const remaining = columns.len - column_at;
-        for (0..remaining) |word| {
-            final_messages[word] = loadM31Column4(columns[column_at + word], position, lifted, max_log_size);
-        }
-        counter +%= @intCast(remaining * @sizeOf(u32));
-        compressParallel4(&states, &final_messages, counter, 0, 0xFFFF_FFFF);
-        return parallelStatesToDigests(&states);
+        return hashColumnLanes(4, initial_state, initial_counter, columns, position, lifted, max_log_size);
     }
 
-    fn loadM31Column4(column: anytype, position: usize, comptime lifted: bool, max_log_size: u32) V4 {
-        if (lifted) {
-            if (column.log_size < max_log_size) {
-                const shift: std.math.Log2Int(usize) = @intCast(max_log_size - column.log_size + 1);
-                const index = (position >> shift) << 1;
-                // Four aligned lifted leaves repeat the same parity pair.
-                const a = column.values[index].v;
-                const b = column.values[index + 1].v;
-                return .{ a, b, a, b };
-            }
+    /// Prover-only batch of adjacent lifted leaves. Return zero consumed rows
+    /// for a scalar request or an unaligned range. The caller owns the tail.
+    pub fn writeLiftedLeaves(seed: ?Fixed64Seed, columns: anytype, position: usize, max_log_size: u32, out: []Blake2sHash) usize {
+        const width = @min(16, std.simd.suggestVectorLength(u32) orelse 1);
+        if (comptime builtin.cpu.arch != .x86_64 or width < 8) return 0;
+        if (position % width != 0 or out.len < width or getEffectiveBackendMode() == .scalar) return 0;
+        const state = seed orelse Self.initWithMode(.simd).h;
+        const count = out.len - out.len % width;
+        var at: usize = 0;
+        while (at < count) : (at += width) {
+            out[at..][0..width].* = hashColumnLanes(width, state, if (seed != null) 64 else 0, columns, position + at, true, max_log_size);
         }
-        const values: *const [4]u32 = @ptrCast(column.values.ptr + position);
-        return values.*;
+        return count;
+    }
+
+    fn hashColumnLanes(comptime width: usize, initial_state: [8]u32, initial_counter: u32, columns: anytype, position: usize, comptime lifted: bool, max_log_size: u32) [width]Blake2sHash {
+        const V = @Vector(width, u32);
+        var states: [8]V = undefined;
+        for (&states, initial_state) |*state, word| state.* = @splat(word);
+        var counter = initial_counter;
+        var at: usize = 0;
+        while (at < columns.len) : (at += 16) {
+            // Widen before converting words to bytes (16 words consume 64 bytes).
+            const count: usize = @min(16, columns.len - at);
+            var messages: [16]V = undefined;
+            for (messages[0..count], columns[at..][0..count]) |*msg, col| {
+                if (lifted and col.log_size < max_log_size) {
+                    // Each aligned four-lane sub-group shares one parity pair.
+                    const shift: std.math.Log2Int(usize) = @intCast(max_log_size - col.log_size + 1);
+                    inline for (0..width / 4) |g| {
+                        const i = ((position + 4 * g) >> shift) << 1;
+                        inline for (0..4) |j| msg.*[4 * g + j] = col.values[i + j % 2].v;
+                    }
+                } else {
+                    const values: *const [width]u32 = @ptrCast(col.values.ptr + position);
+                    msg.* = values.*;
+                }
+            }
+            @memset(messages[count..], @splat(0));
+            counter +%= @intCast(4 * count);
+            compressLanes(V, &states, &messages, counter, 0, if (at + count == columns.len) 0xffff_ffff else 0);
+        }
+        if (width == 4) return parallelStatesToDigests(&states);
+        var hashes: [width]Blake2sHash = undefined;
+        inline for (0..width) |lane| {
+            var words: [8]u32 = undefined;
+            inline for (0..8) |i| words[i] = states[i][lane];
+            hashes[lane] = @bitCast(words);
+        }
+        return hashes;
     }
 
     fn addCounter(self: *Self, inc: u32) void {
@@ -794,20 +810,29 @@ fn compressSimd(h: *[8]u32, m: *const [16]u32, t0: u32, t1: u32, f0: u32) void {
 }
 
 fn compressParallel4(h: *[8]V4, m: *const [16]V4, t0: u32, t1: u32, f0: u32) void {
-    if (comptime builtin.is_test) _ = test_parallel_simd_4_compressions.fetchAdd(1, .monotonic);
-    var v: [16]V4 = undefined;
+    compressLanes(V4, h, m, t0, t1, f0);
+}
+
+fn rotateWide(x: anytype, comptime bits: u5) @TypeOf(x) {
+    return (x >> @splat(bits)) | (x << @splat(0 -% bits));
+}
+
+fn compressLanes(comptime V: type, h: *[8]V, m: *const [16]V, t0: u32, t1: u32, f0: u32) void {
+    const rotate = if (V == V4) rotr32x4 else rotateWide;
+    if (comptime builtin.is_test) _ = test_parallel_simd_4_compressions.fetchAdd(@typeInfo(V).vector.len / 4, .monotonic);
+    var v: [16]V = undefined;
     for (0..8) |i| {
         v[i] = h[i];
         v[i + 8] = @splat(BLAKE2S_IV[i]);
     }
-    v[12] ^= @as(V4, @splat(t0));
-    v[13] ^= @as(V4, @splat(t1));
-    v[14] ^= @as(V4, @splat(f0));
+    v[12] ^= @as(V, @splat(t0));
+    v[13] ^= @as(V, @splat(t1));
+    v[14] ^= @as(V, @splat(f0));
 
     inline for (BLAKE2S_SIGMA) |s| {
         parallel4.g4Interleaved(
-            V4,
-            rotr32x4,
+            V,
+            rotate,
             &v,
             .{ 0, 1, 2, 3 },
             .{ 4, 5, 6, 7 },
@@ -817,8 +842,8 @@ fn compressParallel4(h: *[8]V4, m: *const [16]V4, t0: u32, t1: u32, f0: u32) voi
             .{ m[s[1]], m[s[3]], m[s[5]], m[s[7]] },
         );
         parallel4.g4Interleaved(
-            V4,
-            rotr32x4,
+            V,
+            rotate,
             &v,
             .{ 0, 1, 2, 3 },
             .{ 5, 6, 7, 4 },
@@ -835,4 +860,35 @@ fn compressParallel4(h: *[8]V4, m: *const [16]V4, t0: u32, t1: u32, f0: u32) voi
 test {
     _ = @import("tests/blake2s_backend.zig");
     _ = @import("tests/blake2s_dispatch.zig");
+}
+
+test "wide lifted leaves match scalar for mixed heights, block boundaries and tails" {
+    const M = @import("../fields/m31.zig").M31;
+    var data: [128]M = undefined;
+    for (&data, 0..) |*x, i| x.* = M.fromCanonical(@intCast(i * 7919));
+    var cols: [35]struct { values: []const M, log_size: u32 } = undefined;
+    for (&cols, 0..) |*col, i| {
+        const log: u32 = @intCast(1 + i % 6);
+        col.* = .{ .values = data[i..][0 .. @as(usize, 1) << @intCast(log)], .log_size = log };
+    }
+    const B = Blake2sHasher;
+    const seed = B.seedAfterFixed64WithMode(.scalar, &([_]u8{123} ** 64));
+    const saved = getDefaultBackendMode();
+    defer setDefaultBackendMode(saved);
+    var out = [_]Blake2sHash{@splat(99)} ** 35;
+    setDefaultBackendMode(.scalar);
+    try std.testing.expectEqual(0, B.writeLiftedLeaves(seed, &cols, 16, 6, &out));
+    setDefaultBackendMode(.simd);
+    for ([_]?B.Fixed64Seed{ null, seed }) |prefix| {
+        for ([_]usize{ 1, 15, 16, 17, 32, 35 }) |n| {
+            const used = B.writeLiftedLeaves(prefix, cols[0..n], 16, 6, &out);
+            if (builtin.cpu.arch == .x86_64 and (std.simd.suggestVectorLength(u32) orelse 1) >= 8) try std.testing.expectEqual(32, used);
+            var i: usize = 0;
+            while (i < used) : (i += 4) {
+                const want = B.hashLiftedM31Columns4WithMode(.scalar, prefix, cols[0..n], 16 + i, 6);
+                try std.testing.expectEqualDeep(want, out[i..][0..4].*);
+            }
+            try std.testing.expectEqual(@as(Blake2sHash, @splat(99)), out[32]);
+        }
+    }
 }

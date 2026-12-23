@@ -303,82 +303,31 @@ pub fn ForField(comptime Secure: type) type {
             denominators: []CM31,
         ) void {
             std.debug.assert(denominators.len == domain_points.len);
-            if (comptime CM31 == @import("../../fields/qm31.zig").QM31) {
-                const P = @import("../../fields/packed_qm31.zig").PackedQM31;
-                const determinant = P.splat(sample.determinant);
-                const pix = P.splat(sample.pix);
-                const piy = P.splat(sample.piy);
-                var row: usize = 0;
-                while (row + m31_mod.PACK_WIDTH <= domain_points.len) : (row += m31_mod.PACK_WIDTH) {
-                    var xs: m31_mod.PackedM31 = undefined;
-                    var ys: m31_mod.PackedM31 = undefined;
-                    for (0..m31_mod.PACK_WIDTH) |i| {
-                        xs[i] = domain_points[row + i].x.v;
-                        ys[i] = domain_points[row + i].y.v;
-                    }
-                    const result = determinant.sub(piy.mulBase(xs)).add(pix.mulBase(ys));
-                    for (0..m31_mod.PACK_WIDTH) |i| denominators[row + i] = result.lane(i);
+            const quartic = CM31 == @import("../../fields/qm31.zig").QM31;
+            const P = @import("../../fields/packed_qm31.zig").PackedQM31;
+            const w = m31_mod.PACK_WIDTH;
+            var row: usize = 0;
+            while (row + w <= domain_points.len) : (row += w) {
+                var xs: m31_mod.PackedM31 = undefined;
+                var ys: m31_mod.PackedM31 = undefined;
+                inline for (0..w) |i| {
+                    xs[i] = domain_points[row + i].x.v;
+                    ys[i] = domain_points[row + i].y.v;
                 }
-                while (row < domain_points.len) : (row += 1) denominators[row] = denominatorValue(sample, domain_points[row]);
-            } else {
-                comptime {
-                    if (@sizeOf(CirclePointM31) != 2 * @sizeOf(M31) or
-                        @offsetOf(CirclePointM31, "y") != @sizeOf(M31))
-                    {
-                        @compileError("packed circle-point layout changed");
-                    }
-                    if (@sizeOf(CM31) != 2 * @sizeOf(M31) or
-                        @offsetOf(CM31, "b") != @sizeOf(M31))
-                    {
-                        @compileError("packed CM31 layout changed");
-                    }
-                }
-
-                const point_words: [*]const M31 = @ptrCast(domain_points.ptr);
-                const denominator_words: [*]M31 = @ptrCast(denominators.ptr);
-                const determinant_re: m31_mod.Vec4u32 = @splat(sample.determinant.a.v);
-                const determinant_im: m31_mod.Vec4u32 = @splat(sample.determinant.b.v);
-                const piy_re: m31_mod.Vec4u32 = @splat(sample.piy.a.v);
-                const piy_im: m31_mod.Vec4u32 = @splat(sample.piy.b.v);
-                const pix_re: m31_mod.Vec4u32 = @splat(sample.pix.a.v);
-                const pix_im: m31_mod.Vec4u32 = @splat(sample.pix.b.v);
-
-                var row: usize = 0;
-                while (row + m31_mod.VEC_WIDTH <= domain_points.len) : (row += m31_mod.VEC_WIDTH) {
-                    const raw_lo = m31_mod.loadVec4(point_words + row * 2);
-                    const raw_hi = m31_mod.loadVec4(point_words + row * 2 + m31_mod.VEC_WIDTH);
-                    const xs = @shuffle(u32, raw_lo, raw_hi, @Vector(4, i32){ 0, 2, -1, -3 });
-                    const ys = @shuffle(u32, raw_lo, raw_hi, @Vector(4, i32){ 1, 3, -2, -4 });
-                    const real = m31_mod.addVec4(
-                        m31_mod.subVec4(determinant_re, m31_mod.mulVec4(xs, piy_re)),
-                        m31_mod.mulVec4(ys, pix_re),
-                    );
-                    const imaginary = m31_mod.addVec4(
-                        m31_mod.subVec4(determinant_im, m31_mod.mulVec4(xs, piy_im)),
-                        m31_mod.mulVec4(ys, pix_im),
-                    );
-                    const interleaved_lo = @shuffle(
-                        u32,
-                        real,
-                        imaginary,
-                        @Vector(4, i32){ 0, -1, 1, -2 },
-                    );
-                    const interleaved_hi = @shuffle(
-                        u32,
-                        real,
-                        imaginary,
-                        @Vector(4, i32){ 2, -3, 3, -4 },
-                    );
-                    m31_mod.storeVec4(denominator_words + row * 2, interleaved_lo);
-                    m31_mod.storeVec4(
-                        denominator_words + row * 2 + m31_mod.VEC_WIDTH,
-                        interleaved_hi,
-                    );
-                }
-                while (row < domain_points.len) : (row += 1) {
-                    denominators[row] = denominatorValue(sample, domain_points[row]);
+                if (quartic) {
+                    const result = P.splat(sample.determinant).sub(P.splat(sample.piy).mulBase(xs)).add(P.splat(sample.pix).mulBase(ys));
+                    inline for (0..w) |i| denominators[row + i] = result.lane(i);
+                } else {
+                    const real = coordinate(sample.determinant.a, sample.piy.a, sample.pix.a, xs, ys);
+                    const imag = coordinate(sample.determinant.b, sample.piy.b, sample.pix.b, xs, ys);
+                    inline for (0..w) |i| denominators[row + i] = CM31.fromU32Unchecked(real[i], imag[i]);
                 }
             }
+            while (row < domain_points.len) : (row += 1) denominators[row] = denominatorValue(sample, domain_points[row]);
+        }
+
+        inline fn coordinate(det: M31, piy: M31, pix: M31, xs: m31_mod.PackedM31, ys: m31_mod.PackedM31) m31_mod.PackedM31 {
+            return m31_mod.addPacked(m31_mod.subPacked(@splat(det.v), m31_mod.mulPacked(xs, @splat(piy.v))), m31_mod.mulPacked(ys, @splat(pix.v)));
         }
 
         fn batchInverseIntoCM31(values: []const CM31, out: []CM31) !void {
