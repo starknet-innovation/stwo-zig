@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
+#include <isa-l/igzip_lib.h>
+#include <isa-l/crc.h>
+#include <minizip/zip.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,6 +61,61 @@ static void hex(const Byte *data, char out[65]) {
     for (unsigned i = 0; i < 32; ++i) sprintf(out + 2*i, "%02x", data[i]);
 }
 
+/* MiniZip owns the ZIP framing. ISA-L produces one raw DEFLATE stream
+ * per member. Both uncompressed size and CRC are over the exact input.
+ * A full staging buffer is held until we know if another byte follows. */
+typedef struct {
+    zipFile file;
+    struct isal_zstream stream;
+    unsigned crc, count;
+    Byte input[256 << 10], output[256 << 10];
+    size_t used;
+} Writer;
+
+static void begin(Writer *w, const char *name) {
+    CHECK(zipOpenNewFileInZip2(w->file, name, NULL, NULL, 0, NULL, 0,
+                               NULL, Z_DEFLATED, 1, 1) == ZIP_OK, "ZIP member");
+    isal_deflate_init(&w->stream);
+    w->stream.level = ISAL_DEF_MIN_LEVEL;
+    w->crc = w->count = 0;
+    w->used = 0;
+}
+
+static void drain(Writer *w, int last) {
+    struct isal_zstream *s = &w->stream;
+    CHECK(w->used && w->used <= (1UL << 30)-w->count, "member bound");
+    w->crc = crc32_gzip_refl(w->crc, w->input, w->used);
+    w->count += (unsigned)w->used;
+    s->next_in = w->input;
+    s->avail_in = (unsigned)w->used;
+    s->end_of_stream = last;
+    do {
+        unsigned before = s->avail_in;
+        s->next_out = w->output;
+        s->avail_out = sizeof w->output;
+        CHECK(isal_deflate(s) == COMP_OK, "deflate");
+        unsigned n = sizeof w->output - s->avail_out;
+        CHECK(n || s->avail_in < before || (last && s->internal_state.state == ZSTATE_END),
+              "deflate progress");
+        if (n) CHECK(zipWriteInFileInZip(w->file, w->output, n) == ZIP_OK, "ZIP data");
+    } while (s->avail_in || (last && s->internal_state.state != ZSTATE_END));
+    w->used = 0;
+    if (last) CHECK(s->total_in == w->count &&
+                    zipCloseFileInZipRaw(w->file, w->count, w->crc) == ZIP_OK, "ZIP finish");
+}
+
+static void append(Writer *w, const Byte *data, size_t n) {
+    while (n) {
+        if (w->used == sizeof w->input) drain(w, 0);
+        size_t room = sizeof w->input - w->used;
+        size_t take = n < room ? n : room;
+        memcpy(w->input+w->used, data, take);
+        w->used += take;
+        data += take;
+        n -= take;
+    }
+}
+
 typedef struct {
     size_t count, entry, steps, sizes[MAX_SEG];
     CvmProgram *program;
@@ -68,7 +125,7 @@ typedef struct {
     size_t derived[3];
     Byte *json[4], digests[5][32];
     size_t lengths[4], records, emitted;
-    struct archive *writer;
+    Writer writer;
     EVP_MD_CTX *digest;
     int capture, sparse, check_chain;
     const char *recording;
@@ -350,17 +407,6 @@ static void execute(Job *j) {
     }
 }
 
-static void begin(Job *j, const char *name) {
-    struct archive_entry *e = archive_entry_new();
-    CHECK(e, "member allocation");
-    archive_entry_set_pathname(e, name);
-    archive_entry_set_filetype(e, AE_IFREG);
-    archive_entry_set_perm(e, 0600);
-    archive_entry_set_mtime(e, 0, 0);
-    CHECK(archive_write_header(j->writer, e) == ARCHIVE_OK, "write header");
-    archive_entry_free(e);
-}
-
 static CvmError emit(void *ctx, const Byte *buf, size_t n) {
     Job *j = ctx;
     Byte kept[7680];
@@ -377,7 +423,7 @@ static CvmError emit(void *ctx, const Byte *buf, size_t n) {
         n = at;
         buf = kept;
     }
-    if (n && archive_write_data(j->writer, buf, n) != (la_ssize_t)n) return CVM_LIMIT;
+    append(&j->writer, buf, n);
     j->emitted += n/WIDTH;
     return CVM_OK;
 }
@@ -392,26 +438,18 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     int fd = mkstemp(tmp);
     CHECK(fd >= 0, "create temporary output");
     temporary = tmp;
-    /* Store small jobs for fast decode. Large uncompressed memory.bin
-     * members can exceed the installed sidecar's 256 MiB input ceiling. */
-    size_t upper = 0;
-    for (size_t i = 0; i < j->count; ++i) upper += WIDTH*j->sizes[i];
-    for (int i = 0; i < 4; ++i) upper += j->lengths[i];
-    const char *level = j->capture ? "0" : !j->sparse ? "6" :
-                        upper > (240UL << 20) ? "1" : "0";
-    j->writer = archive_write_new();
-    CHECK(j->writer && archive_write_set_format_zip(j->writer) == ARCHIVE_OK &&
-          archive_write_set_format_option(j->writer, "zip", "compression-level", level) == ARCHIVE_OK &&
-          archive_write_set_bytes_per_block(j->writer, 1<<18) == ARCHIVE_OK &&
-          archive_write_set_bytes_in_last_block(j->writer, 1) == ARCHIVE_OK &&
-          archive_write_open_fd(j->writer, fd) == ARCHIVE_OK, "open output");
+    /* Linux reopens the existing private inode, never the user pathname. */
+    char proc[64];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    Writer *w = &j->writer;
+    w->file = zipOpen64(proc, APPEND_STATUS_CREATE);
+    CHECK(w->file, "ZIP output");
     for (int i = 0; i < 4; ++i) {
-        begin(j, members[i]);
-        CHECK(archive_write_data(j->writer, j->json[i], j->lengths[i]) == (la_ssize_t)j->lengths[i],
-              "write metadata");
-        CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK, "finish metadata");
+        begin(w, members[i]);
+        append(w, j->json[i], j->lengths[i]);
+        drain(w, 1);
     }
-    begin(j, j->capture ? "snos.cells" : members[4]);
+    begin(w, j->capture ? "snos.cells" : members[4]);
     Byte result[32];
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     ok(cvm_encode_pie(j->vm, emit, j));
@@ -422,14 +460,13 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     hex(result, receipt);
     if (j->sparse) CHECK(j->emitted >= j->records + j->sizes[0] + j->sizes[2], "cell accounting");
     if (!j->capture) CHECK(!strcmp(receipt, expected), "reconstructed PIE digest mismatch");
-    CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK &&
-          archive_write_close(j->writer) == ARCHIVE_OK &&
-          archive_write_free(j->writer) == ARCHIVE_OK, "finish archive");
+    drain(w, 1);
+    CHECK(zipClose(w->file, NULL) == ZIP_OK, "finish archive");
     struct stat st;
     CHECK(!fstat(fd, &st) && st.st_size > 0, "output length");
     CHECK(j->capture || st.st_size <= (256L << 20), "PIE exceeds sidecar input limit");
     CHECK(!fsync(fd) && !close(fd), "sync archive");
-    fprintf(stderr, "zip_bytes=%ld compression_level=%s\n", (long)st.st_size, level);
+    fprintf(stderr, "zip_bytes=%ld\n", (long)st.st_size);
     if (j->check_chain) {
         stage = "header binding";
         double start = now();
