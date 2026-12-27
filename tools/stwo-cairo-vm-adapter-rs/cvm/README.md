@@ -143,6 +143,11 @@ compact document. EOF ends the session. Treat a partial reply or a nonzero
 exit as failure. The Zig reader accepts this stream via `admit frames` and
 emits ASCII 1 only after each complete validation and byte-identical round trip.
 
+The benchmark connects each producer directly to its own Zig reader via a
+pipe. With `admit frames native.cpi`, Zig also compares every document to a
+separately generated reference before acknowledging it. The validator reuses
+up to 8 MiB of arena capacity between requests. No parsed objects survive.
+
 Direct-frames keeps a compiled C program and scratch buffers. After a dense
 Pedersen run it prepares the VM's immutable window table on the second request.
 This trades about 2.77 MiB and one-time setup for reduced builtin cost.

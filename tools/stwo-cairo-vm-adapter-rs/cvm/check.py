@@ -85,52 +85,49 @@ def samples(path, layout, repeat):
 
 
 def frames(path, layout, count):
-    # Alternate the order. Both workers re-execute the prepared program and
-    # are timed through the very same Zig validation and canonical re-encode.
+    def close_worker(process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        for stream in (process.stdin, process.stdout):
+            if stream:
+                stream.close()
+
+    # Connect each VM directly to its own Zig validator. The reference file
+    # never reaches the producer. Only a one-byte receipt crosses Python.
     from contextlib import ExitStack
-    with ExitStack() as stack:
-        def worker(*cmd):
-            return stack.enter_context(sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE,
-                                                stderr=sp.DEVNULL))
-        bridge = tools / 'cvm-bridge'
-        zig = worker(tools / 'admit', 'frames')
-        workers = {k: worker(bridge, k + '-frames', layout, path)
-                   for k in ('direct', 'native', 'public')}
-        # Drain setup and first-use allocations equally. Check every response.
+    bridge = tools / 'cvm-bridge'
+    with TemporaryDirectory() as tmp, ExitStack() as stack:
+        reference = Path(tmp) / 'native.cpi'
+        reference.write_bytes(run(bridge, 'native', layout, path))
+        workers = {}
+        for k in ('direct', 'native', 'public'):
+            producer = sp.Popen([bridge, k+'-frames', layout, path],
+                                stdin=sp.PIPE, stdout=sp.PIPE)
+            stack.callback(close_worker, producer)
+            consumer = sp.Popen([tools / 'admit', 'frames', reference],
+                                stdin=producer.stdout, stdout=sp.PIPE)
+            producer.stdout.close()
+            stack.callback(close_worker, consumer)
+            workers[k] = producer, consumer
         for i in range(-3, count):
             row = dict(mode='resident', program=path.stem, layout=layout, sample=i)
-            pair = []
             order = list(workers)
             order = order[i % 3:] + order[:i % 3]
             for k in order:
-                p = workers[k]
+                p, zig = workers[k]
                 start = time.perf_counter_ns()
                 p.stdin.write(b'\x01')
                 p.stdin.flush()
-                header = p.stdout.read(8)
-                size = int.from_bytes(header, 'little')
-                if len(header) != 8 or not 0 < size <= 64 << 20:
-                    raise RuntimeError((k, 'invalid reply length'))
-                data = p.stdout.read(size)
-                split = time.perf_counter_ns()
-                if len(data) != size:
-                    raise RuntimeError('truncated compact reply')
-                zig.stdin.write(header)
-                zig.stdin.write(data)
-                zig.stdin.flush()
                 if zig.stdout.read(1) != b'1':
-                    raise RuntimeError('Zig rejected reply')
-                end = time.perf_counter_ns()
-                row[k] = dict(compact_ns=split-start, zig_ns=end-split, wall_ns=end-start,
-                              size=size)
-                pair.append(data)
-            if not pair[0] == pair[1] == pair[2]:
-                raise RuntimeError('resident mismatch')
+                    raise RuntimeError((k, 'missing Zig validation'))
+                row[k] = dict(wall_ns=time.perf_counter_ns()-start)
             print(json.dumps(row), flush=True)
-        for p in [*workers.values(), zig]:
+        for p, zig in workers.values():
             p.stdin.close()
-            if p.stdout.read() or p.wait():
+            if zig.stdout.read() or p.wait() or zig.wait():
                 raise RuntimeError('worker shutdown')
+            zig.stdout.close()
 
 
 def cold(path, layout, count):
@@ -182,6 +179,10 @@ def zig_proof(cpu, path, layout, cpi, data):
 def check_frames(cpi):
     frame = len(cpi).to_bytes(8, 'little') + cpi
     cmd = (tools / 'admit', 'frames')
+    with TemporaryDirectory() as tmp:
+        reference = Path(tmp) / 'native.cpi'
+        reference.write_bytes(cpi + b'x')
+        run(*cmd, reference, input=frame, bad='NativeMismatch')
     if run(*cmd, input=frame * 3) != b'111':
         raise RuntimeError('wrong frame acknowledgements')
     for tail in (b'x', bytes(8), (2**30).to_bytes(8, 'little'), frame[:-1],
