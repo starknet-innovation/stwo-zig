@@ -64,6 +64,33 @@ def check(binary, case):
         reject(job, ('0' if pin[0] != '0' else '1') + pin[1:], b'digest mismatch')
         reject(pie, pin, b'unknown or duplicate member')
         if case['blocks'] == [15627905, 15627907]:
+            # Synthetic interior headers. The boundary values come from
+            # the pinned OS output. Exercise out-of-order JSON-RPC replies.
+            block = 15627904
+            start = '0x416fb113c196b5ba1e48c888c16a3330044d93b01038c8ca71a1b40b62015f7'
+            end = '0x4a9ca9a9bfe1afa8f437bf938551b1b6015ab1d35f29863165f0b2862965399'
+            reply = [{'jsonrpc': '2.0', 'id': 0, 'result': '0x534e5f4d41494e'}]
+            for i, value in enumerate([start, '0x12', '0x23', end]):
+                reply.append({'jsonrpc': '2.0', 'id': i+1, 'result': {
+                    'block_number': block+i, 'block_hash': value,
+                    'parent_hash': reply[-1]['result']['block_hash'] if i else '0x0',
+                    'new_root': case['initial_root'] if not i else case['final_root'],
+                    'status': 'ACCEPTED_ON_L1'}})
+            response, dest = work / 'headers.json', work / 'bound.zip'
+            args = [binary, 'recorded', job, dest, pin, response]
+            response.write_text(json.dumps(reply[::-1]))
+            subprocess.run(args, check=True)
+            require(identity(dest) == pin, 'recorded headers')
+            dest.unlink()
+            for key, value in [('parent_hash', '0x0'), ('new_root', '0x1'),
+                               ('block_number', block), ('status', 'REJECTED')]:
+                bad = json.loads(json.dumps(reply))
+                bad[-1]['result'][key] = value
+                response.write_text(json.dumps(bad))
+                p = subprocess.run(args, capture_output=True)
+                require(p.returncode == 1 and b'header binding' in p.stderr and not p.stdout,
+                        'bad header accepted')
+                require(not dest.exists() and not list(work.glob('bound.zip.tmp.*')), 'bad publication')
             for mutation, reason in [('frame', b'frame pointer'), ('step', b'final state'),
                                      ('order', b'cross-chunk'), ('tail', b'cell length')]:
                 with ZipFile(job) as src, ZipFile(work / 'mutant.zip', 'w') as out:

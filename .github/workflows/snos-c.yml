@@ -23,12 +23,20 @@ jobs:
           path: cvm-source
           persist-credentials: false
       - name: Install C development headers
-        run: sudo apt-get update -qq && sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev libcurl4-openssl-dev
       - name: Reconstruct mainnet leaves and check independent member digests
         working-directory: tools/starknet-block-collector/snos-c
         run: |
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" CASES="15627905-15627907 15627902-15627904 15627902-15627907 15630654-15630683"
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" OUT=build/sanitize CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      - name: Check reconstructed output against mainnet archive headers
+        if: contains(github.event.head_commit.message, '[snos-mainnet]')
+        working-directory: tools/starknet-block-collector/snos-c
+        run: |
+          src=../../../vectors/starknet/mainnet/pies/leaves/15627905-15627907.zip
+          echo "e7e76d57001b6b05eac0024d8b8262a85ce496c95e96c9f22f4f6e71079f22f6  $src" | sha256sum -c -
+          build/snos-c capture "$src" "$RUNNER_TEMP/mainnet-job.zip"
+          build/snos-c mainnet "$RUNNER_TEMP/mainnet-job.zip" "$RUNNER_TEMP/mainnet-leaf.zip" 364a9c3a07da12c832b25f4a77c6949692aebd0accd9d84605bf88980a73b40c
       - name: Compare secure Rust replay and C replay
         if: contains(github.event.head_commit.message, '[snos-bench]')
         working-directory: tools/starknet-block-collector/snos-c
@@ -59,7 +67,7 @@ jobs:
       - name: Prepare locked CPU build
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev
+          sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev libcurl4-openssl-dev
           rustup toolchain install nightly-2025-07-14 --profile minimal
           cargo fetch --locked --manifest-path tools/stwo-cairo-vm-adapter-rs/Cargo.toml
           cargo fetch --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml

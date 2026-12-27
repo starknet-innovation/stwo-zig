@@ -4,7 +4,7 @@ PIN := 5b2aa726409871adc9d6fcc09175d640b5119dfb
 OUT ?= build
 VM := $(OUT)/vm
 CFLAGS ?= -O3 -DCVM_USE_INT128
-PKGS := libarchive json-c libcrypto
+PKGS := libarchive json-c libcrypto libcurl
 .PHONY: all check FORCE
 all: $(OUT)/snos-c
 
@@ -14,9 +14,9 @@ $(VM)/.ready: Makefile
 	tar xf "$(OUT)/cvm.tar" -C "$(VM)"
 	touch $@
 
-$(OUT)/snos-c: snos.c $(VM)/.ready FORCE
+$(OUT)/snos-c: snos.c headers.c $(VM)/.ready FORCE
 	$(MAKE) -C "$(VM)" build/libcvm.a CFLAGS="$(CFLAGS)"
-	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -I$(VM)/include $$(pkg-config --cflags $(PKGS)) $< $(VM)/build/libcvm.a $$(pkg-config --libs $(PKGS)) -o "$@"
+	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -I$(VM)/include $$(pkg-config --cflags $(PKGS)) $< headers.c $(VM)/build/libcvm.a $$(pkg-config --libs $(PKGS)) -o "$@"
 
 check: all
 	python3 check.py "$(OUT)/snos-c" $(CASES)

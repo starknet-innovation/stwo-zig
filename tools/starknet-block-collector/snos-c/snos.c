@@ -27,6 +27,7 @@ static const char *names[] = {"output", "pedersen", "range_check", "ecdsa", "bit
                               "ec_op", "keccak", "poseidon", "range_check96", "add_mod", "mul_mod"};
 static const CvmBuiltin kinds[] = {CVM_OUTPUT, CVM_PEDERSEN, CVM_RANGE128, CVM_ECDSA,
     CVM_BITWISE, CVM_EC_OP, CVM_KECCAK, CVM_POSEIDON, CVM_RANGE96, CVM_ADD_MOD, CVM_MUL_MOD};
+extern int snos_headers(const Cvm *, const char *);
 static const char *stage;
 static char *temporary;
 
@@ -69,7 +70,9 @@ typedef struct {
     size_t lengths[4], records, emitted;
     struct archive *writer;
     EVP_MD_CTX *digest;
-    int capture, sparse;
+    int capture, sparse, check_chain;
+    const char *recording;
+    double header_ms;
 } Job;
 
 static json_object *field(json_object *o, const char *key) {
@@ -416,6 +419,13 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK &&
           archive_write_close(j->writer) == ARCHIVE_OK &&
           archive_write_free(j->writer) == ARCHIVE_OK && !fsync(fd) && !close(fd), "finish archive");
+    if (j->check_chain) {
+        stage = "header binding";
+        double start = now();
+        CHECK(snos_headers(j->vm, j->recording), "chain, height, root or hash mismatch");
+        j->header_ms = (now()-start)*1e3;
+        stage = "publication";
+    }
     CHECK(link(tmp, path) == 0, "cannot publish (destination must be new)");
     CHECK(unlink(tmp) == 0, "temporary cleanup");
     temporary = NULL;
@@ -425,16 +435,20 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
 int main(int argc, char **argv) {
     stage = "usage";
     int capture = argc == 4 && !strcmp(argv[1], "capture");
-    int sparse = argc == 5 && !strcmp(argv[1], "build");
+    int chain = (argc == 5 && !strcmp(argv[1], "mainnet")) ||
+                (argc == 6 && !strcmp(argv[1], "recorded"));
+    int sparse = chain || (argc == 5 && !strcmp(argv[1], "build"));
     int replay = argc == 5 && !strcmp(argv[1], "replay");
     CHECK(capture || ((sparse || replay) && strlen(argv[4]) == 64),
-          "capture REFERENCE.zip JOB.zip | build JOB.zip PIE.zip DIGEST | replay SOURCE.zip PIE.zip DIGEST");
+          "capture REFERENCE.zip JOB.zip | build|mainnet JOB.zip PIE.zip DIGEST | recorded JOB.zip PIE.zip DIGEST HEADERS.json | replay SOURCE.zip PIE.zip DIGEST");
     CHECK(!atexit(cleanup), "cleanup");
     double start = now();
     Job *j = calloc(1, sizeof *j);
     CHECK(j && (j->digest = EVP_MD_CTX_new()), "allocation");
     j->capture = capture;
     j->sparse = sparse;
+    j->check_chain = chain;
+    j->recording = argc == 6 ? argv[5] : NULL;
     stage = "metadata";
     int fd = open(argv[2], O_RDONLY);
     struct stat s;
@@ -459,9 +473,9 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "mode=%s steps=%zu cells_in=%zu cells_out=%zu derived_stack=%zu "
             "derived_output=%zu metadata_ms=%.3f read_ms=%.3f execute_validate_ms=%.3f "
-            "encode_publish_ms=%.3f total_ms=%.3f\n",
+            "encode_publish_ms=%.3f headers_ms=%.3f total_ms=%.3f\n",
             argv[1], j->steps, j->records, j->emitted, j->derived[1], j->derived[2],
-            (ready-start)*1e3, (loaded-ready)*1e3, (ran-loaded)*1e3, (end-ran)*1e3, (end-start)*1e3);
+            (ready-start)*1e3, (loaded-ready)*1e3, (ran-loaded)*1e3, (end-ran)*1e3-j->header_ms, j->header_ms, (end-start)*1e3);
     cvm_free(j->vm);
     cvm_program_free(j->program);
     cvm_pedersen_table_free(j->table);
