@@ -1,4 +1,6 @@
-# Slice 2 qualification record
+# Initial stream qualification record
+
+For the linked execution path, see [the follow-up benchmark](BENCHMARK.md).
 
 The reference is starknet-innovation/stwo-zig at 98a1d626598796a51f50ee7f51bde892068d25e7
 (merged #535). Cairo VM C at 60f9987 includes #29 and #31. The program files

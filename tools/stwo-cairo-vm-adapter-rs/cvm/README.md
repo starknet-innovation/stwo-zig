@@ -7,7 +7,8 @@ The associated profile repair synchronizes the two asset manifests to the
 existing reader and vector pins. Reinstall the profiles before running Zig. The adapter
 owner must review the local extraction in [adapter.patch](adapter.patch) before
 adoption. Removing this directory rolls back the experiment.
-See [results and limitations](RESULTS.md) for the executed checks.
+See [linked timings and verification](BENCHMARK.md) and the
+[original stream results and limitations](RESULTS.md).
 
 ## Run
 
