@@ -39,6 +39,9 @@ static void cleanup(void) {
     if (temporary) unlink(temporary);
 }
 static void fail(const char *what) {
+    /* A malformed stream can fail in both threads. Only one runs atexit. */
+    static pthread_mutex_t stopping = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&stopping);
     fprintf(stderr, "snos-c: %s: %s\n", stage, what);
     exit(EXIT_FAILURE);
 }
@@ -73,15 +76,20 @@ typedef struct {
     int last;
 } Slot;
 typedef struct {
-    zipFile file;
-    struct isal_zstream stream;
-    unsigned crc, count;
-    Byte output[BATCH];
     Slot slots[SLOTS];
     size_t used, slot;
     sem_t available, ready;
     pthread_t worker;
-    int parallel;
+    void (*consume)(void *, Slot *);
+    void *context;
+} Pipe;
+
+typedef struct {
+    zipFile file;
+    struct isal_zstream stream;
+    unsigned crc, count;
+    Byte output[BATCH];
+    Pipe pipe;
 } Writer;
 
 static void begin(Writer *w, const char *name) {
@@ -90,10 +98,11 @@ static void begin(Writer *w, const char *name) {
     isal_deflate_init(&w->stream);
     w->stream.level = ISAL_DEF_MIN_LEVEL;
     w->crc = w->count = 0;
-    w->used = 0;
+    w->pipe.used = 0;
 }
 
-static void compress_slot(Writer *w, Slot *slot) {
+static void compress_slot(void *ctx, Slot *slot) {
+    Writer *w = ctx;
     int last = slot->last;
     struct isal_zstream *s = &w->stream;
     CHECK(slot->n && slot->n <= (1UL << 30)-w->count, "member bound");
@@ -116,54 +125,58 @@ static void compress_slot(Writer *w, Slot *slot) {
                     zipCloseFileInZipRaw(w->file, w->count, w->crc) == ZIP_OK, "ZIP finish");
 }
 
-/* One producer owns the VM and SHA state. Only the consumer touches
- * MiniZip and ISA-L until joined. Count the current write slot as busy. */
+/* One FIFO shared across disjoint load and publish phases. The producer
+ * owns one slot even before its first submission. A consumer releases it
+ * only after use. Join before touching the consumer's VM or ZIP handle. */
 static void acquire(sem_t *sem) {
     while (sem_wait(sem)) CHECK(errno == EINTR, "queue wait");
 }
-static void *compress_memory(void *ctx) {
-    Writer *w = ctx;
+
+static void *consume_slots(void *ctx) {
+    Pipe *p = ctx;
     for (size_t i = 0;; i = (i+1)%SLOTS) {
-        acquire(&w->ready);
-        int last = w->slots[i].last;
-        compress_slot(w, &w->slots[i]);
-        CHECK(!sem_post(&w->available), "release slot");
+        acquire(&p->ready);
+        int last = p->slots[i].last;
+        p->consume(p->context, &p->slots[i]);
+        CHECK(!sem_post(&p->available), "release slot");
         if (last) return NULL;
     }
 }
 
-static void start_memory(Writer *w) {
-    CHECK(!sem_init(&w->ready, 0, 0) && !sem_init(&w->available, 0, SLOTS-1), "output queue");
-    w->parallel = 1;
-    CHECK(!pthread_create(&w->worker, NULL, compress_memory, w), "writer creation");
+static void start_pipe(Pipe *p, void (*consume)(void *, Slot *), void *ctx) {
+    CHECK(!sem_init(&p->ready, 0, 0) && !sem_init(&p->available, 0, SLOTS-1), "queue");
+    p->consume = consume;
+    p->context = ctx;
+    CHECK(!pthread_create(&p->worker, NULL, consume_slots, p), "worker creation");
 }
 
-static void drain(Writer *w, int last) {
-    Slot *slot = &w->slots[w->slot];
+static void submit(Pipe *p, int last) {
+    Slot *slot = &p->slots[p->slot];
     slot->last = last;
-    slot->n = w->used;
-    w->used = 0;
-    if (!w->parallel) {
-        compress_slot(w, slot);
+    slot->n = p->used;
+    p->used = 0;
+    if (!p->consume) {
+        compress_slot(p->context, slot);
         return;
     }
-    CHECK(!sem_post(&w->ready), "submit slot");
+    CHECK(!sem_post(&p->ready), "submit slot");
     if (last) {
-        CHECK(!pthread_join(w->worker, NULL), "writer join");
-        CHECK(!sem_destroy(&w->ready) && !sem_destroy(&w->available), "output queue cleanup");
+        CHECK(!pthread_join(p->worker, NULL), "worker join");
+        CHECK(!sem_destroy(&p->ready) && !sem_destroy(&p->available), "queue cleanup");
+        p->slot = 0;
     } else {
-        acquire(&w->available);
-        w->slot = (w->slot+1)%SLOTS;
+        acquire(&p->available);
+        p->slot = (p->slot+1)%SLOTS;
     }
 }
 
-static void append(Writer *w, const Byte *data, size_t n) {
+static void append(Pipe *p, const Byte *data, size_t n) {
     while (n) {
-        if (w->used == BATCH) drain(w, 0);
-        size_t room = BATCH - w->used;
+        if (p->used == BATCH) submit(p, 0);
+        size_t room = BATCH - p->used;
         size_t take = n < room ? n : room;
-        memcpy(w->slots[w->slot].data+w->used, data, take);
-        w->used += take;
+        memcpy(p->slots[p->slot].data+p->used, data, take);
+        p->used += take;
         data += take;
         n -= take;
     }
@@ -383,8 +396,20 @@ static void read_exact(Reader *r, Byte *buf, size_t n, int last) {
     r->crc = crc32_gzip_refl(r->crc, buf, n);
 }
 
+static void install_cells(void *ctx, Slot *s) {
+    Job *j = ctx;
+    if (j->sparse) {
+        for (size_t k = 0; k < s->n; k += WIDTH) {
+            unsigned long seg = (word(s->data+k) >> 47) & 65535;
+            CHECK(seg && seg != 2, "source contains program or output");
+        }
+    }
+    ok(cvm_load_pie(j->vm, s->data, s->n));
+}
+
 static void load_cells(Job *j, Reader *r) {
-    Byte buf[WIDTH*CHUNK];
+    Pipe *p = &j->writer.pipe;
+    _Static_assert(WIDTH*CHUNK <= BATCH, "queue slot");
     unsigned long prev = (1UL << 63) - 1;
     size_t length = r->memory.uncompressed_size;
     CHECK(length && !(length % WIDTH), "cell length");
@@ -397,19 +422,17 @@ static void load_cells(Job *j, Reader *r) {
     isal_inflate_init(&r->state);
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     j->records = length/WIDTH;
+    start_pipe(p, install_cells, j);
     while (length) {
-        size_t n = length > sizeof buf ? sizeof buf : length;
+        Byte *buf = p->slots[p->slot].data;
+        size_t n = length > WIDTH*CHUNK ? WIDTH*CHUNK : length;
         read_exact(r, buf, n, n == length);
         CHECK(word(buf) > prev, "cross-chunk cell order");
-        if (j->sparse) {
-            for (size_t k = 0; k < n; k += WIDTH) {
-                unsigned long seg = (word(buf+k) >> 47) & 65535;
-                CHECK(seg && seg != 2, "source contains program or output");
-            }
-        } else CHECK(EVP_DigestUpdate(j->digest, buf, n), "memory hash");
-        ok(cvm_load_pie(j->vm, buf, n));
+        if (!j->sparse) CHECK(EVP_DigestUpdate(j->digest, buf, n), "memory hash");
         prev = word(buf+n-WIDTH);
         length -= n;
+        p->used = n;
+        submit(p, length == 0);
     }
     CHECK(!r->remaining && r->crc == r->memory.crc && unzCloseCurrentFile(r->file) == UNZ_OK &&
           unzClose(r->file) == UNZ_OK, "memory length or CRC");
@@ -518,7 +541,7 @@ static CvmError emit(void *ctx, const Byte *buf, size_t n) {
         n = at;
         buf = kept;
     }
-    append(&j->writer, buf, n);
+    append(&j->writer.pipe, buf, n);
     j->emitted += n/WIDTH;
     return CVM_OK;
 }
@@ -541,15 +564,17 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     CHECK(w->file, "ZIP output");
     for (int i = 0; i < 4; ++i) {
         begin(w, members[i]);
-        append(w, j->json[i], j->lengths[i]);
-        drain(w, 1);
+        w->pipe.context = w;
+        w->pipe.consume = NULL; /* Small metadata stays synchronous. */
+        append(&w->pipe, j->json[i], j->lengths[i]);
+        submit(&w->pipe, 1);
     }
     begin(w, j->capture ? "snos.cells" : members[4]);
-    start_memory(w);
+    start_pipe(&w->pipe, compress_slot, w);
     Byte result[32];
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     ok(cvm_encode_pie(j->vm, emit, j));
-    drain(w, 1);
+    submit(&w->pipe, 1);
     CHECK(EVP_DigestFinal_ex(j->digest, result, NULL), "sha final");
     if (!j->sparse) CHECK(!memcmp(j->digests[4], result, 32), "source memory mismatch");
     else memcpy(j->digests[4], result, 32);
