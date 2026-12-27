@@ -76,10 +76,49 @@ obtaining the original PIE. The compressed sparse job for 30 blocks occupied
 
 ## Proof qualification
 
-Two CI runs are pending qualification. The [first build](https://github.com/starknet-innovation/stwo-zig/actions/runs/52166828465)
-uses an earlier uncompressed writer. The [paired build](https://github.com/starknet-innovation/stwo-zig/actions/runs/52168568022)
-uses the compressed writer and checks proof parity on 15627905–15627907.
-Neither job is counted as verified here.
+[Paired proof run on 354507df](https://github.com/starknet-innovation/stwo-zig/actions/runs/52170747744)
+passed for 15627905–15627907. The C-reconstructed ZIP and the original Rust ZIP
+were fed separately to the same ReleaseFast CPU product. The compact input
+digests matched. Both Zig verifications passed and cmp found the binary proofs
+identical. The official Rust verifier accepted the reconstructed proof and
+rejected a 1,024-byte prefix. The [proof and reports](https://github.com/starknet-innovation/stwo-zig/actions/runs/52170747744/artifacts/18001682157)
+are retained until January 10, 2027.
+
+| Stage | Seconds |
+| --- | ---: |
+| One-time capture from an existing Rust PIE | 0.193 |
+| Sparse reconstruction including 0.485 s of live RPC | 0.659 |
+| Bootloader and adapter | 1.249 |
+| Zig CPU proving | 15.416 |
+| Proof encoding | 0.242 |
+| Zig verification | 0.015 |
+| Independent Rust verification | 0.148 |
+| Whole make prove-live invocation excluding capture | 18.46 |
+
+The whole invocation includes Make and harness overhead with the products
+already installed. GNU time reported a maximum RSS of 3,913,860 KiB. The CPU
+product took 17.028 s through publication for the reconstructed PIE and
+16.304 s for the original ZIP with a warm cache. The fixed order and single
+sample do not establish a proof speedup.
+
+The [initial Linux proof](https://github.com/starknet-innovation/stwo-zig/actions/runs/52166828465)
+for mainnet 15627905–15627907 passed Zig verification. The pinned nightly
+could not build the locked verifier unaided. A [separate check](https://github.com/starknet-innovation/stwo-zig/actions/runs/52170386791)
+first pinned the retained proof SHA-256, then verified it with the official
+Rust verifier and required rejection of a 1,024-byte prefix. The compiler
+features const_slice_reverse and lazy_get were enabled for the existing
+lock and nightly. No checks or dependency sources changed.
+
+That earlier stored ZIP produced 2,069,779 proof bytes with SHA-256
+`8bcc95ab7b341b38abb60d9dafdae0b6f6ba5ff4c50abd140e7c04a2c60488a2`.
+The compact input SHA-256 was
+`0b7c0a98594b8ef64b28a70984d4548bcd9dda097da4f57fa8f6b75e716955bf`,
+matching the [historical report](../../../vectors/starknet/mainnet/pipeline/15627902-15627907_x2/15627905-15627907.report.json).
+The proof bytes differed from that historical macOS build.
+
+The [earlier pairing attempt](https://github.com/starknet-innovation/stwo-zig/actions/runs/52168568022)
+stopped at verifier compilation. The [first retained-proof retry](https://github.com/starknet-innovation/stwo-zig/actions/runs/52170180376)
+still lacked lazy_get. The successful paired run used both compiler features.
 
 ## Remaining work
 
