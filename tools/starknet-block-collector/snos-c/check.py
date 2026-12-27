@@ -85,12 +85,75 @@ def check(binary, case):
                 reject(work / 'mutant.zip', pin, reason)
 
 
+def compare(binary, rust, case, rounds):
+    """Paired full PIE replay. Sparse preparation and proof time stay separate."""
+    import re
+    import statistics
+    import time
+    source = VECTORS / case['file']
+    with source.open('rb') as f:
+        require(digest(f).hex() == case['sha256'], 'source')
+    pin = identity(source)
+    with TemporaryDirectory() as folder:
+        work = Path(folder)
+        job, pie = work / 'job.zip', work / 'out.zip'
+        subprocess.run([binary, 'capture', source, job], check=True)
+        commands = {'rust': [rust, source, pie], 'replay': [binary, 'replay', source, pie, pin],
+                    'build': [binary, 'build', job, pie, pin]}
+        data = {k: [] for k in commands}
+        for i in range(rounds):
+            order = list(commands)
+            for k in order[i % 3:] + order[:i % 3]:
+                log = work / 'rss'
+                start = time.monotonic_ns()
+                p = subprocess.run(['/usr/bin/time', '-f', '%M', '-o', log, *commands[k]],
+                                   capture_output=True, text=True)
+                wall_ms = (time.monotonic_ns()-start)/1e6
+                require(p.returncode == 0, p.stderr[-1800:])
+                metrics = {name: float(value) for name, value in re.findall(r'(\w+_ms)=([\d.]+)', p.stderr)}
+                metrics.update(wall_ms=wall_ms, rss_kib=int(log.read_text()), bytes=pie.stat().st_size)
+                if k == 'rust':
+                    # Secure replay checks compatibility inside the VM. Hash memory
+                    # separately because the serializer can reorder JSON maps.
+                    with ZipFile(pie) as a, ZipFile(source) as b:
+                        with a.open('memory.bin') as ma, b.open('memory.bin') as mb:
+                            require(digest(ma) == digest(mb), 'Rust memory divergence')
+                        for member in ('metadata.json', 'version.json'):
+                            require(json.loads(a.read(member)) == json.loads(b.read(member)), member)
+                else:
+                    require(identity(pie) == pin, 'C member divergence')
+                pie.unlink()
+                data[k].append(metrics)
+                print('sample', source.stem, i, k, json.dumps(metrics), flush=True)
+        for k, rows in data.items():
+            print('median', source.stem, k,
+                  json.dumps({key: statistics.median(r[key] for r in rows) for key in rows[0]}), flush=True)
+
+
+def check_lock():
+    import tomllib
+    def packages(path):
+        return {(p['name'], p['version'], p.get('source'), p.get('checksum'))
+                for p in tomllib.loads(path.read_text())['package'] if 'source' in p}
+    source = ROOT / 'tools/stwo-cairo-vm-adapter-rs/Cargo.lock'
+    require(not (packages(Path(sys.argv[2])) - packages(source)), 'reference dependency drift')
+
+
 if __name__ == '__main__':
+    if sys.argv[1] == 'lock':
+        check_lock()
+        sys.exit(0)
+    import os
+    rust = os.getenv('RUST_REPLAY')
     fixtures = json.loads((VECTORS / 'manifest.json').read_bytes())['pies']
     wanted = set(sys.argv[2:] or ['15627905-15627907'])
     for case in fixtures:
         key = Path(case['file']).stem
         if case['initial_root'] and key in wanted:
-            check(Path(sys.argv[1]).resolve(), case)
+            binary = Path(sys.argv[1]).resolve()
+            if rust:
+                compare(binary, rust, case, int(os.getenv('ROUNDS', '3')))
+            else:
+                check(binary, case)
             wanted.remove(key)
     require(not wanted, f'unknown cases {wanted}')

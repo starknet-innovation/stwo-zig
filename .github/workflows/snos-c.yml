@@ -29,6 +29,10 @@ jobs:
         run: |
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" CASES="15627905-15627907 15627902-15627904 15627902-15627907 15630654-15630683"
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" OUT=build/sanitize CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      - name: Compare secure Rust replay and C replay
+        if: contains(github.event.head_commit.message, '[snos-bench]')
+        working-directory: tools/starknet-block-collector/snos-c
+        run: make -j3 benchmark CVM="$GITHUB_WORKSPACE/cvm-source" CASES="15627905-15627907 15630654-15630683"
   prove:
     if: contains(github.event.head_commit.message, '[snos-proof]')
     runs-on: ubuntu-24.04
@@ -63,12 +67,14 @@ jobs:
       - name: Reconstruct block range 15627905 to 15627907
         run: |
           dir=tools/starknet-block-collector/snos-c
-          make -j3 -C "$dir" CVM="$GITHUB_WORKSPACE/cvm-source"
+          mv cvm-source "$RUNNER_TEMP/cvm-source"
+          make -j3 -C "$dir" CVM="$RUNNER_TEMP/cvm-source" OUT="$RUNNER_TEMP/snos-build"
           src=vectors/starknet/mainnet/pies/leaves/15627905-15627907.zip
           echo "e7e76d57001b6b05eac0024d8b8262a85ce496c95e96c9f22f4f6e71079f22f6  $src" | sha256sum -c -
-          "$dir/build/snos-c" capture "$src" "$RUNNER_TEMP/job.zip"
-          /usr/bin/time -v "$dir/build/snos-c" build "$RUNNER_TEMP/job.zip" "$RUNNER_TEMP/leaf.zip" 364a9c3a07da12c832b25f4a77c6949692aebd0accd9d84605bf88980a73b40c
+          "$RUNNER_TEMP/snos-build/snos-c" capture "$src" "$RUNNER_TEMP/job.zip"
+          /usr/bin/time -v "$RUNNER_TEMP/snos-build/snos-c" build "$RUNNER_TEMP/job.zip" "$RUNNER_TEMP/leaf.zip" 364a9c3a07da12c832b25f4a77c6949692aebd0accd9d84605bf88980a73b40c
           python3 "$dir/../pie_info.py" "$RUNNER_TEMP/leaf.zip"
+          git status --porcelain
       - name: Build the installed CPU prover and bootloader
         run: zig build stwo-cairo-cpu -Doptimize=ReleaseFast -j2
       - name: Prove the reconstructed PIE and verify in Zig

@@ -61,6 +61,7 @@ static void hex(const Byte *data, char out[65]) {
 typedef struct {
     size_t count, entry, steps, sizes[MAX_SEG];
     CvmProgram *program;
+    CvmPedersenTable *table;
     Cvm *vm;
     Byte *marks[3];
     size_t derived[3];
@@ -68,7 +69,7 @@ typedef struct {
     size_t lengths[4], records, emitted;
     struct archive *writer;
     EVP_MD_CTX *digest;
-    int capture;
+    int capture, sparse;
 } Job;
 
 static json_object *field(json_object *o, const char *key) {
@@ -173,6 +174,11 @@ static void prepare(Job *j) {
     j->vm = cvm_new(j->program, j->sizes, j->count, CVM_BLAKE | CVM_BLAKE_FINAL | CVM_QM31);
     CHECK(j->vm, "VM allocation");
     for (int i = 0; i < 11; ++i) ok(cvm_bind(j->vm, i+2, kinds[i]));
+    /* One immutable window table per dense job, no witness cache. */
+    if (j->sizes[3] >= 3*1024) {
+        j->table = cvm_pedersen_table_new();
+        if (j->table) cvm_use_table(j->vm, j->table);
+    }
     if (j->capture) {
         for (int i = 1; i <= 2; ++i) {
             j->marks[i] = calloc(j->sizes[i], 1);
@@ -207,7 +213,7 @@ static void load_cells(Job *j, struct archive *a, size_t length) {
         }
         unsigned long first = word(buf);
         CHECK(first > prev, "cross-chunk cell order");
-        if (!j->capture) {
+        if (j->sparse) {
             for (size_t k = 0; k < n; k += WIDTH) {
                 unsigned long seg = (word(buf+k) >> 47) & 65535;
                 CHECK(seg && seg != 2, "source contains program or output");
@@ -218,7 +224,7 @@ static void load_cells(Job *j, struct archive *a, size_t length) {
         length -= n;
     }
     CHECK(archive_read_data(a, buf, 1) == 0, "memory length or CRC");
-    if (j->capture) CHECK(EVP_DigestFinal_ex(j->digest, j->digests[4], NULL), "memory hash");
+    if (!j->sparse) CHECK(EVP_DigestFinal_ex(j->digest, j->digests[4], NULL), "memory hash");
 }
 
 /* Get metadata before reserving cells, independent of central directory order.
@@ -236,7 +242,7 @@ static void read_job(Job *j, int fd, int cells) {
         CHECK(path && archive_entry_filetype(e) == AE_IFREG && !archive_entry_is_encrypted(e),
               "unexpected entry");
         int i = 0;
-        while (i < 5 && strcmp(path, i == 4 && !j->capture ? "snos.cells" : members[i])) ++i;
+        while (i < 5 && strcmp(path, i == 4 && j->sparse ? "snos.cells" : members[i])) ++i;
         CHECK(i < 5 && !(mask & (1u<<i)), "unknown or duplicate member");
         mask |= 1u<<i;
         la_int64_t size = archive_entry_size(e);
@@ -306,7 +312,7 @@ static void execute(Job *j) {
     CvmAddr stop = {14,0};
     for (int i = 0; i < FRAME; ++i) pointer(j, i, i+2, 0);
     cvm_start(j->vm, (CvmRegs){{0,j->entry}, FRAME, FRAME});
-    cvm_assigned_only(j->vm, j->capture);
+    cvm_assigned_only(j->vm, !j->sparse);
     CvmRegs rows[CHUNK];
     for (size_t left = j->steps; left;) {
         size_t n = j->capture && left > CHUNK ? CHUNK : left, done = 0;
@@ -385,7 +391,8 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     temporary = tmp;
     j->writer = archive_write_new();
     CHECK(j->writer && archive_write_set_format_zip(j->writer) == ARCHIVE_OK &&
-          archive_write_set_format_option(j->writer, "zip", "compression", "store") == ARCHIVE_OK &&
+          archive_write_set_format_option(j->writer, "zip", "compression",
+                                          j->capture || j->sparse ? "store" : "deflate") == ARCHIVE_OK &&
           archive_write_set_bytes_per_block(j->writer, 1<<18) == ARCHIVE_OK &&
           archive_write_set_bytes_in_last_block(j->writer, 1) == ARCHIVE_OK &&
           archive_write_open_fd(j->writer, fd) == ARCHIVE_OK, "open output");
@@ -400,10 +407,11 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     ok(cvm_encode_pie(j->vm, emit, j));
     CHECK(EVP_DigestFinal_ex(j->digest, result, NULL), "sha final");
-    if (j->capture) CHECK(!memcmp(j->digests[4], result, 32), "source memory mismatch");
+    if (!j->sparse) CHECK(!memcmp(j->digests[4], result, 32), "source memory mismatch");
     else memcpy(j->digests[4], result, 32);
     hash(j->digests, sizeof j->digests, result);
     hex(result, receipt);
+    if (j->sparse) CHECK(j->emitted >= j->records + j->sizes[0] + j->sizes[2], "cell accounting");
     if (!j->capture) CHECK(!strcmp(receipt, expected), "reconstructed PIE digest mismatch");
     CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK &&
           archive_write_close(j->writer) == ARCHIVE_OK &&
@@ -417,13 +425,16 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
 int main(int argc, char **argv) {
     stage = "usage";
     int capture = argc == 4 && !strcmp(argv[1], "capture");
-    CHECK(capture || (argc == 5 && !strcmp(argv[1], "build") && strlen(argv[4]) == 64),
-          "capture REFERENCE.zip JOB.zip | build JOB.zip PIE.zip EXPECTED_DIGEST");
+    int sparse = argc == 5 && !strcmp(argv[1], "build");
+    int replay = argc == 5 && !strcmp(argv[1], "replay");
+    CHECK(capture || ((sparse || replay) && strlen(argv[4]) == 64),
+          "capture REFERENCE.zip JOB.zip | build JOB.zip PIE.zip DIGEST | replay SOURCE.zip PIE.zip DIGEST");
     CHECK(!atexit(cleanup), "cleanup");
     double start = now();
     Job *j = calloc(1, sizeof *j);
     CHECK(j && (j->digest = EVP_MD_CTX_new()), "allocation");
     j->capture = capture;
+    j->sparse = sparse;
     stage = "metadata";
     int fd = open(argv[2], O_RDONLY);
     struct stat s;
@@ -442,6 +453,10 @@ int main(int argc, char **argv) {
     stage = "publication";
     publish(j, argv[3], capture ? NULL : argv[4], receipt);
     double end = now();
+    if (j->sparse) {
+        j->derived[2] = j->sizes[2];
+        j->derived[1] = j->emitted - j->records - j->sizes[0] - j->derived[2];
+    }
     fprintf(stderr, "mode=%s steps=%zu cells_in=%zu cells_out=%zu derived_stack=%zu "
             "derived_output=%zu metadata_ms=%.3f read_ms=%.3f execute_validate_ms=%.3f "
             "encode_publish_ms=%.3f total_ms=%.3f\n",
@@ -449,6 +464,7 @@ int main(int argc, char **argv) {
             (ready-start)*1e3, (loaded-ready)*1e3, (ran-loaded)*1e3, (end-ran)*1e3, (end-start)*1e3);
     cvm_free(j->vm);
     cvm_program_free(j->program);
+    cvm_pedersen_table_free(j->table);
     EVP_MD_CTX_free(j->digest);
     for (int i = 0; i < 4; ++i) free(j->json[i]);
     free(j->marks[1]);
