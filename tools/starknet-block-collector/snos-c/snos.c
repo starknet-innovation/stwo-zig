@@ -4,6 +4,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include <minizip/unzip.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <json-c/json.h>
 #include <openssl/evp.h>
 #include <stdio.h>
@@ -63,12 +66,22 @@ static void hex(const Byte *data, char out[65]) {
 /* MiniZip owns the ZIP framing. ISA-L produces one raw DEFLATE stream
  * per member. Both uncompressed size and CRC are over the exact input.
  * A full staging buffer is held until we know if another byte follows. */
+enum { SLOTS = 3, BATCH = 256 << 10 };
+typedef struct {
+    Byte data[BATCH];
+    size_t n;
+    int last;
+} Slot;
 typedef struct {
     zipFile file;
     struct isal_zstream stream;
     unsigned crc, count;
-    Byte input[256 << 10], output[256 << 10];
-    size_t used;
+    Byte output[BATCH];
+    Slot slots[SLOTS];
+    size_t used, slot;
+    sem_t available, ready;
+    pthread_t worker;
+    int parallel;
 } Writer;
 
 static void begin(Writer *w, const char *name) {
@@ -80,13 +93,14 @@ static void begin(Writer *w, const char *name) {
     w->used = 0;
 }
 
-static void drain(Writer *w, int last) {
+static void compress_slot(Writer *w, Slot *slot) {
+    int last = slot->last;
     struct isal_zstream *s = &w->stream;
-    CHECK(w->used && w->used <= (1UL << 30)-w->count, "member bound");
-    w->crc = crc32_gzip_refl(w->crc, w->input, w->used);
-    w->count += (unsigned)w->used;
-    s->next_in = w->input;
-    s->avail_in = (unsigned)w->used;
+    CHECK(slot->n && slot->n <= (1UL << 30)-w->count, "member bound");
+    w->crc = crc32_gzip_refl(w->crc, slot->data, slot->n);
+    w->count += (unsigned)slot->n;
+    s->next_in = slot->data;
+    s->avail_in = (unsigned)slot->n;
     s->end_of_stream = last;
     do {
         unsigned before = s->avail_in;
@@ -98,17 +112,57 @@ static void drain(Writer *w, int last) {
               "deflate progress");
         if (n) CHECK(zipWriteInFileInZip(w->file, w->output, n) == ZIP_OK, "ZIP data");
     } while (s->avail_in || (last && s->internal_state.state != ZSTATE_END));
-    w->used = 0;
     if (last) CHECK(s->total_in == w->count &&
                     zipCloseFileInZipRaw(w->file, w->count, w->crc) == ZIP_OK, "ZIP finish");
 }
 
+/* One producer owns the VM and SHA state. Only the consumer touches
+ * MiniZip and ISA-L until joined. Count the current write slot as busy. */
+static void acquire(sem_t *sem) {
+    while (sem_wait(sem)) CHECK(errno == EINTR, "queue wait");
+}
+static void *compress_memory(void *ctx) {
+    Writer *w = ctx;
+    for (size_t i = 0;; i = (i+1)%SLOTS) {
+        acquire(&w->ready);
+        int last = w->slots[i].last;
+        compress_slot(w, &w->slots[i]);
+        CHECK(!sem_post(&w->available), "release slot");
+        if (last) return NULL;
+    }
+}
+
+static void start_memory(Writer *w) {
+    CHECK(!sem_init(&w->ready, 0, 0) && !sem_init(&w->available, 0, SLOTS-1), "output queue");
+    w->parallel = 1;
+    CHECK(!pthread_create(&w->worker, NULL, compress_memory, w), "writer creation");
+}
+
+static void drain(Writer *w, int last) {
+    Slot *slot = &w->slots[w->slot];
+    slot->last = last;
+    slot->n = w->used;
+    w->used = 0;
+    if (!w->parallel) {
+        compress_slot(w, slot);
+        return;
+    }
+    CHECK(!sem_post(&w->ready), "submit slot");
+    if (last) {
+        CHECK(!pthread_join(w->worker, NULL), "writer join");
+        CHECK(!sem_destroy(&w->ready) && !sem_destroy(&w->available), "output queue cleanup");
+    } else {
+        acquire(&w->available);
+        w->slot = (w->slot+1)%SLOTS;
+    }
+}
+
 static void append(Writer *w, const Byte *data, size_t n) {
     while (n) {
-        if (w->used == sizeof w->input) drain(w, 0);
-        size_t room = sizeof w->input - w->used;
+        if (w->used == BATCH) drain(w, 0);
+        size_t room = BATCH - w->used;
         size_t take = n < room ? n : room;
-        memcpy(w->input+w->used, data, take);
+        memcpy(w->slots[w->slot].data+w->used, data, take);
         w->used += take;
         data += take;
         n -= take;
@@ -491,9 +545,11 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
         drain(w, 1);
     }
     begin(w, j->capture ? "snos.cells" : members[4]);
+    start_memory(w);
     Byte result[32];
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     ok(cvm_encode_pie(j->vm, emit, j));
+    drain(w, 1);
     CHECK(EVP_DigestFinal_ex(j->digest, result, NULL), "sha final");
     if (!j->sparse) CHECK(!memcmp(j->digests[4], result, 32), "source memory mismatch");
     else memcpy(j->digests[4], result, 32);
@@ -501,7 +557,6 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     hex(result, receipt);
     if (j->sparse) CHECK(j->emitted >= j->records + j->sizes[0] + j->sizes[2], "cell accounting");
     if (!j->capture) CHECK(!strcmp(receipt, expected), "reconstructed PIE digest mismatch");
-    drain(w, 1);
     CHECK(zipClose(w->file, NULL) == ZIP_OK, "finish archive");
     struct stat st;
     CHECK(!fstat(fd, &st) && st.st_size > 0, "output length");

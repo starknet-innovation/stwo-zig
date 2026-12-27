@@ -16,7 +16,7 @@ $(VM)/.ready: Makefile
 
 $(OUT)/snos-c: snos.c headers.c $(VM)/.ready FORCE
 	$(MAKE) -C "$(VM)" build/libcvm.a CFLAGS="$(CFLAGS)"
-	$(CC) -std=c11 -Wall -Wextra -Werror $(CFLAGS) -I$(VM)/include $$(pkg-config --cflags $(PKGS)) $< headers.c $(VM)/build/libcvm.a $$(pkg-config --libs $(PKGS)) -o "$@"
+	$(CC) -pthread -std=c11 -Wall -Wextra -Werror $(CFLAGS) -I$(VM)/include $$(pkg-config --cflags $(PKGS)) $< headers.c $(VM)/build/libcvm.a $$(pkg-config --libs $(PKGS)) -o "$@"
 
 check: all
 	python3 check.py "$(OUT)/snos-c" $(CASES)
