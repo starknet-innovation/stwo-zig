@@ -1,0 +1,459 @@
+/* Trusted local Starknet OS jobs, Cairo PIE 1.1 on LP64.
+ * The capture pass discards cells implied by their first instruction.
+ * The build pass knows no trace, complete stack, or OS output cells. */
+#define _POSIX_C_SOURCE 200809L
+#include <archive.h>
+#include <archive_entry.h>
+#include <fcntl.h>
+#include <json-c/json.h>
+#include <openssl/evp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "encode.h"
+
+/* Private at the pinned VM revision. Reuse its operand addressing rules. */
+extern CvmError cvm_operands_at(const Cvm *, const CvmRegs *, const CvmInsn *, CvmAddr [3]);
+
+enum { WIDTH = 40, CHUNK = 4096, FRAME = 13, MAX_SEG = 65536, MAX_META = 32 << 20 };
+typedef unsigned char Byte;
+static const char *members[] = {"version.json", "metadata.json", "additional_data.json",
+                                "execution_resources.json", "memory.bin"};
+static const char *names[] = {"output", "pedersen", "range_check", "ecdsa", "bitwise",
+                              "ec_op", "keccak", "poseidon", "range_check96", "add_mod", "mul_mod"};
+static const CvmBuiltin kinds[] = {CVM_OUTPUT, CVM_PEDERSEN, CVM_RANGE128, CVM_ECDSA,
+    CVM_BITWISE, CVM_EC_OP, CVM_KECCAK, CVM_POSEIDON, CVM_RANGE96, CVM_ADD_MOD, CVM_MUL_MOD};
+static const char *stage;
+static char *temporary;
+
+static void cleanup(void) {
+    if (temporary) unlink(temporary);
+}
+static void fail(const char *what) {
+    fprintf(stderr, "snos-c: %s: %s\n", stage, what);
+    exit(EXIT_FAILURE);
+}
+#define CHECK(c, what) do { if (!(c)) fail(what); } while (0)
+static void ok(CvmError e) {
+    if (e) fail(cvm_error(e));
+}
+static double now(void) {
+    struct timespec t;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &t), "clock");
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+static unsigned long word(const Byte *p) {
+    unsigned long v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+static void hash(const void *data, size_t n, Byte out[32]) {
+    CHECK(EVP_Digest(data, n, out, NULL, EVP_sha256(), NULL) == 1, "sha256");
+}
+static void hex(const Byte *data, char out[65]) {
+    for (unsigned i = 0; i < 32; ++i) sprintf(out + 2*i, "%02x", data[i]);
+}
+
+typedef struct {
+    size_t count, entry, steps, sizes[MAX_SEG];
+    CvmProgram *program;
+    Cvm *vm;
+    Byte *marks[3];
+    size_t derived[3];
+    Byte *json[4], digests[5][32];
+    size_t lengths[4], records, emitted;
+    struct archive *writer;
+    EVP_MD_CTX *digest;
+    int capture;
+} Job;
+
+static json_object *field(json_object *o, const char *key) {
+    json_object *v = NULL;
+    CHECK(json_object_object_get_ex(o, key, &v) && v, key);
+    return v;
+}
+static size_t number(json_object *o, const char *key) {
+    json_object *v = field(o, key);
+    CHECK(json_object_is_type(v, json_type_int) && json_object_get_int64(v) >= 0 &&
+          json_object_get_uint64(v) <= 100000000, key);
+    return (size_t)json_object_get_uint64(v);
+}
+static void segment(Job *j, json_object *o, size_t index) {
+    CHECK(number(o, "index") == index, "segment order");
+    j->sizes[index] = number(o, "size");
+}
+
+/* json-c's integer representation is too narrow for Cairo program words.
+ * Read the canonical decimal array directly and mask it only while parsing
+ * the small metadata fields. The original bytes go back into the PIE. */
+static Felt decimal(char **cursor) {
+    Felt x = {{0}};
+    char *s = *cursor;
+    while (**cursor >= '0' && **cursor <= '9') {
+        unsigned long carry = (unsigned long)(*(*cursor)++ - '0');
+        for (int k = 0; k < 4; ++k) {
+            __uint128_t n = (__uint128_t)x.limb[k] * 10 + carry;
+            x.limb[k] = (unsigned long)n;
+            carry = (unsigned long)(n >> 64);
+        }
+        CHECK(!carry && *cursor - s <= 76, "oversized word");
+    }
+    CHECK(*cursor > s && (*cursor == s+1 || *s != '0') && felt_valid(&x), "program word");
+    return x;
+}
+
+static void prepare(Job *j) {
+    static const char prefix[] = "{\"program\":{\"data\":[";
+    static const char prime[] = "\"prime\":3618502788666131213697322783095070105623107215331596699973092056135872020481}";
+    char *meta = (char *)j->json[1];
+    CHECK(!strcmp((char *)j->json[0], "{\"cairo_pie\":\"1.1\"}"), "version");
+    CHECK(!strncmp(meta, prefix, sizeof prefix-1) && strstr(meta, prime), "program profile");
+    char *start = meta + sizeof prefix-1, *end = strchr(start, ']');
+    CHECK(end && end > start, "program words");
+    size_t n = 1;
+    for (char *p = start; p < end; ++p) n += *p == ',';
+    CHECK(n <= 1048576, "program length");
+    Felt *code = calloc(n, sizeof *code);
+    CHECK(code, "word allocation");
+    char *cursor = start;
+    for (size_t i = 0; i < n; ++i) {
+        code[i] = decimal(&cursor);
+        CHECK(*cursor == (i+1 == n ? ']' : ','), "program syntax");
+        ++cursor;
+    }
+    size_t tail = strlen(end);
+    char *small = malloc(sizeof prefix + tail);
+    CHECK(small, "metadata allocation");
+    memcpy(small, prefix, sizeof prefix-1);
+    memcpy(small + sizeof prefix-1, end, tail+1);
+    char *prime_field = strstr(small, prime);
+    CHECK(prime_field, "prime");
+    memset(prime_field+8, ' ', sizeof prime-10);
+    prime_field[8] = '0';
+    json_object *m = json_tokener_parse(small);
+    free(small);
+    json_object *resources = json_tokener_parse((char *)j->json[3]);
+    CHECK(m && resources, "metadata JSON");
+    json_object *p = field(m, "program"), *declared = field(p, "builtins");
+    json_object *builtins = field(m, "builtin_segments"), *extra = field(m, "extra_segments");
+    CHECK(json_object_is_type(declared, json_type_array) && json_object_array_length(declared) == 11 &&
+          json_object_is_type(extra, json_type_array) && json_object_array_length(extra) <= MAX_SEG-15,
+          "layout");
+    j->count = 15 + json_object_array_length(extra);
+    j->entry = number(p, "main");
+    j->steps = number(resources, "n_steps");
+    segment(j, field(m,"program_segment"), 0);
+    segment(j, field(m,"execution_segment"), 1);
+    segment(j, field(m,"ret_fp_segment"), 13);
+    segment(j, field(m,"ret_pc_segment"), 14);
+    for (int i = 0; i < 11; ++i) {
+        json_object *name = json_object_array_get_idx(declared, i);
+        CHECK(json_object_is_type(name, json_type_string) &&
+              !strcmp(json_object_get_string(name), names[i]), "builtin order");
+        segment(j, field(builtins, names[i]), i+2);
+    }
+    for (size_t i = 15; i < j->count; ++i)
+        segment(j, json_object_array_get_idx(extra, i-15), i);
+    json_object_put(resources);
+    json_object_put(m);
+    size_t total = 0;
+    for (size_t i = 0; i < j->count; ++i) {
+        total += j->sizes[i];
+        CHECK(total <= 32000000, "cell limit");
+    }
+    CHECK(j->sizes[0] == n && j->entry < n && j->steps && j->sizes[1] >= FRAME+11 &&
+          j->sizes[2] >= 10 && !j->sizes[5] && !j->sizes[13] && !j->sizes[14], "profile");
+    j->program = cvm_program(code, n);
+    free(code);
+    CHECK(j->program, "program");
+    j->vm = cvm_new(j->program, j->sizes, j->count, CVM_BLAKE | CVM_BLAKE_FINAL | CVM_QM31);
+    CHECK(j->vm, "VM allocation");
+    for (int i = 0; i < 11; ++i) ok(cvm_bind(j->vm, i+2, kinds[i]));
+    if (j->capture) {
+        for (int i = 1; i <= 2; ++i) {
+            j->marks[i] = calloc(j->sizes[i], 1);
+            CHECK(j->marks[i], "first access bitmap");
+        }
+        memset(j->marks[1], 1, FRAME);
+    }
+}
+
+static void read_exact(struct archive *a, Byte *buf, size_t n) {
+    while (n) {
+        la_ssize_t r = archive_read_data(a, buf, n);
+        CHECK(r > 0 && (size_t)r <= n, "short archive member");
+        n -= (size_t)r;
+        buf += r;
+    }
+    CHECK(archive_read_data(a, buf, 1) == 0, "member length or CRC");
+}
+
+static void load_cells(Job *j, struct archive *a, size_t length) {
+    Byte buf[WIDTH*CHUNK];
+    unsigned long prev = (1UL << 63) - 1;
+    CHECK(length && !(length % WIDTH), "cell length");
+    CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
+    j->records = length/WIDTH;
+    while (length) {
+        size_t n = length > sizeof buf ? sizeof buf : length;
+        for (size_t pos = 0; pos < n;) {
+            la_ssize_t r = archive_read_data(a, buf+pos, n-pos);
+            CHECK(r > 0 && (size_t)r <= n-pos, "short memory");
+            pos += (size_t)r;
+        }
+        unsigned long first = word(buf);
+        CHECK(first > prev, "cross-chunk cell order");
+        if (!j->capture) {
+            for (size_t k = 0; k < n; k += WIDTH) {
+                unsigned long seg = (word(buf+k) >> 47) & 65535;
+                CHECK(seg && seg != 2, "source contains program or output");
+            }
+        } else CHECK(EVP_DigestUpdate(j->digest, buf, n), "memory hash");
+        ok(cvm_load_pie(j->vm, buf, n));
+        prev = word(buf+n-WIDTH);
+        length -= n;
+    }
+    CHECK(archive_read_data(a, buf, 1) == 0, "memory length or CRC");
+    if (j->capture) CHECK(EVP_DigestFinal_ex(j->digest, j->digests[4], NULL), "memory hash");
+}
+
+/* Get metadata before reserving cells, independent of central directory order.
+ * Seek over the memory payload in the first pass. Never extract to disk. */
+static void read_job(Job *j, int fd, int cells) {
+    struct archive *a = archive_read_new();
+    CHECK(a && archive_read_support_format_zip_seekable(a) == ARCHIVE_OK &&
+          lseek(fd, 0, SEEK_SET) == 0 && archive_read_open_fd(a, fd, 1<<18) == ARCHIVE_OK,
+          "open seekable ZIP");
+    struct archive_entry *e;
+    unsigned mask = 0;
+    int status;
+    while ((status = archive_read_next_header(a,&e)) == ARCHIVE_OK) {
+        const char *path = archive_entry_pathname(e);
+        CHECK(path && archive_entry_filetype(e) == AE_IFREG && !archive_entry_is_encrypted(e),
+              "unexpected entry");
+        int i = 0;
+        while (i < 5 && strcmp(path, i == 4 && !j->capture ? "snos.cells" : members[i])) ++i;
+        CHECK(i < 5 && !(mask & (1u<<i)), "unknown or duplicate member");
+        mask |= 1u<<i;
+        la_int64_t size = archive_entry_size(e);
+        CHECK(size > 0 && size <= (i == 4 ? 1<<30 : MAX_META), "member size");
+        if (i == 4 && cells) load_cells(j, a, (size_t)size);
+        else if (i != 4 && !cells) {
+            j->lengths[i] = (size_t)size;
+            j->json[i] = calloc((size_t)size+1, 1);
+            CHECK(j->json[i], "member allocation");
+            read_exact(a, j->json[i], (size_t)size);
+            CHECK(!memchr(j->json[i], 0, (size_t)size), "NUL in JSON");
+            hash(j->json[i], (size_t)size, j->digests[i]);
+        } else CHECK(archive_read_data_skip(a) == ARCHIVE_OK, "skip");
+    }
+    CHECK(status == ARCHIVE_EOF && mask == 31 && archive_read_free(a) == ARCHIVE_OK,
+          "archive structure");
+}
+
+static void touch(Job *j, CvmAddr a, int derive) {
+    if (a.seg != 1 && a.seg != 2) return;
+    CHECK(a.off < j->sizes[a.seg], "operand bounds");
+    Byte *state = j->marks[a.seg]+a.off;
+    if (!*state) {
+        *state = derive ? 2 : 1;
+        j->derived[a.seg] += derive;
+    }
+}
+
+/* Inputs win over destinations on alias. Only omit a cell when its first
+ * access fixes its value from operands that remain available at this step. */
+static void classify(Job *j, CvmRegs r) {
+    CvmValue ins = cvm_read(j->vm, r.pc);
+    CvmInsn d;
+    CHECK(ins.kind == CVM_FELT && cvm_decode(&d, ins.as.f.limb[0], ins.as.f.limb[1]), "decode");
+    CvmAddr a[3];
+    ok(cvm_operands_at(j->vm, &r, &d, a));
+    touch(j, r.pc, 0);
+    if (d.ext) {
+        CHECK(d.ext <= 2, "unsupported extension");
+        touch(j, (CvmAddr){1,r.ap}, 0);
+        for (int i = 0; i < 3; ++i) {
+            touch(j, a[i], 0);
+            CvmValue x = cvm_read(j->vm, a[i]);
+            CHECK(x.kind != CVM_PTR || x.as.p.seg > 2, "indirect Blake stack access");
+        }
+    } else if (d.opcode == 1 && d.source) {
+        touch(j, a[1], 0);
+        touch(j, a[0], 1);
+        touch(j, a[2], 1);
+    } else if (d.opcode == 4 && a[1].seg == 2 && !d.res) {
+        touch(j, a[0], 0);
+        touch(j, a[2], 0);
+        touch(j, a[1], 1);
+    } else {
+        touch(j, a[0], 0);
+        touch(j, a[1], 0);
+        touch(j, a[2], d.opcode == 4);
+    }
+}
+
+static void pointer(Job *j, size_t offset, long seg, size_t expected) {
+    CvmValue x = cvm_read(j->vm, (CvmAddr){1,offset});
+    CHECK(x.kind == CVM_PTR && x.as.p.seg == seg && x.as.p.off == expected, "frame pointer");
+}
+
+static void execute(Job *j) {
+    CvmAddr stop = {14,0};
+    for (int i = 0; i < FRAME; ++i) pointer(j, i, i+2, 0);
+    cvm_start(j->vm, (CvmRegs){{0,j->entry}, FRAME, FRAME});
+    cvm_assigned_only(j->vm, j->capture);
+    CvmRegs rows[CHUNK];
+    for (size_t left = j->steps; left;) {
+        size_t n = j->capture && left > CHUNK ? CHUNK : left, done = 0;
+        CvmError err = cvm_run(j->vm, n, &stop, j->capture ? rows : NULL, &done, 1);
+        if (err || n != done)
+            fprintf(stderr, "stopped at step %zu of %zu\n", j->steps-left+done, j->steps);
+        ok(err);
+        CHECK(done == n, "early stop");
+        if (j->capture) for (size_t k = 0; k < done; ++k) classify(j, rows[k]);
+        left -= n;
+    }
+    CvmRegs r = cvm_regs(j->vm);
+    CHECK(r.pc.seg == 14 && !r.pc.off && !r.fp && r.ap == j->sizes[1], "final state");
+    if (j->capture) CHECK(j->derived[2] == j->sizes[2], "output not fully derivable");
+    for (int i = 0; i < 11; ++i) {
+        CvmAddr end;
+        ok(cvm_validate(j->vm, i+2, &end));
+        CHECK(end.seg == i+2 && end.off == j->sizes[i+2], "builtin size");
+        pointer(j, r.ap-11+i, end.seg, end.off);
+    }
+    for (size_t i = 0; i < j->sizes[2]; ++i) {
+        CvmValue x = cvm_read(j->vm, (CvmAddr){2,i});
+        CHECK(x.kind == CVM_FELT, "output gap");
+        if (i == 8 || i == 9)
+            CHECK(x.as.f.limb[0] == i-8 && !(x.as.f.limb[1] | x.as.f.limb[2] | x.as.f.limb[3]),
+                  "expected full output without KZG");
+        if (i < 6) {
+            fprintf(stderr, "output[%zu]=0x", i);
+            for (int k = 3; k >= 0; --k) fprintf(stderr, "%016lx", x.as.f.limb[k]);
+            fputc('\n', stderr);
+        }
+    }
+}
+
+static void begin(Job *j, const char *name) {
+    struct archive_entry *e = archive_entry_new();
+    CHECK(e, "member allocation");
+    archive_entry_set_pathname(e, name);
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0600);
+    archive_entry_set_mtime(e, 0, 0);
+    CHECK(archive_write_header(j->writer, e) == ARCHIVE_OK, "write header");
+    archive_entry_free(e);
+}
+
+static CvmError emit(void *ctx, const Byte *buf, size_t n) {
+    Job *j = ctx;
+    Byte kept[7680];
+    if (n % WIDTH || !EVP_DigestUpdate(j->digest, buf, n)) return CVM_OPERAND;
+    if (j->capture) {
+        size_t at = 0;
+        for (size_t k = 0; k < n; k += WIDTH) {
+            unsigned long key = word(buf+k), seg = (key>>47)&65535, off = key&((1UL<<47)-1);
+            if (!seg || seg == 2 || (seg == 1 && j->marks[1][off] == 2)) continue;
+            if (at + WIDTH > sizeof kept) return CVM_LIMIT;
+            memcpy(kept+at, buf+k, WIDTH);
+            at += WIDTH;
+        }
+        n = at;
+        buf = kept;
+    }
+    if (n && archive_write_data(j->writer, buf, n) != (la_ssize_t)n) return CVM_LIMIT;
+    j->emitted += n/WIDTH;
+    return CVM_OK;
+}
+
+/* The receipt binds the four JSON members and the complete reconstructed
+ * memory. A capture may only publish if the VM re-encoded the original. */
+static void publish(Job *j, const char *path, const char *expected, char receipt[65]) {
+    size_t n = strlen(path)+16;
+    char *tmp = malloc(n);
+    CHECK(tmp, "temporary path");
+    snprintf(tmp, n, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    CHECK(fd >= 0, "create temporary output");
+    temporary = tmp;
+    j->writer = archive_write_new();
+    CHECK(j->writer && archive_write_set_format_zip(j->writer) == ARCHIVE_OK &&
+          archive_write_set_format_option(j->writer, "zip", "compression", "store") == ARCHIVE_OK &&
+          archive_write_set_bytes_per_block(j->writer, 1<<18) == ARCHIVE_OK &&
+          archive_write_set_bytes_in_last_block(j->writer, 1) == ARCHIVE_OK &&
+          archive_write_open_fd(j->writer, fd) == ARCHIVE_OK, "open output");
+    for (int i = 0; i < 4; ++i) {
+        begin(j, members[i]);
+        CHECK(archive_write_data(j->writer, j->json[i], j->lengths[i]) == (la_ssize_t)j->lengths[i],
+              "write metadata");
+        CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK, "finish metadata");
+    }
+    begin(j, j->capture ? "snos.cells" : members[4]);
+    Byte result[32];
+    CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
+    ok(cvm_encode_pie(j->vm, emit, j));
+    CHECK(EVP_DigestFinal_ex(j->digest, result, NULL), "sha final");
+    if (j->capture) CHECK(!memcmp(j->digests[4], result, 32), "source memory mismatch");
+    else memcpy(j->digests[4], result, 32);
+    hash(j->digests, sizeof j->digests, result);
+    hex(result, receipt);
+    if (!j->capture) CHECK(!strcmp(receipt, expected), "reconstructed PIE digest mismatch");
+    CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK &&
+          archive_write_close(j->writer) == ARCHIVE_OK &&
+          archive_write_free(j->writer) == ARCHIVE_OK && !fsync(fd) && !close(fd), "finish archive");
+    CHECK(link(tmp, path) == 0, "cannot publish (destination must be new)");
+    CHECK(unlink(tmp) == 0, "temporary cleanup");
+    temporary = NULL;
+    free(tmp);
+}
+
+int main(int argc, char **argv) {
+    stage = "usage";
+    int capture = argc == 4 && !strcmp(argv[1], "capture");
+    CHECK(capture || (argc == 5 && !strcmp(argv[1], "build") && strlen(argv[4]) == 64),
+          "capture REFERENCE.zip JOB.zip | build JOB.zip PIE.zip EXPECTED_DIGEST");
+    CHECK(!atexit(cleanup), "cleanup");
+    double start = now();
+    Job *j = calloc(1, sizeof *j);
+    CHECK(j && (j->digest = EVP_MD_CTX_new()), "allocation");
+    j->capture = capture;
+    stage = "metadata";
+    int fd = open(argv[2], O_RDONLY);
+    struct stat s;
+    CHECK(fd >= 0 && !fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_size <= (1L<<31), "input file");
+    read_job(j, fd, 0);
+    prepare(j);
+    double ready = now();
+    stage = "memory";
+    read_job(j, fd, 1);
+    CHECK(!close(fd), "close input");
+    double loaded = now();
+    stage = "execution";
+    execute(j);
+    double ran = now();
+    char receipt[65];
+    stage = "publication";
+    publish(j, argv[3], capture ? NULL : argv[4], receipt);
+    double end = now();
+    fprintf(stderr, "mode=%s steps=%zu cells_in=%zu cells_out=%zu derived_stack=%zu "
+            "derived_output=%zu metadata_ms=%.3f read_ms=%.3f execute_validate_ms=%.3f "
+            "encode_publish_ms=%.3f total_ms=%.3f\n",
+            argv[1], j->steps, j->records, j->emitted, j->derived[1], j->derived[2],
+            (ready-start)*1e3, (loaded-ready)*1e3, (ran-loaded)*1e3, (end-ran)*1e3, (end-start)*1e3);
+    cvm_free(j->vm);
+    cvm_program_free(j->program);
+    EVP_MD_CTX_free(j->digest);
+    for (int i = 0; i < 4; ++i) free(j->json[i]);
+    free(j->marks[1]);
+    free(j->marks[2]);
+    free(j);
+    puts(receipt);
+    return 0;
+}
