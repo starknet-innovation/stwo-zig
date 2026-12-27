@@ -110,3 +110,26 @@ For the lightweight replay, run `make correspondence CAIRO_LEAN=/path/to/cairo-v
 It extracts the pinned contract and executable definitions without importing
 Mathlib. This is a fixture check. The full Lean project and theorem suite
 are separate gates.
+
+## Linked execution
+
+After building, use this path for a local compiled program.
+
+```sh
+p=target/c/bench/proof_output.json
+target/cvm-bridge direct all_cairo_stwo "$p" > target/direct.cpi &&
+target/admit <target/direct.cpi
+# After make proof
+target/cvm-bridge direct-prove all_cairo_stwo "$p" '["42"]' >target/direct-proof.json
+```
+
+The Rust VM program reader decodes the compiler artifact once. The private
+LP64 shim copies its canonical words into a C program and owns the runner,
+trace and public buffers. The bridge reads the successful run through typed
+getters. It creates neither a child process nor a CVMRAW01 buffer. Direct
+execution and stream import share structural checks and adapter code.
+Only the stream proof path requires a separately trusted export digest.
+Direct-compare adds a native reference run. Direct-audit records the same
+relocation observations for Lean. At most 2,048 rows use upstream sequential
+opcode grouping to avoid the Rayon startup and merge costs. The native
+comparison retains the pinned parallel implementation.

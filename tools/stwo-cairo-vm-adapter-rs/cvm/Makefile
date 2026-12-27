@@ -8,6 +8,7 @@ C := 60f998799388efde91d53a284fa9e6e3a8f2f85d
 export RAYON_NUM_THREADS ?= 2
 export CARGO_BUILD_JOBS ?= 1
 export CARGO_TARGET_DIR := $(OUT)/cargo
+export CVM_LIB_DIR := $(OUT)/c/build
 BUILD := cargo build --locked --release -p cvm-bridge
 .PHONY: all check proof
 all: $(OUT)/export $(OUT)/admit $(OUT)/cvm-bridge
@@ -16,8 +17,12 @@ $(OUT)/c/.ready:
 	mkdir -p $(@D)
 	set -o pipefail; git -C "$(CVM)" archive $(C) | tar -x -C $(@D)
 	touch $@
-$(OUT)/export: export.c $(OUT)/c/.ready
+$(CVM_LIB_DIR)/libcvm.a: $(OUT)/c/.ready
 	$(MAKE) -C $(OUT)/c build/libcvm.a
+$(CVM_LIB_DIR)/libsession.a: session.c $(CVM_LIB_DIR)/libcvm.a
+	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -I$(OUT)/c/include -c $< -o $(OUT)/session.o
+	$(AR) rcs $@ $(OUT)/session.o
+$(OUT)/export: export.c $(CVM_LIB_DIR)/libcvm.a
 	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -I$(OUT)/c/include -I$(OUT)/c/tools \
 	    $< $(OUT)/c/tools/compiler.c $(OUT)/c/build/libcvm.a -o $@
 
@@ -32,7 +37,7 @@ $(OUT)/p/.ready: adapter.patch
 	cd $(@D) && patch -p1 --fuzz=0 < $(HERE)/adapter.patch
 	touch $@
 
-$(OUT)/p/crates/cvm/compact.rs: $(OUT)/p/.ready Cargo.toml.in main.rs raw.rs proof.rs ../src/compact.rs
+$(OUT)/p/crates/cvm/compact.rs: $(OUT)/p/.ready Cargo.toml.in main.rs raw.rs proof.rs build.rs session.rs ../src/compact.rs
 	mkdir -p $(@D)
 	cp Cargo.toml.in $(@D)/Cargo.toml
 	cp *.rs $(@D)
@@ -40,12 +45,12 @@ $(OUT)/p/crates/cvm/compact.rs: $(OUT)/p/.ready Cargo.toml.in main.rs raw.rs pro
 	grep -qx '        &states.generic_opcode,' ../src/compact.rs
 	sed 's/\&states.generic_opcode,/\&Vec::new(),/' ../src/compact.rs > $@
 
-$(OUT)/cvm-bridge: $(OUT)/p/crates/cvm/compact.rs
+$(OUT)/cvm-bridge: $(OUT)/p/crates/cvm/compact.rs $(CVM_LIB_DIR)/libsession.a
 	cd $(OUT)/p && $(BUILD)
 	cp $(CARGO_TARGET_DIR)/release/cvm-bridge $@
 check: all
 	python3 check.py $(OUT)/c/bench $(OUT)
-proof: $(OUT)/export $(OUT)/admit $(OUT)/p/crates/cvm/compact.rs
+proof: $(OUT)/export $(OUT)/admit $(OUT)/p/crates/cvm/compact.rs $(CVM_LIB_DIR)/libsession.a
 	cd $(OUT)/p && $(BUILD) --features proof
 	cp $(CARGO_TARGET_DIR)/release/cvm-bridge $(OUT)/cvm-bridge
 	ulimit -s 65536 && RUST_MIN_STACK=16777216 PROVE=1 python3 check.py $(OUT)/c/bench $(OUT)

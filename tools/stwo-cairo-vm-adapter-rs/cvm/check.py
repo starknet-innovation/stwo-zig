@@ -43,7 +43,7 @@ def run(*args, bad=None, **kwargs):
         raise RuntimeError((args, proc.returncode, proc.stderr))
     if bad:
         print("rejected", args[1], bad, flush=True)
-    elif len(args) > 1 and args[1] == "prove":
+    elif len(args) > 1 and args[1] in ("prove", "direct-prove"):
         print(proc.stderr.decode(), end="", flush=True)
     return proc.stdout
 
@@ -117,6 +117,22 @@ def check_frames(cpi):
             raise RuntimeError('bad frame accepted or acknowledgement lost')
 
 
+def bad_programs(path, layout):
+    with TemporaryDirectory() as tmp:
+        program = Path(tmp) / 'bad.json'
+        args = (tools / 'cvm-bridge', 'direct', layout, program)
+        for index, replacement, error in [(11, '0x2b', 'assertion_failed'),
+                                          (5, '0x1', 'invalid_instruction')]:
+            doc = json.loads(path.read_bytes())
+            doc['data'][index] = replacement
+            program.write_text(json.dumps(doc))
+            run(*args, bad=error)
+        doc = json.loads(path.read_bytes())
+        del doc['identifiers']['__main__.__end__']
+        program.write_text(json.dumps(doc))
+        run(*args, bad='proof labels')
+
+
 def check():
     for layout in layouts:
         for case in cases:
@@ -124,24 +140,30 @@ def check():
             export = (tools / 'export', layout)
             if case == 'proof_stwo' and layout == layouts[1]:
                 run(*export, input=path.read_bytes(), bad='builtin')
+                run(tools / 'cvm-bridge', 'direct', layout, path, bad='layout')
                 continue
             data = run(*export, input=path.read_bytes())
             args = (tools / 'cvm-bridge', 'compare', layout, path)
             run(*args, input=data)
+            run(tools / 'cvm-bridge', 'direct-compare', layout, path, input=b'')
             print(layout, case, 'parity', len(data), flush=True)
             if json.loads(path.read_bytes())['builtins']:
                 cpi = run(tools / 'cvm-bridge', 'convert', layout, path, input=data)
-                run(tools / 'admit', input=cpi)
+                fused = run(tools / 'cvm-bridge', 'direct', layout, path, input=b'')
+                if fused != cpi:
+                    raise RuntimeError('in-process compact mismatch')
+                run(tools / 'admit', input=fused)
                 check_frames(cpi)
                 print('Zig compact roundtrip', len(cpi))
                 if cpi != run(tools / 'cvm-bridge', 'native', layout, path):
                     raise RuntimeError('native compact mismatch')
                 if (case, layout) in expected and (cpu := os.getenv('ZIG_CPU')):
-                    zig_proof(cpu, path, layout, cpi, data)
+                    zig_proof(cpu, path, layout, fused, data)
             else:
                 run(tools / 'cvm-bridge', 'convert', layout, path, input=data, bad='requires output')
+                run(tools / 'cvm-bridge', 'direct', layout, path, bad='requires output')
             if audit := os.environ.get('LEAN_CHECK'):
-                records = run(tools / 'cvm-bridge', 'audit', layout, path, input=data)
+                records = run(tools / 'cvm-bridge', 'direct-audit', layout, path)
                 checked = int(run('lean', '--run', audit, input=records))
                 rows = int.from_bytes(data[8:16], 'little')
                 cells = int.from_bytes(data[24:32], 'little')
@@ -155,7 +177,7 @@ def check():
             if os.getenv('PROVE') and (case, layout) in expected:
                 prove = (tools / 'cvm-bridge', 'prove', layout, path,
                          json.dumps(expected[case, layout]), hashlib.blake2s(data).hexdigest())
-                proof = run(*prove, input=data)
+                proof = run(tools / 'cvm-bridge', 'direct-prove', layout, path, prove[4])
                 if not json.loads(proof)['claim']:
                     raise RuntimeError('missing proof')
                 if target := os.getenv('PROOF_OUT'):
@@ -182,6 +204,7 @@ def check():
                 run(*args, input=changed, bad='native memory')
             if case != 'proof_output':
                 continue
+            bad_programs(path, layout)
             run(*args, input=data[:-1], bad='failed to fill')
             run(*args, input=data+b'x', bad='trailing')
             run(*args, input=data[:8]+bytes([255])*8+data[16:], bad='shape')

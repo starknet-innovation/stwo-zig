@@ -32,22 +32,86 @@ fn address(r: &mut impl Read) -> Result<Relocatable> {
     })
 }
 
-pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<Raw> {
-    use BuiltinName::*;
-    let kinds = [
-        output,
-        pedersen,
-        range_check,
-        bitwise,
-        ec_op,
-        poseidon,
-        range_check96,
-        add_mod,
-        mul_mod,
-    ];
+// Typed sources share every structural check, including stream-only mutations.
+pub trait Source {
+    fn shape(&mut self) -> Result<[usize; 3]>;
+    fn row(&mut self, i: usize) -> Result<TraceEntry>;
+    fn segment(&mut self, i: usize) -> Result<(usize, usize)>;
+    fn cell(&mut self, i: usize, j: usize) -> Result<Option<Cell>>;
+    fn public(&mut self, i: usize) -> Result<Relocatable>;
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Stream<R>(R);
+impl<R: Read> Source for Stream<R> {
+    fn shape(&mut self) -> Result<[usize; 3]> {
+        let r = &mut self.0;
+        ensure!(word(r)? == 0x31305741524d5643, "magic");
+        Ok([word(r)?, word(r)?, word(r)?])
+    }
+    fn row(&mut self, _: usize) -> Result<TraceEntry> {
+        let r = &mut self.0;
+        Ok(TraceEntry {
+            pc: address(r)?,
+            ap: word(r)?,
+            fp: word(r)?,
+        })
+    }
+    fn segment(&mut self, _: usize) -> Result<(usize, usize)> {
+        Ok((word(&mut self.0)?, word(&mut self.0)?))
+    }
+    fn cell(&mut self, _: usize, _: usize) -> Result<Option<Cell>> {
+        let r = &mut self.0;
+        let mut tag = [0];
+        r.read_exact(&mut tag)?;
+        Ok(match tag[0] {
+            0 => None,
+            1 => {
+                let mut bytes = [0; 32];
+                r.read_exact(&mut bytes)?;
+                let x = Felt252::from_bytes_le(&bytes);
+                ensure!(x.to_bytes_le() == bytes, "noncanonical felt");
+                Some(Cell::Int(x))
+            }
+            2 => Some(Cell::RelocatableValue(address(r)?)),
+            _ => anyhow::bail!("cell tag"),
+        })
+    }
+    fn public(&mut self, _: usize) -> Result<Relocatable> {
+        address(&mut self.0)
+    }
+    fn finish(&mut self) -> Result<()> {
+        ensure!(self.0.read(&mut [0])? == 0, "trailing bytes");
+        Ok(())
+    }
+}
+
+pub fn read(r: impl Read, layout: LayoutName, program: &Program) -> Result<Raw> {
+    import(&mut Stream(r), layout, program)
+}
+
+use BuiltinName::*;
+pub const KINDS: [BuiltinName; 9] = [
+    output,
+    pedersen,
+    range_check,
+    bitwise,
+    ec_op,
+    poseidon,
+    range_check96,
+    add_mod,
+    mul_mod,
+];
+
+pub fn check_program(
+    layout: LayoutName,
+    program: &Program,
+) -> Result<BTreeMap<usize, BuiltinName>> {
     let builtins: BTreeMap<_, _> = (2..)
         .zip(
-            kinds
+            KINDS
                 .into_iter()
                 .filter(|k| *k != ec_op || layout == LayoutName::all_cairo_stwo),
         )
@@ -64,17 +128,20 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
             .is_empty(),
         "hints"
     );
-    ensure!(word(&mut r)? == 0x31305741524d5643, "magic");
-    let (rows, n, count) = (word(&mut r)?, word(&mut r)?, word(&mut r)?);
+    ensure!((1..=65536).contains(&program.data_len()), "program size");
+    Ok(builtins)
+}
+
+pub fn import(r: &mut impl Source, layout: LayoutName, program: &Program) -> Result<Raw> {
+    let builtins = check_program(layout, program)?;
+    let [rows, n, count] = r.shape()?;
     ensure!(
         (2..=65536).contains(&rows) && n == builtins.len() + 3 && count < 132000,
         "shape"
     );
-    ensure!(program.data_len() <= 65536, "program size");
     let mut trace = Vec::with_capacity(rows);
-    for _ in 0..rows {
-        let pc = address(&mut r)?;
-        let (ap, fp) = (word(&mut r)?, word(&mut r)?);
+    for i in 0..rows {
+        let TraceEntry { pc, ap, fp } = r.row(i)?;
         ensure!(
             (pc.segment_index as usize) < n
                 && ap < MEMORY_ADDRESS_BOUND - program.data_len() - 1
@@ -98,7 +165,7 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
     let mut memory = Vec::with_capacity(n);
     let mut reserved = Vec::with_capacity(n);
     for i in 0..n {
-        let (used, size) = (word(&mut r)?, word(&mut r)?);
+        let (used, size) = r.segment(i)?;
         ensure!(used <= size && size <= 262144, "segment size");
         // Refuse malformed shapes before calling the assertion-based adapter.
         let width = match builtins.get(&i) {
@@ -113,24 +180,10 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
         ensure!(used.is_multiple_of(width), "partial instance");
         reserved.push(size);
         let mut segment = Vec::with_capacity(used);
-        for _ in 0..used {
-            let mut tag = [0];
-            r.read_exact(&mut tag)?;
-            segment.push(match tag[0] {
-                0 => {
-                    ensure!(i <= 2 || i == n - 1, "builtin hole");
-                    None
-                }
-                1 => {
-                    let mut bytes = [0; 32];
-                    r.read_exact(&mut bytes)?;
-                    let x = Felt252::from_bytes_le(&bytes);
-                    ensure!(x.to_bytes_le() == bytes, "noncanonical felt");
-                    Some(Cell::Int(x))
-                }
-                2 => Some(Cell::RelocatableValue(address(&mut r)?)),
-                _ => anyhow::bail!("cell tag"),
-            });
+        for j in 0..used {
+            let cell = r.cell(i, j)?;
+            ensure!(cell.is_some() || i <= 2 || i == n - 1, "builtin hole");
+            segment.push(cell);
         }
         memory.push(segment);
     }
@@ -180,6 +233,7 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
         );
     }
     let mut public = HashMap::<usize, Vec<_>>::new();
+    let mut index = 0;
     for (seg, offsets) in [
         (0, 0..program.data_len()),
         (1, 0..2 + k),
@@ -187,7 +241,8 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
         (2, 0..memory[2].len()),
     ] {
         for off in offsets {
-            let a = address(&mut r)?;
+            let a = r.public(index)?;
+            index += 1;
             ensure!(
                 a.segment_index == seg as isize && a.offset == off && off < memory[seg].len(),
                 "public"
@@ -195,7 +250,7 @@ pub fn read(mut r: impl Read, layout: LayoutName, program: &Program) -> Result<R
             public.entry(seg).or_default().push((off, 0));
         }
     }
-    ensure!(r.read(&mut [0])? == 0, "trailing bytes");
+    r.finish()?;
     Ok(Raw {
         trace,
         memory,

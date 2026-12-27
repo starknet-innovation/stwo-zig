@@ -2,13 +2,14 @@ mod compact;
 #[cfg(feature = "proof")]
 mod proof;
 mod raw;
+mod session;
 
 use anyhow::{Result, ensure};
 use cairo_vm::cairo_run::{Cairo0RunConfig, cairo_run_program};
 use cairo_vm::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor;
 use cairo_vm::types::{builtin_name::BuiltinName, layout_name::LayoutName, program::Program};
 use cairo_vm::vm::runners::cairo_runner::RunResources;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::time::Instant;
 use stwo_cairo_adapter::{ProverInput, PublicSegmentContext, adapter};
 
@@ -54,7 +55,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() >= 4,
-        "compare|native|convert|audit|prove LAYOUT PROGRAM [EXPECTED_OUTPUT_JSON EXPORT_BLAKE2S]"
+        "direct|direct-compare|direct-audit|direct-prove|native|compare|convert|audit|prove LAYOUT PROGRAM [EXPECTED_OUTPUT_JSON EXPORT_BLAKE2S]"
     );
     let mode = args[1].as_str();
     let layout = match args[2].as_str() {
@@ -63,9 +64,41 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("layout"),
     };
     let start = Instant::now();
-    let program = Program::from_file(std::path::Path::new(&args[3]), Some("main"))?;
+    let program = {
+        let mut bytes = Vec::new();
+        std::fs::File::open(&args[3])?
+            .take((16 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 16 << 20, "program file size");
+        Program::from_bytes(&bytes, Some("main"))?
+    };
     let loaded = start.elapsed();
-    let input = if mode == "native" {
+    let input = if matches!(
+        mode,
+        "direct" | "direct-compare" | "direct-audit" | "direct-prove"
+    ) {
+        let start = Instant::now();
+        let mut vm = session::Session::new(&program, layout)?;
+        let setup = start.elapsed();
+        let start = Instant::now();
+        let w = vm.execute()?;
+        eprintln!(
+            "program_ns={} setup_ns={} c_trace_import_ns={}",
+            loaded.as_nanos(),
+            setup.as_nanos(),
+            start.elapsed().as_nanos()
+        );
+        let Some(input) = adapt(
+            w,
+            &program,
+            layout,
+            mode.strip_prefix("direct-").unwrap_or(mode),
+        )?
+        else {
+            return Ok(());
+        };
+        input
+    } else if mode == "native" {
         eprintln!("program_ns={}", loaded.as_nanos());
         native(None, &program, layout)?
     } else {
@@ -85,7 +118,7 @@ fn from_c(
 ) -> Result<Option<ProverInput>> {
     let start = Instant::now();
     let mode = args[1].as_str();
-    let mut w = match mode {
+    let w = match mode {
         #[cfg(feature = "proof")]
         "prove" => proof::read_export(
             program,
@@ -101,6 +134,15 @@ fn from_c(
         loaded.as_nanos(),
         start.elapsed().as_nanos()
     );
+    adapt(w, program, layout, mode)
+}
+
+fn adapt(
+    mut w: raw::Raw,
+    program: &Program,
+    layout: LayoutName,
+    mode: &str,
+) -> Result<Option<ProverInput>> {
     let oracle = (mode == "compare")
         .then(|| native(Some(&w), program, layout))
         .transpose()?;
@@ -185,14 +227,14 @@ fn publish(mut input: ProverInput, program: &Program, args: &[String]) -> Result
     input.public_segment_context = PublicSegmentContext::new(&names);
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode {
-        "convert" | "native" => {
+        "direct" | "convert" | "native" => {
             let start = Instant::now();
             compact::write(&mut out, &input)?;
             out.flush()?;
             eprintln!("compact_ns={}", start.elapsed().as_nanos());
         }
         #[cfg(feature = "proof")]
-        "prove" => proof::run(
+        "direct-prove" | "prove" => proof::run(
             input,
             program,
             args.get(4)
