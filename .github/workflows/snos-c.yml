@@ -126,3 +126,39 @@ jobs:
             evidence/report.json
             evidence/verdict.json
           retention-days: 14
+  verify-retained:
+    if: contains(github.event.head_commit.message, '[snos-retained]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52166828465
+          name: snos-c-leaf
+          path: evidence
+      - name: Check retained proof with the locked verifier
+        env:
+          CARGO_BUILD_JOBS: '3'
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+        run: |
+          echo "8bcc95ab7b341b38abb60d9dafdae0b6f6ba5ff4c50abd140e7c04a2c60488a2  evidence/leaf.proof" | sha256sum -c -
+          rustup toolchain install nightly-2025-07-14 --profile minimal
+          RUSTFLAGS='-Zcrate-attr=feature(const_slice_reverse)' cargo +nightly-2025-07-14 build --release --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
+          oracle=tools/stwo-cairo-official-verifier-rs/target/release/stwo-cairo-official-verifier
+          "$oracle" verify --proof evidence/leaf.proof --channel blake2s --proof-format binary --result evidence/verdict.json
+          cat evidence/verdict.json
+          jq -se '.[0].verified == true and .[0].proof_sha256 == .[1].proof.sha256 and .[1].verification.zig == true' evidence/verdict.json evidence/report.json
+          head -c 1024 evidence/leaf.proof > "$RUNNER_TEMP/short.proof"
+          rc=0
+          "$oracle" verify --proof "$RUNNER_TEMP/short.proof" --channel blake2s --proof-format binary --result "$RUNNER_TEMP/negative.json" || rc=$?
+          test "$rc" = 3
+          jq -e '.verified == false' "$RUNNER_TEMP/negative.json"
