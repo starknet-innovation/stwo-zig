@@ -68,7 +68,9 @@ Keep dependency checkouts outside the source tree.
 ```sh
 cargo fetch --locked --manifest-path tools/stwo-cairo-vm-adapter-rs/Cargo.toml
 zig build stwo-cairo-cpu -Doptimize=ReleaseFast
-cargo +nightly-2025-07-14 build --locked --release --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
+# The locked ruint and stwo-cairo-common need these gates on the pinned nightly.
+RUSTFLAGS='-Zcrate-attr=feature(const_slice_reverse,lazy_get)' \
+  cargo +nightly-2025-07-14 build --locked --release --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
 ```
 
 Back in this directory, run one of these in the shell with CVM, work and pin set.
