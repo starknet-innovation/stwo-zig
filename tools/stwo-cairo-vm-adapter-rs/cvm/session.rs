@@ -34,6 +34,7 @@ unsafe extern "C" {
         mask: u32,
         ec: i32,
     ) -> *mut c_void;
+    fn bridge_public_cache(vm: *mut c_void) -> i32;
     fn bridge_free(vm: *mut c_void);
     fn bridge_run(vm: *mut c_void, shape: *mut usize) -> *const c_char;
     fn bridge_row(vm: *const c_void, i: usize, out: *mut usize);
@@ -92,6 +93,15 @@ impl<'a> Session<'a> {
             layout,
         })
     }
+    pub fn public_cache(&mut self) -> Result<()> {
+        // SAFETY: the session owns the cache and detaches it on destruction.
+        ensure!(
+            unsafe { bridge_public_cache(self.vm.as_ptr()) } == 1,
+            "builtin cache"
+        );
+        Ok(())
+    }
+
     pub fn execute(&mut self) -> Result<Raw> {
         let mut shape = [0; 3];
         // SAFETY: exclusive VM access, three writable words. Errors are static C strings.

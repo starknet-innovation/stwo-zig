@@ -8,6 +8,8 @@ enum { limit = 65536 };
 typedef struct {
     CvmProgram *program;
     Cvm *vm;
+    CvmPedersenTable *table;
+    CvmCache *public_cache;
     CvmConfig cfg;
     CvmBuiltin names[CVM_DECLARATIONS];
     CvmRegs *rows;
@@ -19,6 +21,8 @@ typedef struct {
 void bridge_free(Session *s) {
     if (!s) return;
     cvm_free(s->vm);
+    cvm_cache_free(s->public_cache);
+    cvm_pedersen_table_free(s->table);
     cvm_program_free(s->program);
     free(s->rows);
     free(s->public);
@@ -56,7 +60,23 @@ fail:
     return NULL;
 }
 
+/* Only for an explicitly public program. The VM compares full canonical
+ * builtin inputs on a hit. Trace and memory never survive an execution. */
+int bridge_public_cache(Session *s) {
+    if (!s->public_cache) s->public_cache = cvm_cache_new(8192);
+    if (!s->public_cache) return 0;
+    cvm_use_cache(s->vm, s->public_cache);
+    return 1;
+}
+
 const char *bridge_run(Session *s, size_t *shape) {
+    /* In both layouts 3 is Pedersen. Delay the immutable window table
+     * until a second dense request. Do not charge one-shot or tiny runs.
+     * The VM supports the original direct calculation on allocation failure. */
+    if (s->run.steps && !s->public_cache && !s->table && cvm_size(s->vm, 3) > 64 * 3) {
+        s->table = cvm_pedersen_table_new();
+        if (s->table) cvm_use_table(s->vm, s->table);
+    }
     CvmError e = cvm_proof_unpadded(s->vm, &s->cfg, limit, s->rows, &s->run, 1);
     if (e) return cvm_error(e);
     size_t count;

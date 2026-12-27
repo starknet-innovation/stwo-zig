@@ -13,7 +13,12 @@ use std::io::{self, Read, Write};
 use std::time::Instant;
 use stwo_cairo_adapter::{ProverInput, PublicSegmentContext, adapter};
 
-fn native(w: Option<&raw::Raw>, program: &Program, layout: LayoutName) -> Result<ProverInput> {
+fn native(
+    w: Option<&raw::Raw>,
+    program: &Program,
+    layout: LayoutName,
+    log: bool,
+) -> Result<ProverInput> {
     let config = Cairo0RunConfig {
         layout,
         trace_enabled: true,
@@ -43,11 +48,13 @@ fn native(w: Option<&raw::Raw>, program: &Program, layout: LayoutName) -> Result
     let start = Instant::now();
     let mut input = adapter::adapt(&runner)?;
     input.public_memory_addresses.sort_unstable();
-    eprintln!(
-        "rust_trace_finish_ns={} rust_adapt_ns={}",
-        execution.as_nanos(),
-        start.elapsed().as_nanos()
-    );
+    if log {
+        eprintln!(
+            "rust_trace_finish_ns={} rust_adapt_ns={}",
+            execution.as_nanos(),
+            start.elapsed().as_nanos()
+        );
+    }
     Ok(input)
 }
 
@@ -55,7 +62,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() >= 4,
-        "direct|direct-compare|direct-audit|direct-prove|native|compare|convert|audit|prove LAYOUT PROGRAM [EXPECTED_OUTPUT_JSON EXPORT_BLAKE2S]"
+        "direct|direct-frames|public-frames|native-frames|direct-compare|direct-audit|direct-prove|native|compare|convert|audit|prove LAYOUT PROGRAM [EXPECTED_OUTPUT_JSON EXPORT_BLAKE2S]"
     );
     let mode = args[1].as_str();
     let layout = match args[2].as_str() {
@@ -73,6 +80,9 @@ fn main() -> Result<()> {
         Program::from_bytes(&bytes, Some("main"))?
     };
     let loaded = start.elapsed();
+    if matches!(mode, "native-frames" | "direct-frames" | "public-frames") {
+        return frames(&program, layout, mode);
+    }
     let input = if matches!(
         mode,
         "direct" | "direct-compare" | "direct-audit" | "direct-prove"
@@ -100,7 +110,7 @@ fn main() -> Result<()> {
         input
     } else if mode == "native" {
         eprintln!("program_ns={}", loaded.as_nanos());
-        native(None, &program, layout)?
+        native(None, &program, layout, true)?
     } else {
         let Some(input) = from_c(&program, layout, &args, loaded)? else {
             return Ok(());
@@ -144,7 +154,7 @@ fn adapt(
     mode: &str,
 ) -> Result<Option<ProverInput>> {
     let oracle = (mode == "compare")
-        .then(|| native(Some(&w), program, layout))
+        .then(|| native(Some(&w), program, layout, true))
         .transpose()?;
     let mut stages = [("", std::time::Duration::ZERO); 5];
     let mut next = 0;
@@ -199,10 +209,12 @@ fn adapt(
             Ok(())
         },
     )?;
-    for (name, dt) in stages {
-        eprint!("{name}_ns={} ", dt.as_nanos());
+    if mode != "frames" {
+        for (name, dt) in stages {
+            eprint!("{name}_ns={} ", dt.as_nanos());
+        }
+        eprintln!();
     }
-    eprintln!();
     input.public_memory_addresses.sort_unstable();
     if let Some(expected) = oracle {
         ensure!(
@@ -219,12 +231,7 @@ fn adapt(
 
 fn publish(mut input: ProverInput, program: &Program, args: &[String]) -> Result<()> {
     let mode = args[1].as_str();
-    let names: Vec<_> = program.iter_builtins().copied().collect();
-    ensure!(
-        names.first() == Some(&BuiltinName::output),
-        "proof requires output"
-    );
-    input.public_segment_context = PublicSegmentContext::new(&names);
+    set_context(&mut input, program)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     match mode {
         "direct" | "convert" | "native" => {
@@ -244,5 +251,49 @@ fn publish(mut input: ProverInput, program: &Program, args: &[String]) -> Result
         _ => anyhow::bail!("mode"),
     }
     out.flush()?;
+    Ok(())
+}
+
+fn set_context(input: &mut ProverInput, program: &Program) -> Result<()> {
+    let names: Vec<_> = program.iter_builtins().copied().collect();
+    ensure!(
+        names.first() == Some(&BuiltinName::output),
+        "proof requires output"
+    );
+    input.public_segment_context = PublicSegmentContext::new(&names);
+    Ok(())
+}
+
+// One fixed, hint-free program per process. Each byte requests a fresh
+// execution. Never send a length or acknowledge a failure before validation.
+fn frames(program: &Program, layout: LayoutName, mode: &str) -> Result<()> {
+    let mut vm = (mode != "native-frames")
+        .then(|| session::Session::new(program, layout))
+        .transpose()?;
+    if mode == "public-frames" {
+        vm.as_mut().expect("C session").public_cache()?;
+    }
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut command = [0];
+    let mut output = Vec::new();
+    while stdin.read(&mut command)? != 0 {
+        ensure!(command == [1], "request");
+        let mut input = if let Some(vm) = vm.as_mut() {
+            adapt(vm.execute()?, program, layout, "frames")?
+                .ok_or_else(|| anyhow::anyhow!("missing input"))?
+        } else {
+            native(None, program, layout, false)?
+        };
+        set_context(&mut input, program)?;
+        output.clear();
+        output.extend_from_slice(&[0; 8]);
+        compact::write(&mut output, &input)?;
+        let size = (output.len() - 8) as u64;
+        ensure!(size <= 64 << 20, "compact size");
+        output[..8].copy_from_slice(&size.to_le_bytes());
+        stdout.write_all(&output)?;
+        stdout.flush()?;
+    }
     Ok(())
 }

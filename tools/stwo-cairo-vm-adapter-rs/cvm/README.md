@@ -133,3 +133,27 @@ Direct-compare adds a native reference run. Direct-audit records the same
 relocation observations for Lean. At most 2,048 rows use upstream sequential
 opcode grouping to avoid the Rayon startup and merge costs. The native
 comparison retains the pinned parallel implementation.
+
+## Reuse and benchmarking
+
+For repeated executions of a single program, select direct-frames or
+native-frames instead of direct or native. Each 0x01 request executes the
+program again. Each response has a little-endian u64 byte length and one
+compact document. EOF ends the session. Treat a partial reply or a nonzero
+exit as failure. The Zig reader accepts this stream via `admit frames` and
+emits ASCII 1 only after each complete validation and byte-identical round trip.
+
+Direct-frames keeps a compiled C program and scratch buffers. After a dense
+Pedersen run it prepares the VM's immutable window table on the second request.
+This trades about 2.77 MiB and one-time setup for reduced builtin cost.
+Public-frames is a separate opt-in for **public operands only**. It uses the VM's
+8,192-slot cache with full input equality and retains builtin results within
+this worker. It does not cache executions, witness documents or proofs.
+Never share the public worker with private jobs.
+
+SAMPLES records the original stream benchmark, independent fresh processes
+through Zig on both sides, and interleaved resident runs. Negative sample
+indices expose startup and are excluded from warm medians. The dense variants
+use the pinned test's loop-count and stop-pointer changes. Tests exercise both
+sides of the serial cutoff, multiple resets, failed requests and truncated
+frames. Timing excludes proving and is separate from verification.

@@ -71,7 +71,7 @@ def measure(args, data=b''):
 def samples(path, layout, repeat):
     bridge = tools / 'cvm-bridge'
     for i in range(repeat):
-        row = dict(program=path.stem, layout=layout, sample=i)
+        row = dict(mode='stream', program=path.stem, layout=layout, sample=i)
         if i % 2:
             native, row['rust'] = measure([bridge, 'native', layout, path])
         raw, row['c'] = measure([tools / 'export', layout], path.read_bytes())
@@ -82,6 +82,80 @@ def samples(path, layout, repeat):
             raise RuntimeError('compact parity')
         _, row['zig'] = measure([tools / 'admit'], compact)
         print(json.dumps(row), flush=True)
+
+
+def frames(path, layout, count):
+    # Alternate the order. Both workers re-execute the prepared program and
+    # are timed through the very same Zig validation and canonical re-encode.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        def worker(*cmd):
+            return stack.enter_context(sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE,
+                                                stderr=sp.DEVNULL))
+        bridge = tools / 'cvm-bridge'
+        zig = worker(tools / 'admit', 'frames')
+        workers = {k: worker(bridge, k + '-frames', layout, path)
+                   for k in ('direct', 'native', 'public')}
+        # Drain setup and first-use allocations equally. Check every response.
+        for i in range(-3, count):
+            row = dict(mode='resident', program=path.stem, layout=layout, sample=i)
+            pair = []
+            order = list(workers)
+            order = order[i % 3:] + order[:i % 3]
+            for k in order:
+                p = workers[k]
+                start = time.perf_counter_ns()
+                p.stdin.write(b'\x01')
+                p.stdin.flush()
+                header = p.stdout.read(8)
+                size = int.from_bytes(header, 'little')
+                if len(header) != 8 or not 0 < size <= 64 << 20:
+                    raise RuntimeError((k, 'invalid reply length'))
+                data = p.stdout.read(size)
+                split = time.perf_counter_ns()
+                if len(data) != size:
+                    raise RuntimeError('truncated compact reply')
+                zig.stdin.write(header)
+                zig.stdin.write(data)
+                zig.stdin.flush()
+                if zig.stdout.read(1) != b'1':
+                    raise RuntimeError('Zig rejected reply')
+                end = time.perf_counter_ns()
+                row[k] = dict(compact_ns=split-start, zig_ns=end-split, wall_ns=end-start,
+                              size=size)
+                pair.append(data)
+            if not pair[0] == pair[1] == pair[2]:
+                raise RuntimeError('resident mismatch')
+            print(json.dumps(row), flush=True)
+        for p in [*workers.values(), zig]:
+            p.stdin.close()
+            if p.stdout.read() or p.wait():
+                raise RuntimeError('worker shutdown')
+
+
+def cold(path, layout, count):
+    # Include a fresh Zig process on both sides, without sharing a measured result.
+    for i in range(count):
+        row = dict(mode='fresh', program=path.stem, layout=layout, sample=i)
+        pair = []
+        for k in (('direct', 'native') if i % 2 else ('native', 'direct')):
+            cpi, result = measure([tools / 'cvm-bridge', k, layout, path])
+            _, receipt = measure([tools / 'admit'], cpi)
+            pair.append(cpi)
+            row[k] = dict(run=result, zig=receipt, wall_ns=result['wall_ns']+receipt['wall_ns'])
+        if pair[0] != pair[1]:
+            raise RuntimeError('fresh compact mismatch')
+        print(json.dumps(row), flush=True)
+
+
+def scaled(path, count):
+    # Same construction as tests/proof.py in the pinned C repository.
+    doc = json.loads(path.read_bytes())
+    for old, new in ((17, count), (51, 3*count)):
+        if doc['data'].count(hex(old)) != 1:
+            raise RuntimeError('hash fixture drift')
+        doc['data'][doc['data'].index(hex(old))] = hex(new)
+    return json.dumps(doc).encode()
 
 
 def zig_proof(cpu, path, layout, cpi, data):
@@ -154,6 +228,12 @@ def check():
                     raise RuntimeError('in-process compact mismatch')
                 run(tools / 'admit', input=fused)
                 check_frames(cpi)
+                frame = len(cpi).to_bytes(8, 'little') + cpi
+                for mode in ('native-frames', 'direct-frames', 'public-frames'):
+                    reply = run(tools / 'cvm-bridge', mode, layout, path, input=b'\1'*3)
+                    if reply != frame*3:
+                        raise RuntimeError('repeated execution mismatch')
+                    run(tools / 'cvm-bridge', mode, layout, path, input=b'\0', bad='request')
                 print('Zig compact roundtrip', len(cpi))
                 if cpi != run(tools / 'cvm-bridge', 'native', layout, path):
                     raise RuntimeError('native compact mismatch')
@@ -221,10 +301,36 @@ def check():
                 run(*args, input=changed, bad=reason)
 
 
+def dense():
+    with TemporaryDirectory() as tmp:
+        for n in (4, 16, 200, 235, 236, 1024, 4096):
+            path = Path(tmp) / f'proof_stwo_{n}.json'
+            path.write_bytes(scaled(bench / 'proof_stwo.json', n))
+            run(tools / 'cvm-bridge', 'direct-compare', layouts[0], path)
+            if n in (200, 4096):
+                want = run(tools / 'cvm-bridge', 'native', layouts[0], path)
+                for mode in ('direct-frames', 'public-frames'):
+                    got = run(tools / 'cvm-bridge', mode, layouts[0], path, input=b'\1'*3)
+                    if got != (len(want).to_bytes(8, 'little') + want)*3:
+                        raise RuntimeError('dense repeated execution mismatch')
+                run(tools / 'admit', input=want)
+            print('Dense parity', n, flush=True)
+
+
 if repeat := int(os.getenv('SAMPLES', '0')):
     if repeat < 1 or os.getenv("PROVE") or os.getenv("LEAN_CHECK") or os.getenv("ZIG_CPU"):
         raise ValueError("run timing separately from proof and correspondence checks")
     for case in ('proof_output', 'proof_stwo', 'proof_no_ecop'):
-        samples(bench / (case + '.json'), layouts[case == 'proof_no_ecop'], repeat)
+        path, layout = bench / (case + '.json'), layouts[case == 'proof_no_ecop']
+        samples(path, layout, repeat)
+        cold(path, layout, repeat)
+        frames(path, layout, repeat)
+    with TemporaryDirectory() as tmp:
+        for n in (200, 4096):
+            path = Path(tmp) / f'proof_stwo_{n}.json'
+            path.write_bytes(scaled(bench / 'proof_stwo.json', n))
+            cold(path, layouts[0], repeat)
+            frames(path, layouts[0], repeat)
 else:
     check()
+    dense()
