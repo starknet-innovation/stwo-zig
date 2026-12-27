@@ -1,0 +1,22 @@
+[package]
+name = "cvm-bridge"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[bin]]
+name = "cvm-bridge"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cairo-vm.workspace = true
+cairo-air = { workspace = true, optional = true }
+serde_json.workspace = true
+stwo = { workspace = true, optional = true }
+stwo-cairo-adapter.workspace = true
+stwo-cairo-common.workspace = true
+stwo-cairo-prover = { workspace = true, optional = true }
+
+[features]
+proof = ["dep:stwo-cairo-prover", "dep:cairo-air", "dep:stwo"]

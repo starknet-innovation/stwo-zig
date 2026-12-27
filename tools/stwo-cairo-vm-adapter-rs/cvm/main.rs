@@ -1,0 +1,201 @@
+mod compact;
+#[cfg(feature = "proof")]
+mod proof;
+mod raw;
+
+use anyhow::{Result, ensure};
+use cairo_vm::cairo_run::{Cairo0RunConfig, cairo_run_program};
+use cairo_vm::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor;
+use cairo_vm::types::{builtin_name::BuiltinName, layout_name::LayoutName, program::Program};
+use cairo_vm::vm::runners::cairo_runner::RunResources;
+use std::io::{self, Write};
+use std::time::Instant;
+use stwo_cairo_adapter::{ProverInput, PublicSegmentContext, adapter};
+
+fn native(w: Option<&raw::Raw>, program: &Program, layout: LayoutName) -> Result<ProverInput> {
+    let config = Cairo0RunConfig {
+        layout,
+        trace_enabled: true,
+        relocate_mem: false,
+        relocate_trace: false,
+        proof_mode: true,
+        fill_holes: true,
+        secure_run: Some(true),
+        disable_trace_padding: true,
+        ..Default::default()
+    };
+    let mut hints = BuiltinHintProcessor::new(Default::default(), RunResources::new(65536));
+    let start = Instant::now();
+    let runner = cairo_run_program(program, &config, &mut hints)?;
+    let execution = start.elapsed();
+    if let Some(w) = w {
+        ensure!(runner.get_relocatable_trace()? == w.trace, "native trace");
+        ensure!(runner.get_relocatable_memory() == w.memory, "native memory");
+        ensure!(
+            runner.get_builtin_segments() == w.builtins,
+            "native builtins"
+        );
+        let mut public = runner.vm.segments.public_memory_offsets.clone();
+        public.retain(|_, cells| !cells.is_empty());
+        ensure!(public == w.public, "native public offsets");
+    }
+    let start = Instant::now();
+    let mut input = adapter::adapt(&runner)?;
+    input.public_memory_addresses.sort_unstable();
+    eprintln!(
+        "rust_trace_finish_ns={} rust_adapt_ns={}",
+        execution.as_nanos(),
+        start.elapsed().as_nanos()
+    );
+    Ok(input)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    ensure!(
+        args.len() >= 4,
+        "compare|native|convert|audit|prove LAYOUT PROGRAM [EXPECTED_OUTPUT_JSON EXPORT_BLAKE2S]"
+    );
+    let mode = args[1].as_str();
+    let layout = match args[2].as_str() {
+        "all_cairo_stwo" => LayoutName::all_cairo_stwo,
+        "stwo_no_ecop" => LayoutName::stwo_no_ecop,
+        _ => anyhow::bail!("layout"),
+    };
+    let start = Instant::now();
+    let program = Program::from_file(std::path::Path::new(&args[3]), Some("main"))?;
+    let loaded = start.elapsed();
+    let input = if mode == "native" {
+        eprintln!("program_ns={}", loaded.as_nanos());
+        native(None, &program, layout)?
+    } else {
+        let Some(input) = from_c(&program, layout, &args, loaded)? else {
+            return Ok(());
+        };
+        input
+    };
+    publish(input, &program, &args)
+}
+
+fn from_c(
+    program: &Program,
+    layout: LayoutName,
+    args: &[String],
+    loaded: std::time::Duration,
+) -> Result<Option<ProverInput>> {
+    let start = Instant::now();
+    let mode = args[1].as_str();
+    let mut w = match mode {
+        #[cfg(feature = "proof")]
+        "prove" => proof::read_export(
+            program,
+            layout,
+            args.get(5)
+                .ok_or_else(|| anyhow::anyhow!("expected export digest"))?,
+        )?,
+        "convert" | "compare" | "audit" => raw::read(io::stdin().lock(), layout, program)?,
+        _ => anyhow::bail!("mode or missing proof feature"),
+    };
+    eprintln!(
+        "program_ns={} import_ns={}",
+        loaded.as_nanos(),
+        start.elapsed().as_nanos()
+    );
+    let oracle = (mode == "compare")
+        .then(|| native(Some(&w), program, layout))
+        .transpose()?;
+    let mut stages = Vec::with_capacity(5);
+    let mut time = Instant::now();
+    let mut input = adapter::adapt_parts(
+        &w.trace,
+        &mut w.memory,
+        &w.public,
+        w.builtins,
+        |stage| {
+            stages.push((stage.to_owned(), time.elapsed()));
+            time = Instant::now();
+        },
+        |table, trace, public| {
+            ensure!(
+                table
+                    .windows(2)
+                    .map(|p| (p[1] - p[0]) as usize)
+                    .eq(w.reserved.iter().copied()),
+                "reserved sizes"
+            );
+            if mode == "audit" {
+                let mut out = io::BufWriter::new(io::stdout().lock());
+                writeln!(
+                    out,
+                    "{}",
+                    w.reserved
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )?;
+                for (t, r) in w.trace.iter().zip(trace) {
+                    writeln!(out, "p {} {} {}", t.pc.segment_index, t.pc.offset, r.pc)?;
+                    writeln!(out, "p 1 {} {}", t.ap, r.ap)?;
+                    writeln!(out, "p 1 {} {}", t.fp, r.fp)?;
+                }
+                for ((s, o), key) in w
+                    .public
+                    .iter()
+                    .flat_map(|(s, v)| v.iter().map(move |x| (s, x.0)))
+                    .zip(public)
+                {
+                    writeln!(out, "c {s} {o} {key}")?;
+                }
+                out.flush()?;
+            }
+            Ok(())
+        },
+    )?;
+    for (name, dt) in stages {
+        eprint!("{name}_ns={} ", dt.as_nanos());
+    }
+    eprintln!();
+    input.public_memory_addresses.sort_unstable();
+    if let Some(expected) = oracle {
+        ensure!(
+            serde_json::to_vec(&input)? == serde_json::to_vec(&expected)?,
+            "ProverInput mismatch"
+        );
+        return Ok(None);
+    }
+    if mode == "audit" {
+        return Ok(None);
+    }
+    Ok(Some(input))
+}
+
+fn publish(mut input: ProverInput, program: &Program, args: &[String]) -> Result<()> {
+    let mode = args[1].as_str();
+    let names: Vec<_> = program.iter_builtins().copied().collect();
+    ensure!(
+        names.first() == Some(&BuiltinName::output),
+        "proof requires output"
+    );
+    input.public_segment_context = PublicSegmentContext::new(&names);
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match mode {
+        "convert" | "native" => {
+            let start = Instant::now();
+            compact::write(&mut out, &input)?;
+            out.flush()?;
+            eprintln!("compact_ns={}", start.elapsed().as_nanos());
+        }
+        #[cfg(feature = "proof")]
+        "prove" => proof::run(
+            input,
+            program,
+            args.get(4)
+                .ok_or_else(|| anyhow::anyhow!("expected output"))?,
+            &mut out,
+        )?,
+        _ => anyhow::bail!("mode"),
+    }
+    out.flush()?;
+    Ok(())
+}
