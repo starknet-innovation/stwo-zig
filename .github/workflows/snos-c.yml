@@ -152,7 +152,7 @@ jobs:
         run: |
           echo "8bcc95ab7b341b38abb60d9dafdae0b6f6ba5ff4c50abd140e7c04a2c60488a2  evidence/leaf.proof" | sha256sum -c -
           rustup toolchain install nightly-2025-07-14 --profile minimal
-          RUSTFLAGS='-Zcrate-attr=feature(const_slice_reverse)' cargo +nightly-2025-07-14 build --release --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
+          RUSTFLAGS='-Zcrate-attr=feature(const_slice_reverse,lazy_get)' cargo +nightly-2025-07-14 build --release --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
           oracle=tools/stwo-cairo-official-verifier-rs/target/release/stwo-cairo-official-verifier
           "$oracle" verify --proof evidence/leaf.proof --channel blake2s --proof-format binary --result evidence/verdict.json
           cat evidence/verdict.json
