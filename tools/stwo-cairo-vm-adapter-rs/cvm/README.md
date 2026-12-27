@@ -162,3 +162,16 @@ indices expose startup and are excluded from warm medians. The dense variants
 use the pinned test's loop-count and stop-pointer changes. Tests exercise both
 sides of the serial cutoff, multiple resets, failed requests and truncated
 frames. Timing excludes proving and is separate from verification.
+
+For a separate, proof-inclusive comparison use the same CPU executable on
+both compact inputs. Set PROOF_OUT to an empty directory to keep each
+fixture's first linked proof and verification report.
+
+```sh
+ZIG_CPU=/path/to/stwo-cairo-cpu PROOF_SAMPLES=3 python3 check.py target/c/bench target > verified.jsonl
+```
+
+This times fresh program execution through proof publication and process
+exit. It includes compact staging and verification. Receipt hash, public
+claim and compact byte comparisons run after each clock stops. Each proof
+uses a new directory and a new prover process.

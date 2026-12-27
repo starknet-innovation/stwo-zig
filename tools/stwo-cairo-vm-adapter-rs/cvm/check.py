@@ -38,7 +38,7 @@ def run(*args, bad=None, **kwargs):
     proc = sp.run(args, capture_output=True, **kwargs)
     if bad is None:
         if proc.returncode:
-            raise RuntimeError((args, proc.stderr.decode()))
+            raise RuntimeError((args, proc.returncode, proc.stderr.decode()))
     elif proc.returncode != 1 or bad.encode() not in proc.stderr or proc.stdout:
         raise RuntimeError((args, proc.returncode, proc.stderr))
     if bad:
@@ -155,23 +155,58 @@ def scaled(path, count):
     return json.dumps(doc).encode()
 
 
+def prove_compact(cpu, src, dest, report):
+    args = (cpu, 'prove', '--prover-input', src, '--verify')
+    run(*args, '--proof', dest, '--report-out', report)
+    end = time.perf_counter_ns()
+    receipt = json.loads(report.read_bytes())
+    if (receipt['verification']['zig'] is not True or receipt['timing']['execute_ns'] != 0
+            or receipt['proof']['sha256'] != hashlib.sha256(dest.read_bytes()).hexdigest()):
+        raise RuntimeError('Zig proof receipt')
+    return receipt, end
+
+
+def proof_samples(cpu, count):
+    # Time both routes through the same prover, verifier and publication.
+    # Inspect receipts and compare inputs and claims outside the clock.
+    for (case, layout) in expected:
+        path = bench / (case + '.json')
+        for i in range(count):
+            row = dict(mode='verified', program=case, layout=layout, sample=i)
+            pair = []
+            for k in (('direct', 'native') if i % 2 else ('native', 'direct')):
+                with TemporaryDirectory() as tmp:
+                    src, dest, report = (Path(tmp) / f for f in ('in.cpi', 'proof.json', 'report.json'))
+                    start = time.perf_counter_ns()
+                    cpi = run(tools / 'cvm-bridge', k, layout, path)
+                    src.write_bytes(cpi)
+                    staged = time.perf_counter_ns()
+                    receipt, end = prove_compact(cpu, src, dest, report)
+                    pair.append((cpi, json.loads(dest.read_bytes())['claim']['public_data']))
+                    if i == 0 and k == 'direct' and (out := os.getenv('PROOF_OUT')):
+                        for file, kind in ((dest, 'zig'), (report, 'report')):
+                            with (Path(out) / f'{case}-{kind}.json').open('xb') as f:
+                                f.write(file.read_bytes())
+                    row[k] = dict(wall_ns=end-start, preparation_ns=staged-start,
+                                  sha256=receipt['proof']['sha256'], timing=receipt['timing'])
+            if pair[0] != pair[1]:
+                raise RuntimeError('proof input or public claim mismatch')
+            print(json.dumps(row), flush=True)
+
+
 def zig_proof(cpu, path, layout, cpi, data):
     with TemporaryDirectory() as tmp:
         src, dest, report = (Path(tmp) / f for f in ('input.cpi', 'proof.json', 'report.json'))
         src.write_bytes(cpi)
-        args = (cpu, 'prove', '--prover-input', src, '--verify')
-        run(*args, '--proof', dest, '--report-out', report)
-        receipt = json.loads(report.read_bytes())
-        if (receipt['verification']['zig'] is not True or receipt['timing']['execute_ns'] != 0
-                or receipt['proof']['sha256'] != hashlib.sha256(dest.read_bytes()).hexdigest()):
-            raise RuntimeError('Zig proof receipt')
+        receipt, _ = prove_compact(cpu, src, dest, report)
         print('Zig verified', path.stem, receipt['timing'], flush=True)
         if path.stem == 'proof_output':
             changed = bytearray(data)
             changed[982] ^= 1  # private operand, unchanged public output
             src.write_bytes(run(tools / 'cvm-bridge', 'convert', layout, path, input=changed))
             bad = Path(tmp) / 'unexpected.json'
-            run(*args, '--proof', bad, bad='InvalidMultiplicityKey')
+            run(cpu, 'prove', '--prover-input', src, '--verify', '--proof', bad,
+                bad='InvalidMultiplicityKey')
             if bad.exists():
                 raise RuntimeError('published rejected proof')
 
@@ -318,7 +353,11 @@ def dense():
             print('Dense parity', n, flush=True)
 
 
-if repeat := int(os.getenv('SAMPLES', '0')):
+if repeat := int(os.getenv('PROOF_SAMPLES', '0')):
+    if repeat < 1 or any(os.getenv(k) for k in ('SAMPLES', 'PROVE', 'LEAN_CHECK')):
+        raise ValueError('run verified timing separately')
+    proof_samples(os.environ['ZIG_CPU'], repeat)
+elif repeat := int(os.getenv('SAMPLES', '0')):
     if repeat < 1 or os.getenv("PROVE") or os.getenv("LEAN_CHECK") or os.getenv("ZIG_CPU"):
         raise ValueError("run timing separately from proof and correspondence checks")
     for case in ('proof_output', 'proof_stwo', 'proof_no_ecop'):
