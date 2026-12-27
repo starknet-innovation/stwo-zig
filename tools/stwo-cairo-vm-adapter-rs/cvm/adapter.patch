@@ -28,13 +28,13 @@ index be99a84..d82be21 100644
 +    "crates/cvm",
      # stwo
 diff --git a/crates/adapter/src/adapter.rs b/crates/adapter/src/adapter.rs
-index f5fac05..da6d3f6 100644
+index f5fac05..f6cc705 100644
 --- a/crates/adapter/src/adapter.rs
 +++ b/crates/adapter/src/adapter.rs
-@@ -20,6 +20,21 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
+@@ -20,6 +20,22 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
 
 +    adapt_parts(relocatable_trace, &mut relocatable_memory, public_memory_offsets, builtin_segments,
-+        |_| {}, |_, _, _| Ok(()))
++        false, |_| {}, |_, _, _| Ok(()))
 +}
 +
 +/// Shared suffix for an already executed, unrelocated witness.
@@ -43,7 +43,8 @@ index f5fac05..da6d3f6 100644
 +    relocatable_memory: &mut [Vec<Option<cairo_vm::types::relocatable::MaybeRelocatable>>],
 +    public_memory_offsets: &std::collections::HashMap<usize, Vec<(usize, usize)>>,
 +    builtin_segments: std::collections::BTreeMap<usize, cairo_vm::types::builtin_name::BuiltinName>,
-+    mut stage: impl FnMut(&str),
++    serial: bool,
++    mut stage: impl FnMut(&'static str),
 +    inspect: impl FnOnce(&[u32], &[cairo_vm::vm::trace::trace_entry::RelocatedTraceEntry],
 +                        &[u32]) -> Result<()>,
 +) -> Result<ProverInput> {
@@ -56,15 +57,21 @@ index f5fac05..da6d3f6 100644
 +    let relocator = Relocator::new(relocatable_memory);
 +    let relocated_memory = relocator.relocate_memory(relocatable_memory);
 
-@@ -33,3 +48,7 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
+@@ -33,4 +49,12 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
 
 +    stage("relocate");
 +    inspect(&relocator.relocation_table, &relocated_trace, &public_memory_addresses)?;
 +    stage("inspect");
      let memory = MemoryBuilder::from_iter(MemoryConfig::default(), relocated_memory);
+-    let state_transitions = StateTransitions::from_slice_parallel(&relocated_trace, &memory);
 +    stage("memory");
-     let state_transitions = StateTransitions::from_slice_parallel(&relocated_trace, &memory);
-@@ -43,2 +62,3 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
++    let state_transitions = if serial {
++        StateTransitions::from_iter(relocated_trace.iter().cloned(), &memory)
++    } else {
++        StateTransitions::from_slice_parallel(&relocated_trace, &memory)
++    };
+     info!("Opcode counts: {:?}", state_transitions.casm_states_by_opcode.counts());
+@@ -43,2 +67,3 @@ pub fn adapt(runner: &CairoRunner) -> Result<ProverInput> {
 
 +    stage("transitions");
      Ok(ProverInput {

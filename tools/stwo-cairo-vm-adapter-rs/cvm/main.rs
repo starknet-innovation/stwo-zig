@@ -104,15 +104,20 @@ fn from_c(
     let oracle = (mode == "compare")
         .then(|| native(Some(&w), program, layout))
         .transpose()?;
-    let mut stages = Vec::with_capacity(5);
+    let mut stages = [("", std::time::Duration::ZERO); 5];
+    let mut next = 0;
     let mut time = Instant::now();
     let mut input = adapter::adapt_parts(
         &w.trace,
         &mut w.memory,
         &w.public,
         w.builtins,
+        // The upstream sequential implementation avoids initializing Rayon
+        // for a short trace. The reference keeps its original parallel route.
+        w.trace.len() <= 2048,
         |stage| {
-            stages.push((stage.to_owned(), time.elapsed()));
+            stages[next] = (stage, time.elapsed());
+            next += 1;
             time = Instant::now();
         },
         |table, trace, public| {
