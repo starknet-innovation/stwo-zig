@@ -10,7 +10,7 @@ block header is public.
 execution and PIE generation for a recorded job. Creating inputs for a new
 block still needs transaction execution, contract data, authenticated state
 reads, commitment updates and OS hints. The RPC check here provides header
-binding only. Use the [collector](../README.md) for fresh Rust SNOS inputs.
+and state update binding only. Use the [collector](../README.md) for fresh Rust SNOS inputs.
 The installed proof path uses the official Rust simple bootloader adapter,
 the Zig CPU prover and two verifiers. Proving a PIE runs the bootloader task.
 It does not use the hint-free Cairo 0 bridge.
@@ -51,8 +51,11 @@ Capture is a one-time cost per recorded job. The second command needs only
 the sparse job and trusted pin. The last command additionally queries
 `https://mainnet.nodes.starknet.org/rpc/v0_10`. A bounded batch contains
 the chain ID and one getBlockWithTxHashes request per height from predecessor
-through last block. It checks accepted status, heights, parent links, both
-boundary hashes and roots, and rejects incomplete or duplicate IDs. It sends
+through last block. A getStateUpdate request for each included block checks
+its block hash and old and new roots against consecutive headers. This checks
+root continuity without recomputing the roots from the state diffs. The client
+also checks accepted status, heights, parent links and both OS boundaries.
+It rejects incomplete or duplicate IDs and sends
 only public block numbers. The `recorded` mode takes a saved JSON-RPC batch
 response as a final argument and performs the same comparison offline.
 Neither option independently authenticates the RPC provider.

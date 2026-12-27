@@ -1,4 +1,4 @@
-/* Public SN_MAIN header binding. The RPC supplies no private witness cells. */
+/* Public SN_MAIN header and state update binding. The RPC supplies no private witness cells. */
 #include <curl/curl.h>
 #include <json-c/json.h>
 #include <stdio.h>
@@ -32,10 +32,13 @@ static int same(json_object *o, const char *field, const Felt *expected) {
 }
 
 static int verify(json_object *arr, const Felt h[6], size_t n) {
-    json_object *blocks[MAX_BLOCKS+2] = {0};
-    if (!json_object_is_type(arr, json_type_array) || json_object_array_length(arr) != n+2)
+    /* ID 0 is the chain, 1..n+1 are headers including the parent,
+     * n+2..2n+1 are the corresponding state transitions. */
+    size_t count = 2*n+2;
+    json_object *blocks[2*MAX_BLOCKS+2] = {0};
+    if (!json_object_is_type(arr, json_type_array) || json_object_array_length(arr) != count)
         return 0;
-    for (size_t k = 0; k < n+2; ++k) {
+    for (size_t k = 0; k < count; ++k) {
         json_object *msg = json_object_array_get_idx(arr, k);
         if (!json_object_is_type(msg, json_type_object)) return 0;
         json_object *id = json_object_object_get(msg, "id"), *err;
@@ -43,12 +46,12 @@ static int verify(json_object *arr, const Felt h[6], size_t n) {
             strcmp(string(json_object_object_get(msg,"jsonrpc")), "2.0") ||
             json_object_object_get_ex(msg, "error", &err)) return 0;
         int64_t i = json_object_get_int64(id);
-        if (i < 0 || (size_t)i >= n+2 || blocks[i]) return 0;
+        if (i < 0 || (size_t)i >= count || blocks[i]) return 0;
         blocks[i] = json_object_object_get(msg, "result");
         if (!blocks[i]) return 0;
     }
     if (strcmp(string(blocks[0]), "0x534e5f4d41494e")) return 0;
-    Felt parent = h[4];
+    Felt parent = h[4], root = h[0];
     for (size_t i = 0; i <= n; ++i) {
         json_object *b = blocks[i+1];
         if (!json_object_is_type(b, json_type_object)) return 0;
@@ -60,6 +63,15 @@ static int verify(json_object *arr, const Felt h[6], size_t n) {
             (strcmp(status, "ACCEPTED_ON_L1") && strcmp(status, "ACCEPTED_ON_L2")) ||
             !same(b, i ? "parent_hash" : "block_hash", &parent) ||
             strncmp(hash, "0x", 2) || strlen(hash)>66 || !felt_parse(&parent, hash)) return 0;
+        if (i) {
+            json_object *change = blocks[n+1+i];
+            const char *next = string(json_object_object_get(b, "new_root"));
+            if (!json_object_is_type(change, json_type_object) ||
+                !json_object_is_type(json_object_object_get(change, "state_diff"), json_type_object) ||
+                !same(change, "block_hash", &parent) || !same(change, "old_root", &root) ||
+                strncmp(next, "0x", 2) || strlen(next)>66 || !felt_parse(&root, next) ||
+                !same(change, "new_root", &root)) return 0;
+        }
     }
     return same(blocks[1], "new_root", h) && same(blocks[n+1], "new_root", h+1) &&
            same(blocks[n+1], "block_hash", h+5);
@@ -82,12 +94,14 @@ int snos_headers(const Cvm *vm, const char *recording) {
         if (!feof(f) || ferror(f)) r->used = 0;
         fclose(f);
     } else {
-        char q[8192] = "[{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"starknet_chainId\",\"params\":[]}";
+        char q[16384] = "[{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"starknet_chainId\",\"params\":[]}";
         size_t p = strlen(q);
-        for (size_t i = 0; i <= n; ++i) {
+        for (size_t i = 0; i <= 2*n; ++i) {
+            size_t height = first + (i <= n ? i : i-n);
+            const char *method = i <= n ? "getBlockWithTxHashes" : "getStateUpdate";
             int len = snprintf(q+p, sizeof q-p, ",{\"jsonrpc\":\"2.0\",\"id\":%zu,"
-                "\"method\":\"starknet_getBlockWithTxHashes\",\"params\":{\"block_id\":"
-                "{\"block_number\":%zu}}}%s", i+1, first+i, i == n ? "]" : "");
+                "\"method\":\"starknet_%s\",\"params\":{\"block_id\":"
+                "{\"block_number\":%zu}}}%s", i+1, method, height, i == 2*n ? "]" : "");
             if (len < 0 || (size_t)len >= sizeof q-p) { free(r); return 0; }
             p += (size_t)len;
         }
@@ -117,7 +131,7 @@ int snos_headers(const Cvm *vm, const char *recording) {
     if (arr) json_object_put(arr);
     json_tokener_free(tok);
     free(r);
-    if (valid) fprintf(stderr, "SN_MAIN %zu..%zu headers matched (%s)\n",
+    if (valid) fprintf(stderr, "SN_MAIN %zu..%zu headers and state update roots matched (%s)\n",
                        first+1, first+n, recording ? "recording" : "live");
     return valid;
 }

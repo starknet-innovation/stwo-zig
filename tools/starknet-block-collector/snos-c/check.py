@@ -90,16 +90,26 @@ def check(binary, case):
                     'parent_hash': reply[-1]['result']['block_hash'] if i else '0x0',
                     'new_root': case['initial_root'] if not i else case['final_root'],
                     'status': 'ACCEPTED_ON_L1'}})
+            for i in range(1, 4):
+                prev, current = reply[i]['result'], reply[i+1]['result']
+                reply.append({'jsonrpc': '2.0', 'id': 4+i, 'result': {
+                    'block_hash': current['block_hash'], 'old_root': prev['new_root'],
+                    'new_root': current['new_root'], 'state_diff': {}}})
             response, dest = work / 'headers.json', work / 'bound.zip'
             args = [binary, 'recorded', job, dest, pin, response]
             response.write_text(json.dumps(reply[::-1]))
             subprocess.run(args, check=True)
             require(identity(dest) == pin, 'recorded headers')
             dest.unlink()
-            for key, value in [('parent_hash', '0x0'), ('new_root', '0x1'),
-                               ('block_number', block), ('status', 'REJECTED')]:
+            mutations = [(4, 'parent_hash', '0x0'), (4, 'new_root', '0x1'),
+                         (4, 'block_number', block), (4, 'status', 'REJECTED'),
+                         (6, 'old_root', '0x1'), (6, 'block_hash', '0x1'),
+                         (5, 'new_root', '0x1'), (5, 'state_diff', None),
+                         (7, 'id', 5), (0, 'result', '0x1')]
+            for index, key, value in mutations:
                 bad = json.loads(json.dumps(reply))
-                bad[-1]['result'][key] = value
+                obj = bad[index] if key in ('id', 'result') else bad[index]['result']
+                obj[key] = value
                 response.write_text(json.dumps(bad))
                 p = subprocess.run(args, capture_output=True)
                 require(p.returncode == 1 and b'header binding' in p.stderr and not p.stdout,
