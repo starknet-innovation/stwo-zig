@@ -105,6 +105,18 @@ def zig_proof(cpu, path, layout, cpi, data):
                 raise RuntimeError('published rejected proof')
 
 
+def check_frames(cpi):
+    frame = len(cpi).to_bytes(8, 'little') + cpi
+    cmd = (tools / 'admit', 'frames')
+    if run(*cmd, input=frame * 3) != b'111':
+        raise RuntimeError('wrong frame acknowledgements')
+    for tail in (b'x', bytes(8), (2**30).to_bytes(8, 'little'), frame[:-1],
+                 (len(cpi)+1).to_bytes(8, 'little') + cpi + b'x'):
+        proc = sp.run(cmd, input=frame + tail, capture_output=True)
+        if proc.returncode != 1 or proc.stdout != b'1':
+            raise RuntimeError('bad frame accepted or acknowledgement lost')
+
+
 def check():
     for layout in layouts:
         for case in cases:
@@ -120,6 +132,7 @@ def check():
             if json.loads(path.read_bytes())['builtins']:
                 cpi = run(tools / 'cvm-bridge', 'convert', layout, path, input=data)
                 run(tools / 'admit', input=cpi)
+                check_frames(cpi)
                 print('Zig compact roundtrip', len(cpi))
                 if cpi != run(tools / 'cvm-bridge', 'native', layout, path):
                     raise RuntimeError('native compact mismatch')

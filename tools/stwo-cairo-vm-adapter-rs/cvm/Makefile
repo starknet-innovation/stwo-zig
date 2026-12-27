@@ -21,9 +21,9 @@ $(OUT)/export: export.c $(OUT)/c/.ready
 	$(CC) -std=c11 -O3 -Wall -Wextra -Werror -I$(OUT)/c/include -I$(OUT)/c/tools \
 	    $< $(OUT)/c/tools/compiler.c $(OUT)/c/build/libcvm.a -o $@
 
-$(OUT)/admit: admit.zig
+$(OUT)/admit: admit.zig Makefile
 	mkdir -p $(OUT)
-	zig build-exe -OReleaseSmall -fno-llvm -femit-bin=$@ --dep cairo -Mroot=$< \
+	zig build-exe -OReleaseSafe -femit-bin=$@ --dep cairo -Mroot=$< \
 	    --dep stwo_core -Mcairo=$(ROOT)/src/frontends/cairo/mod.zig -Mstwo_core=$(ROOT)/src/waist/core/mod.zig
 
 $(OUT)/p/.ready: adapter.patch
