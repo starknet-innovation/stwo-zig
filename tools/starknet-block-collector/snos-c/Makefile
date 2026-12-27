@@ -29,7 +29,13 @@ benchmark: all
 	cp baseline.rs "$(OUT)/oracle/"
 	cp Cargo.toml.in "$(OUT)/oracle/Cargo.toml"
 	cp ../../stwo-cairo-vm-adapter-rs/Cargo.lock "$(OUT)/oracle/"
-	cargo metadata --format-version=1 --manifest-path "$(OUT)/oracle/Cargo.toml" > /dev/null
+	env -u MAKEFLAGS cargo metadata --format-version=1 --manifest-path "$(OUT)/oracle/Cargo.toml" > /dev/null
 	python3 check.py lock "$(OUT)/oracle/Cargo.lock"
-	CARGO_TARGET_DIR="$(abspath $(OUT))/cargo" cargo build --release --locked --manifest-path "$(OUT)/oracle/Cargo.toml"
+	env -u MAKEFLAGS CARGO_TARGET_DIR="$(abspath $(OUT))/cargo" cargo build --release --locked --manifest-path "$(OUT)/oracle/Cargo.toml"
 	RUST_REPLAY="$(abspath $(OUT))/cargo/release/snos-replay-baseline" python3 check.py "$(OUT)/snos-c" $(CASES)
+
+.PHONY: prove prove-live
+prove prove-live: all
+	@test -n "$(JOB)" -a -n "$(PINNED_DIGEST)" -a -n "$(DEST)" || \
+	    { echo 'Supply JOB=... PINNED_DIGEST=... DEST=...'; exit 2; }
+	python3 check.py $@ "$(OUT)/snos-c" "$(JOB)" "$(PINNED_DIGEST)" "$(DEST)"

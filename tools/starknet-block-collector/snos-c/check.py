@@ -65,6 +65,19 @@ def check(binary, case):
         reject(job, ('0' if pin[0] != '0' else '1') + pin[1:], b'digest mismatch')
         reject(pie, pin, b'unknown or duplicate member')
         if case['blocks'] == [15627905, 15627907]:
+            # The source pin never comes from the input being tested.
+            duplicate = subprocess.run([binary, 'build', job, pie, pin], capture_output=True)
+            require(duplicate.returncode == 1 and b'cannot publish' in duplicate.stderr
+                    and not duplicate.stdout and identity(pie) == pin, 'replacement')
+            # Corrupt the ZIP CRC in the central directory. A local header
+            # mismatch is also grounds for refusing to open memory.
+            broken = work / 'crc.zip'
+            raw = bytearray(job.read_bytes())
+            pos = raw.rfind(b'PK\x01\x02')
+            require(pos > 0 and raw[pos+46:pos+56] == b'snos.cells', 'directory drift')
+            raw[pos+16] ^= 1
+            broken.write_bytes(raw)
+            reject(broken, pin, b'memory')
             # Synthetic interior headers. The boundary values come from
             # the pinned OS output. Exercise out-of-order JSON-RPC replies.
             block = 15627904
@@ -93,7 +106,8 @@ def check(binary, case):
                         'bad header accepted')
                 require(not dest.exists() and not list(work.glob('bound.zip.tmp.*')), 'bad publication')
             for mutation, reason in [('frame', b'frame pointer'), ('step', b'final state'),
-                                     ('order', b'cross-chunk'), ('tail', b'cell length')]:
+                                     ('order', b'cross-chunk'), ('tail', b'cell length'),
+                                     ('output', b'contains program or output')]:
                 with ZipFile(job) as src, ZipFile(work / 'mutant.zip', 'w') as out:
                     for name in src.namelist():
                         data = bytearray(src.read(name))
@@ -103,6 +117,8 @@ def check(binary, case):
                             elif mutation == 'order':
                                 k = 4096*40
                                 data[k:k+40] = data[k-40:k]
+                            elif mutation == 'output':
+                                data[5:7] = b'\0\x01'  # first record becomes segment two
                             elif mutation == 'tail':
                                 data.pop()
                         if name == 'execution_resources.json' and mutation == 'step':
@@ -118,6 +134,7 @@ def compare(binary, rust, case, rounds):
     import re
     import statistics
     import time
+    require(rounds > 0, 'ROUNDS must be positive')
     source = VECTORS / case['file']
     with source.open('rb') as f:
         require(digest(f).hex() == case['sha256'], 'source')
@@ -158,6 +175,41 @@ def compare(binary, rust, case, rounds):
                   json.dumps({key: statistics.median(r[key] for r in rows) for key in rows[0]}), flush=True)
 
 
+def prove(binary, job, pin, directory, live):
+    """Only expose the resulting bundle after independent verification."""
+    from os import rename
+    destination = Path(directory).resolve()
+    require(not destination.exists(), 'choose a new proof directory')
+    with TemporaryDirectory(dir=destination.parent) as folder:
+        work = Path(folder)
+        pie = work / 'leaf.zip'
+        receipt = subprocess.check_output([binary, 'mainnet' if live else 'build', job, pie, pin],
+                                          text=True)
+        require(receipt.strip() == pin and identity(pie) == pin, 'PIE identity')
+        cpu = ROOT / 'zig-out/bin/stwo-cairo-cpu'
+        verifier = ROOT / 'tools/stwo-cairo-official-verifier-rs/target/release/stwo-cairo-official-verifier'
+        proof = work / 'leaf.proof'
+        report, result = work / 'report.json', work / 'verdict.json'
+        subprocess.run([cpu, 'run-and-prove', '--program', pie, '--program-type', 'pie',
+                        '--proof', proof, '--proof-format', 'binary', '--report-out', report,
+                        '--verify'], check=True)
+        subprocess.run([verifier, 'verify', '--proof', proof, '--channel', 'blake2s',
+                        '--proof-format', 'binary', '--result', result], check=True)
+        r, v = json.loads(report.read_bytes()), json.loads(result.read_bytes())
+        with pie.open('rb') as f:
+            require(r['execution']['program_type'] == 'pie' and
+                    r['execution']['program_sha256'] == digest(f).hex(), 'wrong PIE')
+        with proof.open('rb') as f:
+            require(r['verification']['zig'] is True and v['verified'] is True and
+                    r['proof']['sha256'] == v['proof_sha256'] == digest(f).hex(), 'verdict')
+        (work / 'receipt.json').write_text(json.dumps({
+            'members_sha256': pin, 'headers': 'mainnet' if live else 'offline',
+            'proof_sha256': v['proof_sha256']}, indent=2) + '\n')
+        require(not destination.exists(), 'proof directory appeared during run')
+        rename(work, destination)
+    print(destination)
+
+
 def check_lock():
     import tomllib
     def packages(path):
@@ -168,6 +220,10 @@ def check_lock():
 
 
 if __name__ == '__main__':
+    if sys.argv[1] in ('prove', 'prove-live'):
+        _, mode, binary, job, pin, dest = sys.argv
+        prove(Path(binary).resolve(), job, pin, dest, mode == 'prove-live')
+        sys.exit(0)
     if sys.argv[1] == 'lock':
         check_lock()
         sys.exit(0)
