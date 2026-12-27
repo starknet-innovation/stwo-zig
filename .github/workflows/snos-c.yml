@@ -23,7 +23,7 @@ jobs:
           path: cvm-source
           persist-credentials: false
       - name: Install C development headers
-        run: sudo apt-get update -qq && sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev libcurl4-openssl-dev libisal-dev libminizip-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y libjson-c-dev libssl-dev libcurl4-openssl-dev libisal-dev libminizip-dev
       - name: Reconstruct mainnet leaves and check independent member digests
         working-directory: tools/starknet-block-collector/snos-c
         run: |
@@ -71,7 +71,7 @@ jobs:
       - name: Prepare locked CPU build
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev libcurl4-openssl-dev libisal-dev libminizip-dev
+          sudo apt-get install -y libjson-c-dev libssl-dev libcurl4-openssl-dev libisal-dev libminizip-dev
           rustup toolchain install nightly-2025-07-14 --profile minimal
           cargo fetch --locked --manifest-path tools/stwo-cairo-vm-adapter-rs/Cargo.toml
           cargo fetch --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml

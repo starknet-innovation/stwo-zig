@@ -4,7 +4,7 @@ PIN := 5b2aa726409871adc9d6fcc09175d640b5119dfb
 OUT ?= build
 VM := $(OUT)/vm
 CFLAGS ?= -O3 -DCVM_USE_INT128
-PKGS := libarchive json-c libcrypto libcurl libisal minizip
+PKGS := json-c libcrypto libcurl libisal minizip
 .PHONY: all check FORCE
 all: $(OUT)/snos-c
 

@@ -2,8 +2,7 @@
  * The capture pass discards cells implied by their first instruction.
  * The build pass knows no trace, complete stack, or OS output cells. */
 #define _POSIX_C_SOURCE 200809L
-#include <archive.h>
-#include <archive_entry.h>
+#include <minizip/unzip.h>
 #include <fcntl.h>
 #include <json-c/json.h>
 #include <openssl/evp.h>
@@ -248,31 +247,106 @@ static void prepare(Job *j) {
     }
 }
 
-static void read_exact(struct archive *a, Byte *buf, size_t n) {
-    while (n) {
-        la_ssize_t r = archive_read_data(a, buf, n);
-        CHECK(r > 0 && (size_t)r <= n, "short archive member");
-        n -= (size_t)r;
-        buf += r;
+/* Fixed upper bounds on the expanded members. Only memory.bin uses raw
+ * decompression. MiniZip handles ZIP64, offsets and the small JSON files. */
+typedef struct {
+    unzFile file;
+    unz64_file_pos position;
+    unz_file_info64 memory;
+    struct inflate_state state;
+    Byte input[256 << 10];
+    size_t remaining;
+    unsigned crc;
+} Reader;
+
+static void read_job(Job *j, Reader *r, const char *path) {
+    r->file = unzOpen64(path);
+    unz_global_info64 info;
+    CHECK(r->file && unzGetGlobalInfo64(r->file, &info) == UNZ_OK &&
+          info.number_entry == 5 && unzGoToFirstFile(r->file) == UNZ_OK, "open ZIP");
+    unsigned mask = 0;
+    for (int k = 0; k < 5; ++k) {
+        char name[64] = {0};
+        unz_file_info64 m;
+        CHECK(unzGetCurrentFileInfo64(r->file, &m, name, sizeof name, NULL, 0, NULL, 0) == UNZ_OK
+              && m.size_filename < sizeof name && strlen(name) == m.size_filename &&
+              !(m.flag & 1) && (!m.compression_method || m.compression_method == Z_DEFLATED),
+              "unsupported ZIP entry");
+        int i = 0;
+        while (i < 5 && strcmp(name, i == 4 && j->sparse ? "snos.cells" : members[i])) ++i;
+        CHECK(i < 5 && !(mask & (1u<<i)), "unknown or duplicate member");
+        mask |= 1u<<i;
+        CHECK(m.uncompressed_size && m.uncompressed_size <= (i == 4 ? 1UL<<30 : MAX_META)
+              && m.compressed_size && m.compressed_size <= (1UL<<31), "member size");
+        if (i == 4) {
+            CHECK(unzGetFilePos64(r->file, &r->position) == UNZ_OK, "memory offset");
+            r->memory = m;
+        } else {
+            size_t size = m.uncompressed_size;
+            j->lengths[i] = size;
+            j->json[i] = calloc(size+1, 1);
+            CHECK(j->json[i] && unzOpenCurrentFile(r->file) == UNZ_OK, "JSON member");
+            CHECK(unzReadCurrentFile(r->file, j->json[i], size) == (int)size &&
+                  unzCloseCurrentFile(r->file) == UNZ_OK && !memchr(j->json[i], 0, size),
+                  "JSON length or CRC");
+            hash(j->json[i], size, j->digests[i]);
+        }
+        if (k < 4) CHECK(unzGoToNextFile(r->file) == UNZ_OK, "next member");
     }
-    CHECK(archive_read_data(a, buf, 1) == 0, "member length or CRC");
+    CHECK(mask == 31, "archive structure");
 }
 
-static void load_cells(Job *j, struct archive *a, size_t length) {
+static void read_exact(Reader *r, Byte *buf, size_t n, int last) {
+    if (!r->memory.compression_method) {
+        CHECK(unzReadCurrentFile(r->file, buf, n) == (int)n, "stored memory length");
+        r->remaining -= n;
+    } else {
+        struct inflate_state *s = &r->state;
+        Byte excess;
+        s->next_out = buf;
+        s->avail_out = n;
+        while (s->block_state != ISAL_BLOCK_FINISH && (s->avail_out || last)) {
+            if (!s->avail_in && r->remaining) {
+                size_t take = r->remaining < sizeof r->input ? r->remaining : sizeof r->input;
+                CHECK(unzReadCurrentFile(r->file, r->input, take) == (int)take, "memory read");
+                s->next_in = r->input;
+                s->avail_in = take;
+                r->remaining -= take;
+            }
+            /* Permit the end marker after the declared last byte but no data. */
+            int full = !s->avail_out;
+            if (full) { s->next_out = &excess; s->avail_out = 1; }
+            unsigned in = s->avail_in, out = s->avail_out;
+            CHECK(isal_inflate(s) == ISAL_DECOMP_OK && (!full || s->avail_out == 1),
+                  "invalid DEFLATE or oversized memory");
+            CHECK(s->block_state == ISAL_BLOCK_FINISH || s->avail_in < in || s->avail_out < out,
+                  "truncated DEFLATE");
+            if (full) s->avail_out = 0;
+        }
+        CHECK(!s->avail_out && (!last || (!s->avail_in && s->block_state == ISAL_BLOCK_FINISH)),
+              "memory stream length");
+    }
+    r->crc = crc32_gzip_refl(r->crc, buf, n);
+}
+
+static void load_cells(Job *j, Reader *r) {
     Byte buf[WIDTH*CHUNK];
     unsigned long prev = (1UL << 63) - 1;
+    size_t length = r->memory.uncompressed_size;
     CHECK(length && !(length % WIDTH), "cell length");
+    int method;
+    CHECK(unzGoToFilePos64(r->file, &r->position) == UNZ_OK &&
+          unzOpenCurrentFile2(r->file, &method, NULL, 1) == UNZ_OK &&
+          (unsigned)method == r->memory.compression_method, "open memory");
+    r->remaining = r->memory.compressed_size;
+    CHECK(method || length == r->remaining, "stored size");
+    isal_inflate_init(&r->state);
     CHECK(EVP_DigestInit_ex(j->digest, EVP_sha256(), NULL), "sha init");
     j->records = length/WIDTH;
     while (length) {
         size_t n = length > sizeof buf ? sizeof buf : length;
-        for (size_t pos = 0; pos < n;) {
-            la_ssize_t r = archive_read_data(a, buf+pos, n-pos);
-            CHECK(r > 0 && (size_t)r <= n-pos, "short memory");
-            pos += (size_t)r;
-        }
-        unsigned long first = word(buf);
-        CHECK(first > prev, "cross-chunk cell order");
+        read_exact(r, buf, n, n == length);
+        CHECK(word(buf) > prev, "cross-chunk cell order");
         if (j->sparse) {
             for (size_t k = 0; k < n; k += WIDTH) {
                 unsigned long seg = (word(buf+k) >> 47) & 65535;
@@ -283,42 +357,9 @@ static void load_cells(Job *j, struct archive *a, size_t length) {
         prev = word(buf+n-WIDTH);
         length -= n;
     }
-    CHECK(archive_read_data(a, buf, 1) == 0, "memory length or CRC");
+    CHECK(!r->remaining && r->crc == r->memory.crc && unzCloseCurrentFile(r->file) == UNZ_OK &&
+          unzClose(r->file) == UNZ_OK, "memory length or CRC");
     if (!j->sparse) CHECK(EVP_DigestFinal_ex(j->digest, j->digests[4], NULL), "memory hash");
-}
-
-/* Get metadata before reserving cells, independent of central directory order.
- * Seek over the memory payload in the first pass. Never extract to disk. */
-static void read_job(Job *j, int fd, int cells) {
-    struct archive *a = archive_read_new();
-    CHECK(a && archive_read_support_format_zip_seekable(a) == ARCHIVE_OK &&
-          lseek(fd, 0, SEEK_SET) == 0 && archive_read_open_fd(a, fd, 1<<18) == ARCHIVE_OK,
-          "open seekable ZIP");
-    struct archive_entry *e;
-    unsigned mask = 0;
-    int status;
-    while ((status = archive_read_next_header(a,&e)) == ARCHIVE_OK) {
-        const char *path = archive_entry_pathname(e);
-        CHECK(path && archive_entry_filetype(e) == AE_IFREG && !archive_entry_is_encrypted(e),
-              "unexpected entry");
-        int i = 0;
-        while (i < 5 && strcmp(path, i == 4 && j->sparse ? "snos.cells" : members[i])) ++i;
-        CHECK(i < 5 && !(mask & (1u<<i)), "unknown or duplicate member");
-        mask |= 1u<<i;
-        la_int64_t size = archive_entry_size(e);
-        CHECK(size > 0 && size <= (i == 4 ? 1<<30 : MAX_META), "member size");
-        if (i == 4 && cells) load_cells(j, a, (size_t)size);
-        else if (i != 4 && !cells) {
-            j->lengths[i] = (size_t)size;
-            j->json[i] = calloc((size_t)size+1, 1);
-            CHECK(j->json[i], "member allocation");
-            read_exact(a, j->json[i], (size_t)size);
-            CHECK(!memchr(j->json[i], 0, (size_t)size), "NUL in JSON");
-            hash(j->json[i], (size_t)size, j->digests[i]);
-        } else CHECK(archive_read_data_skip(a) == ARCHIVE_OK, "skip");
-    }
-    CHECK(status == ARCHIVE_EOF && mask == 31 && archive_read_free(a) == ARCHIVE_OK,
-          "archive structure");
 }
 
 static void touch(Job *j, CvmAddr a, int derive) {
@@ -501,11 +542,16 @@ int main(int argc, char **argv) {
     int fd = open(argv[2], O_RDONLY);
     struct stat s;
     CHECK(fd >= 0 && !fstat(fd, &s) && S_ISREG(s.st_mode) && s.st_size <= (1L<<31), "input file");
-    read_job(j, fd, 0);
+    char input[64];
+    snprintf(input, sizeof input, "/proc/self/fd/%d", fd);
+    Reader *reader = calloc(1, sizeof *reader);
+    CHECK(reader, "reader allocation");
+    read_job(j, reader, input);
     prepare(j);
     double ready = now();
     stage = "memory";
-    read_job(j, fd, 1);
+    load_cells(j, reader);
+    free(reader);
     CHECK(!close(fd), "close input");
     double loaded = now();
     stage = "execution";
