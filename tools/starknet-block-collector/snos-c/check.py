@@ -46,6 +46,7 @@ def check(binary, case):
         for args in [('capture', source, job), ('build', job, pie, pin)]:
             out = subprocess.check_output([binary, *args], text=True)
             require(out.strip() == pin, 'receipt')
+        require(pie.stat().st_size <= 256 << 20, 'sidecar limit')
         require(identity(pie) == pin, 'member divergence')
         with ZipFile(job) as z, ZipFile(pie) as ref:
             size = z.getinfo('snos.cells').file_size

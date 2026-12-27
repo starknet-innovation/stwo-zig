@@ -392,10 +392,16 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     int fd = mkstemp(tmp);
     CHECK(fd >= 0, "create temporary output");
     temporary = tmp;
+    /* Store small jobs for fast decode. Large uncompressed memory.bin
+     * members can exceed the installed sidecar's 256 MiB input ceiling. */
+    size_t upper = 0;
+    for (size_t i = 0; i < j->count; ++i) upper += WIDTH*j->sizes[i];
+    for (int i = 0; i < 4; ++i) upper += j->lengths[i];
+    const char *level = j->capture ? "0" : !j->sparse ? "6" :
+                        upper > (240UL << 20) ? "1" : "0";
     j->writer = archive_write_new();
     CHECK(j->writer && archive_write_set_format_zip(j->writer) == ARCHIVE_OK &&
-          archive_write_set_format_option(j->writer, "zip", "compression",
-                                          j->capture || j->sparse ? "store" : "deflate") == ARCHIVE_OK &&
+          archive_write_set_format_option(j->writer, "zip", "compression-level", level) == ARCHIVE_OK &&
           archive_write_set_bytes_per_block(j->writer, 1<<18) == ARCHIVE_OK &&
           archive_write_set_bytes_in_last_block(j->writer, 1) == ARCHIVE_OK &&
           archive_write_open_fd(j->writer, fd) == ARCHIVE_OK, "open output");
@@ -418,7 +424,12 @@ static void publish(Job *j, const char *path, const char *expected, char receipt
     if (!j->capture) CHECK(!strcmp(receipt, expected), "reconstructed PIE digest mismatch");
     CHECK(archive_write_finish_entry(j->writer) == ARCHIVE_OK &&
           archive_write_close(j->writer) == ARCHIVE_OK &&
-          archive_write_free(j->writer) == ARCHIVE_OK && !fsync(fd) && !close(fd), "finish archive");
+          archive_write_free(j->writer) == ARCHIVE_OK, "finish archive");
+    struct stat st;
+    CHECK(!fstat(fd, &st) && st.st_size > 0, "output length");
+    CHECK(j->capture || st.st_size <= (256L << 20), "PIE exceeds sidecar input limit");
+    CHECK(!fsync(fd) && !close(fd), "sync archive");
+    fprintf(stderr, "zip_bytes=%ld compression_level=%s\n", (long)st.st_size, level);
     if (j->check_chain) {
         stage = "header binding";
         double start = now();

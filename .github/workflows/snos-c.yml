@@ -37,6 +37,10 @@ jobs:
           echo "e7e76d57001b6b05eac0024d8b8262a85ce496c95e96c9f22f4f6e71079f22f6  $src" | sha256sum -c -
           build/snos-c capture "$src" "$RUNNER_TEMP/mainnet-job.zip"
           build/snos-c mainnet "$RUNNER_TEMP/mainnet-job.zip" "$RUNNER_TEMP/mainnet-leaf.zip" 364a9c3a07da12c832b25f4a77c6949692aebd0accd9d84605bf88980a73b40c
+          src=../../../vectors/starknet/mainnet/pies/leaves/15630654-15630683.zip
+          echo "8391e1f1770dc295d9aecb1df6811d16cdcd7d903801f8f88417a7829f70938f  $src" | sha256sum -c -
+          build/snos-c capture "$src" "$RUNNER_TEMP/large-job.zip"
+          build/snos-c mainnet "$RUNNER_TEMP/large-job.zip" "$RUNNER_TEMP/large-leaf.zip" dcb504175a9bbacafbbef24f384100f3e7ef5cf88b418d1f1bd421111a072adf
       - name: Compare secure Rust replay and C replay
         if: contains(github.event.head_commit.message, '[snos-bench]')
         working-directory: tools/starknet-block-collector/snos-c
