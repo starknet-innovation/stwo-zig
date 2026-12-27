@@ -15,6 +15,10 @@ needs to build Starknet OS input, so leaf PIEs can be rebuilt offline and
 byte-for-byte. See `design/starknet/README.md` for the pipeline
 context.
 
+For replay of previously captured mainnet jobs, [SNOS-C](snos-c/README.md)
+rebuilds a PIE in C, checks the live header and state update chain, and
+drives the CPU prover. New ranges still need the input preparation below.
+
 ## Recommended path: an archive node
 
 `https://mainnet.nodes.starknet.org/rpc/v0_10` (spec 0.10.2) serves

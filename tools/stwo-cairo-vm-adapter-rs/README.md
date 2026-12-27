@@ -56,3 +56,5 @@ Legacy JSON preserves the pinned adapter's bootloader segment context.
 Executable artifacts derive the public segment context from their authenticated
 builtin list because the official adapter currently hardcodes the bootloader
 context.
+
+The [C witness experiment](cvm/README.md) exercises unpadded Cairo 0 input on a separate upstream pin.

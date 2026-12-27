@@ -1,0 +1,14 @@
+[package]
+name = "snos-replay-baseline"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+cairo-vm = { version = "=3.2.0", features = ["extensive_hints", "mod_builtin"], default-features = false }
+
+[[bin]]
+name = "snos-replay-baseline"
+path = "baseline.rs"

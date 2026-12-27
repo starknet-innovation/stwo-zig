@@ -897,7 +897,7 @@
     },
     {
       "path": "vectors/cairo/official/all_builtins.params.json",
-      "sha256": "bcdb2f7be67b815413c566619fdf7632974cf1fe8b9f61fd07e93aa20348309e",
+      "sha256": "1078a4453f021513846ab5750fdb4e31ac26b9b09e6af9f57edfff5e1b916454",
       "bytes": 979,
       "group": "vectors/cairo/official"
     },
@@ -957,7 +957,7 @@
     },
     {
       "path": "vectors/cairo/official/all_opcodes.params.json",
-      "sha256": "4febd104be00159e8cab001f6492aaf824feb7e32216911f6bfe1979aa1faea4",
+      "sha256": "4fc5522aa836070fb79c5667850e74c2765d4e7aeef9dc1b8e85fcb47b6d1317",
       "bytes": 991,
       "group": "vectors/cairo/official"
     },
