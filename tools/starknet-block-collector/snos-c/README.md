@@ -128,4 +128,11 @@ along, from a captured sparse job. The harness rotates order, starts fresh
 processes, checks each output, and reports wall time, peak RSS in KiB, stage
 clocks and output bytes. Process wall time includes synchronization. File
 comparison runs after the clock. Capture, RPC, Rust SNOS preparation, proof
-generation and verification are outside these replay measurements. 
+generation and verification are outside these replay measurements. See
+[measurements and qualification](RESULTS.md).
+
+The scoped GitHub workflow runs fixture and sanitizer checks on code changes.
+For a push touching the tool or workflow, the commit markers `[snos-mainnet]`,
+`[snos-bench]` and `[snos-proof]` also request live checks, replay timing
+and three-block proof parity respectively. Only the proof marker runs the
+expensive CPU build. The evidence artifact excludes the witness and PIE.
