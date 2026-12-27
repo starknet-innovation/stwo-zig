@@ -29,3 +29,64 @@ jobs:
         run: |
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" CASES="15627905-15627907 15627902-15627904 15627902-15627907 15630654-15630683"
           make -j2 check CVM="$GITHUB_WORKSPACE/cvm-source" OUT=build/sanitize CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+  prove:
+    if: contains(github.event.head_commit.message, '[snos-proof]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_JOBS: '3'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      RAYON_NUM_THREADS: '3'
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: teddyjfpender/cairo-vm-c
+          ref: 5b2aa726409871adc9d6fcc09175d640b5119dfb
+          path: cvm-source
+          persist-credentials: false
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: 0.15.2
+      - name: Prepare locked CPU build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libarchive-dev libjson-c-dev libssl-dev
+          rustup toolchain install nightly-2025-07-14 --profile minimal
+          cargo fetch --locked --manifest-path tools/stwo-cairo-vm-adapter-rs/Cargo.toml
+          cargo fetch --locked --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
+          df -h .
+      - name: Reconstruct block range 15627905 to 15627907
+        run: |
+          dir=tools/starknet-block-collector/snos-c
+          make -j3 -C "$dir" CVM="$GITHUB_WORKSPACE/cvm-source"
+          src=vectors/starknet/mainnet/pies/leaves/15627905-15627907.zip
+          echo "e7e76d57001b6b05eac0024d8b8262a85ce496c95e96c9f22f4f6e71079f22f6  $src" | sha256sum -c -
+          "$dir/build/snos-c" capture "$src" "$RUNNER_TEMP/job.zip"
+          /usr/bin/time -v "$dir/build/snos-c" build "$RUNNER_TEMP/job.zip" "$RUNNER_TEMP/leaf.zip" 364a9c3a07da12c832b25f4a77c6949692aebd0accd9d84605bf88980a73b40c
+          python3 "$dir/../pie_info.py" "$RUNNER_TEMP/leaf.zip"
+      - name: Build the installed CPU prover and bootloader
+        run: zig build stwo-cairo-cpu -Doptimize=ReleaseFast -j2
+      - name: Prove the reconstructed PIE and verify in Zig
+        run: |
+          mkdir evidence
+          /usr/bin/time -v zig-out/bin/stwo-cairo-cpu run-and-prove --program "$RUNNER_TEMP/leaf.zip" --program-type pie --proof evidence/leaf.proof --proof-format binary --report-out evidence/report.json --verify
+          sha256sum evidence/leaf.proof
+          cat evidence/report.json
+      - name: Verify the published proof independently
+        run: |
+          cargo +nightly-2025-07-14 build --release --locked --offline --manifest-path tools/stwo-cairo-official-verifier-rs/Cargo.toml
+          tools/stwo-cairo-official-verifier-rs/target/release/stwo-cairo-official-verifier verify --proof evidence/leaf.proof --channel blake2s --proof-format binary --result evidence/verdict.json
+          cat evidence/verdict.json
+          jq -e '.verified == true' evidence/verdict.json
+      - name: Retain proof and reports
+        if: always() && hashFiles('evidence/leaf.proof') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: snos-c-leaf
+          path: evidence/
+          retention-days: 14
